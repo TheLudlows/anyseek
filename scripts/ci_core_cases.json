@@ -10,6 +10,7 @@
   "server::record_service::event_time_tests::event_time_vector_publication_timeout_remains_a_read_error",
   "server::record_service::event_time_tests::event_time_vector_openapi_keeps_ordinary_and_mixed_query_shapes",
   "server::record_service::event_time_tests::event_time_ann_opt_in_shares_a_cut_through_http_sdk_and_reopen",
+  "server::record_service::event_time_tests::event_time_ann_probes_frozen_clusters_and_scores_the_committed_tail",
   "server::record_service::event_time_tests::event_time_ann_rejects_ambiguous_requests_and_unsupported_layouts",
   "server::record_service::entity::tests::fusion::four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal",
   "server::record_service::entity::tests::fusion::four_channel_ttl_fences_each_lane_and_off_page_proof",

@@ -187,17 +187,18 @@ impl PinnedCorpus {
             .map(Cow::Borrowed)
     }
 
-    /// Exact external F32 recall over the same frozen membership and committed
-    /// Record rows used by the lexical WAL overlay.
+    /// Search frozen segments in the requested mode and score committed tail rows
+    /// exhaustively against the same membership used by the lexical WAL overlay.
     pub(in crate::record) async fn search_wal_vector(
         &self,
         mut query: Embedding,
+        ann_mode: crate::vector_similarity::AnnMode,
         limit: usize,
         filters: Vec<FacetFilter>,
         work: &QueryWork,
     ) -> Result<ResultObject, RecordError> {
         use crate::vector::{Inference, Precision, Quantization};
-        use crate::vector_similarity::{AnnMode, QuerySimd, similarity_embedding, similarity_embedding_simd};
+        use crate::vector_similarity::{QuerySimd, similarity_embedding, similarity_embedding_simd};
 
         let tail = self.wal_tail.as_ref().expect("committed vector tail");
         let metadata = self.metadata.as_ref().expect("pinned vector membership");
@@ -218,12 +219,13 @@ impl PinnedCorpus {
         let jobs = root.segments.iter().enumerate().skip(1).map(|(slot, segment)| {
             let query = query.clone();
             let filters = filters.clone();
+            let ann_mode = ann_mode.clone();
             let selected = &metadata.selections[slot];
             async move {
                 let contains = |ordinal| selected.contains(&ordinal);
                 let mut scored = segment.vector.search_vector_segment(
                     Some((query, 1.0, 0.0, 0, 0)), limit, false, None,
-                    AnnMode::All, vec![], filters, Some(work), Some(&contains),
+                    ann_mode, vec![], filters, Some(work), Some(&contains),
                 ).await?;
                 for hit in &mut scored.results {
                     hit.doc_id = hit.doc_id * n + slot;

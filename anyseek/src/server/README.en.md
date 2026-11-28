@@ -345,7 +345,7 @@ Channels share 65,536 logical work units, 2,048 positioned reads, and 16 MiB of 
 
 With only the time and lexical channels enabled, the query pins the committed cut, lexical snapshots, visible records, and metadata prefixes. Scoring, filtering, and record reads use this view. A subsequent query can see updates and deletes committed after capture. If either index lags and the frozen components still match one certified checkpoint, its sequence is the shared index cursor. The query covers the gap from that cursor to the selected cut with the bounded committed WAL suffix. The existing Record overlay supplies the suffix, which participates in BM25 statistics. Updates and tombstones shadow old index rows. If the frozen components cannot be paired, the query can still return `busy`. Delivery continues to check the original deadline, TTL, authorization, and publication failures.
 
-For unquantized external F32 vectors, time plus vector and time plus lexical plus vector with `all=true` can use the same certified cursor and WAL suffix when indexing lags. The vector channel uses the configured similarity to score the frozen segments and suffix, then merges their candidates. ANN, quantized vectors, and four-channel recall use their existing index readiness requirements.
+For unquantized external F32 vectors, time plus vector and time plus lexical plus vector can use the same certified cursor and WAL suffix when indexing lags. With `nprobe`, the probe limit applies to each frozen segment. The vector channel scores every eligible vector in the bounded committed suffix and merges those candidates with the frozen results. Quantized vectors and four-channel recall still require the relevant indexes to reach the selected cut.
 
 #### Explicit four-channel fusion
 
