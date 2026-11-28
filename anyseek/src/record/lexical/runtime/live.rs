@@ -84,7 +84,7 @@ impl Runtime {
     pub(crate) fn visible_status(&self)->Result<(),RecordError>{
         if self.live.lock().map_err(|_|RecordError::RecoveryRequired)?.error.is_some(){Err(RecordError::RecoveryRequired)}else{Ok(())}
     }
-    fn with_delta(base:&Arc<Snapshot>,rows:&[Arc<Row>])->Result<Arc<Snapshot>,RecordError>{
+    pub(in crate::record::lexical) fn with_delta(base:&Arc<Snapshot>,rows:&[Arc<Row>])->Result<Arc<Snapshot>,RecordError>{
         let mut snapshot=(**base).clone();
         let mut identities=(*base.identities).clone();
         snapshot.overlay=Vec::with_capacity(rows.len());

@@ -11,14 +11,16 @@ pub(super) struct Handle {
 }
 pub(super) struct Candidate {
     identity: lexical::Identity,
-    fingerprint: [u8; 32],
+    fingerprint: Option<[u8; 32]>,
     hit: crate::min_heap::Result,
 }
 impl Candidate {
     async fn is_current(&self, inner: &Inner) -> Result<bool, RecordError> {
+        let fingerprint = self.fingerprint
+            .ok_or_else(|| storage("WAL candidate cannot resolve through the current index"))?;
         match inner.locations.get(&self.identity.id) {
             Some(&ordinal) => inner.index
-                .matches_identity(ordinal, &self.identity, self.fingerprint).await,
+                .matches_identity(ordinal, &self.identity, fingerprint).await,
             None => Ok(false),
         }
     }
@@ -63,9 +65,12 @@ impl PinnedCandidate {
         let Some(row) = self.source.find(id)? else {
             return Err(storage("published candidate missing from selected records"));
         };
-        if !row.visible(evaluation)
-            || !row.matches_candidate(self.candidate.identity.version, self.candidate.fingerprint)
-        {
+        let version = self.candidate.identity.version;
+        let matches = match self.candidate.fingerprint {
+            Some(fingerprint) => row.matches_candidate(version, fingerprint),
+            None => matches!(&self.source, state_values::RecordSource::Recent(_)) && row.version() == version,
+        };
+        if !row.visible(evaluation) || !matches {
             return Ok(None);
         }
         Ok(Some(row))
@@ -136,18 +141,35 @@ impl Handle {
         &self,
         hits: Vec<crate::min_heap::Result>,
     ) -> Result<Vec<Candidate>, RecordError> {
+        self.candidates_at_cut(hits, None).await
+    }
+
+    pub(super) async fn candidates_at_cut(
+        &self,
+        hits: Vec<crate::min_heap::Result>,
+        wal: Option<&lexical::runtime_query::PinnedCorpus>,
+    ) -> Result<Vec<Candidate>, RecordError> {
         let root = self.index.read().await;
+        let first = usize::from(wal.is_some());
         let shards =
-            futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+            futures::future::join_all(root.segments[first..].iter().map(|segment| segment.vector.read())).await;
         if shards.iter().any(|shard| shard.failed) {
             return Err(RecordError::RecoveryRequired);
         }
-        let n = shards.len();
+        let n = root.segments.len();
         let mut candidates = Vec::with_capacity(hits.len());
         for hit in hits {
             let slot = hit.doc_id % n;
             let local = hit.doc_id / n;
-            let active = shards[slot]
+            if let Some(wal) = wal.filter(|_| slot == 0) {
+                // These identities come directly from the committed Record
+                // owners, rather than a physical vector/metadata ordinal.
+                let identity = wal.identity_at(hit.doc_id)
+                    .ok_or_else(|| storage("WAL candidate outside selected rows"))?.clone();
+                candidates.push(Candidate { identity, fingerprint: None, hit });
+                continue;
+            }
+            let active = shards[slot - first]
                 .active
                 .as_ref()
                 .ok_or_else(|| storage("query component statistics missing"))?;
@@ -161,7 +183,8 @@ impl Handle {
                     version: active.revisions.get(local).ok_or_else(|| storage("candidate revision missing"))?.0,
                     revision: active.revisions[local].1,
                 },
-                fingerprint: active.fingerprints[local],
+                fingerprint: Some(*active.fingerprints.get(local)
+                    .ok_or_else(|| storage("candidate fingerprint missing"))?),
                 hit,
             });
         }

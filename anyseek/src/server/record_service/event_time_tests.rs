@@ -620,7 +620,7 @@ async fn read_time_text(app: &Router, sdk: Option<&local::LocalEngine>, request:
             .query_time_text("tenant", "window", serde_json::from_value(request).unwrap())
             .await
             .unwrap();
-        serde_json::to_value(output).unwrap()
+        serde_json::from_slice(&serde_json::to_vec(&output).unwrap()).unwrap()
     } else {
         let (status, body) = request_mixed(app, "window", "tenant", request).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1272,27 +1272,84 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
         .unwrap();
     let partition = root.join(entry.directory());
     let gate = partition.join(".test-lexical-consumer-pause");
+    let vector_gate = partition.join(".test-vector-consumer-pause");
     std::fs::write(&gate, b"pause").unwrap();
+    std::fs::write(&vector_gate, b"pause").unwrap();
+    let mut updated = mixed_row("wal-update", "both", None);
+    updated["expected"] = json!({"Match":1});
+    updated["document"]["body"] = json!("other");
+    let mut deleted = mixed_row("wal-delete", "lexical", None);
+    deleted["expected"] = json!({"Match":1});
+    deleted["document"] = Value::Null;
+    deleted["temporal"] = Value::Null;
+    let mut added = mixed_row("wal-add", "tail", None);
+    added["document"]["body"] = json!("match match");
     let (status, ingested) = namespace_api(
         &app,
         "POST",
         "/api/v1/index/window/ingest",
         "tenant",
-        Some(json!({"records":[mixed_row("publish", "tail", None)]})),
+        Some(json!({"records":[updated, deleted, added]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ingested}");
-    assert_eq!(ingested["results"][0]["receipt"]["seq"], 17);
+    assert_eq!(ingested["results"][2]["receipt"]["seq"], 19);
     wait_marker(&partition.join(".test-lexical-consumer-started")).await;
-    let busy = call("tenant", text.clone()).await;
-    let embedded = sdk
-        .query_time_text("tenant", "window", serde_json::from_value(text).unwrap())
-        .await;
+    wait_marker(&partition.join(".test-vector-consumer-started")).await;
+    let record = service.record("tenant", "window").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(19), 16, 16));
+
+    let mut other = text.clone();
+    other["query"] = json!("other");
+    let mut expected = Vec::new();
+    for request in [text, other] {
+        let http = read_time_text(&app, None, request.clone()).await;
+        let embedded = read_time_text(&app, Some(&sdk), request.clone()).await;
+        assert_eq!(http["visible_seq"], 19);
+        let hits = http["hits"].as_array().unwrap();
+        assert!(hits.iter().all(|hit| hit["record"]["record_id"] != "lexical"));
+        assert_eq!(embedded["hits"], http["hits"]);
+        expected.push((request, http["hits"].clone()));
+    }
+    assert_eq!(expected[0].1[0]["record"]["record_id"], "tail");
+    assert_eq!(expected[0].1[0]["channels"][1]["channel"], "lexical");
+    let updated = expected[0].1.as_array().unwrap().iter()
+        .find(|hit| hit["record"]["record_id"] == "both").unwrap();
+    assert_eq!(updated["record"]["version"], 2);
+    assert_eq!(updated["channels"].as_array().unwrap().len(), 1);
+
+    std::fs::remove_file(vector_gate).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            assert_eq!(progress.lexical_seq, 16);
+            if progress.vector_seq == 19 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let staggered = read_time_text(&app, None, expected[0].0.clone()).await;
+    assert_eq!(staggered["hits"], expected[0].1);
+
     std::fs::remove_file(gate).unwrap();
-    assert_eq!(busy.0, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(busy.1["code"], "busy");
-    assert!(busy.1.get("hits").is_none());
-    assert_eq!(embedded.unwrap_err().code(), "busy");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if progress.lexical_seq == 19 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    for (request, hits) in expected {
+        let aligned = read_time_text(&app, None, request).await;
+        assert_eq!(aligned["hits"], hits);
+    }
+    drop(record);
     drop(sdk);
     drop(app);
     service.shutdown().wait().await.unwrap();

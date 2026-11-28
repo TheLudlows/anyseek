@@ -20,13 +20,36 @@ pub(in crate::record) struct PinnedCorpus {
     cut: Cut,
     snapshots: Vec<Arc<Snapshot>>,
     metadata: Option<PinnedMetadata>,
+    wal_tail: Option<WalTail>,
     _memory: crate::resources::MemoryReservation,
 }
 
 struct PinnedMetadata {
     selections: Vec<LiveSelection>,
-    facets: Vec<PinnedFacets>,
+    facets: Vec<Option<PinnedFacets>>,
     _memory: crate::resources::MemoryReservation,
+}
+
+/// The authoritative, already-applied WAL tail for a certified index base.
+pub(in crate::record) struct WalTail {
+    index_seq: u64,
+    live_count: usize,
+    rows: Vec<super::super::state_memory::Shared<super::super::Record>>,
+    facets: Vec<FacetFilter>,
+    temporal: Vec<FacetFilter>,
+    accepted: Vec<bool>,
+}
+
+impl WalTail {
+    pub(in crate::record) fn new(
+        index_seq: u64,
+        live_count: usize,
+        rows: Vec<super::super::state_memory::Shared<super::super::Record>>,
+        facets: Vec<FacetFilter>,
+        temporal: Vec<FacetFilter>,
+    ) -> Self {
+        Self { index_seq, live_count, rows, facets, temporal, accepted: Vec::new() }
+    }
 }
 
 impl PinnedCorpus {
@@ -34,6 +57,7 @@ impl PinnedCorpus {
         index: &VectorIndexArc,
         cut: Cut,
         pin_metadata: Option<(&[FacetFilter], &QueryWork)>,
+        wal_tail: Option<WalTail>,
     ) -> Result<Self, RecordError> {
         let root = index.read().await;
         let bytes = size_of::<Arc<Snapshot>>() * root.segments.len();
@@ -41,8 +65,10 @@ impl PinnedCorpus {
             bytes as u64,
             crate::resources::Scope::current().as_ref(),
         )?;
+        let first = usize::from(wal_tail.is_some());
+        let segments = &root.segments[first..];
         let mut snapshots = Vec::with_capacity(root.segments.len());
-        for segment in &root.segments {
+        for segment in segments {
             snapshots.push(segment.lexical.snapshot().await?);
         }
         let metadata = if let Some((filters, work)) = pin_metadata {
@@ -53,7 +79,7 @@ impl PinnedCorpus {
                 (root.segments.len() * 512 + runtime::MUTABLE_TAIL_UPDATES * 128) as u64,
                 scope.as_ref(),
             )?;
-            let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+            let shards = futures::future::join_all(segments.iter().map(|segment| segment.vector.read())).await;
             if shards.iter().any(|shard| shard.failed) {
                 return Err(RecordError::RecoveryRequired);
             }
@@ -65,19 +91,78 @@ impl PinnedCorpus {
                 Ok(active)
             }).collect::<Result<Vec<_>, RecordError>>()?;
             work.charge(snapshots.len())?;
-            let selections = capture_aligned(&root.segments, &snapshots, &active, Some(work))?
+            let mut selections = capture_aligned(segments, &snapshots, &active, Some(work))?
                 .ok_or(RecordError::Busy)?;
-            let facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work))
+            let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(tail) = &wal_tail {
+                // Each post-checkpoint write retires its previous physical row
+                // before publishing the Record. Published masks retain exactly
+                // the unchanged frozen rows, even when either consumer stalls.
+                if selections.iter().map(LiveSelection::len).sum::<usize>() + tail.rows.len()
+                    != tail.live_count
+                    || snapshots.iter().any(|snapshot| snapshot.cut.sequence > tail.index_seq)
+                {
+                    return Err(RecordError::Busy);
+                }
+                let template = snapshots.first().ok_or(RecordError::Busy)?.clone();
+                snapshots.insert(0, template);
+                selections.insert(0, LiveSelection::Ordinals(Arc::default()));
+                facets.insert(0, None);
+            }
             Some(PinnedMetadata { selections, facets, _memory: memory })
         } else {
             None
         };
-        Ok(Self { index: index.clone(), cut, snapshots, metadata, _memory: memory })
+        Ok(Self { index: index.clone(), cut, snapshots, metadata, wal_tail, _memory: memory })
     }
 
     pub(in crate::record) fn pins_metadata(&self) -> bool {
         self.metadata.is_some()
+    }
+
+    pub(in crate::record) fn uses_wal_tail(&self) -> bool {
+        self.wal_tail.is_some()
+    }
+
+    pub(in crate::record) async fn materialize_wal_tail(&mut self, work: &QueryWork) -> Result<(), RecordError> {
+        let Some(tail) = &mut self.wal_tail else { return Ok(()) };
+        let runtime = self.index.read().await.segments[0].lexical.clone();
+        let template = &self.snapshots[0];
+        let scope = crate::resources::Scope::current();
+        let memory = crate::record::build_budget::admit_memory(
+            65536 + tail.rows.len() as u64 * 256, scope.as_ref(),
+        )?;
+        let index = NativeIndex::create_in_ram(template.searcher.schema().clone());
+        let reader: tantivy::IndexReader = index
+            .reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(storage)?;
+        let manifest = Manifest {
+            format: FORMAT,
+            engine: ENGINE.to_owned(),
+            cut: self.cut,
+            fields: (*template.names).clone(),
+            identities: Vec::new(),
+        };
+        let base = Arc::new(Snapshot::from_searcher(
+            reader.searcher(), &manifest, (*template.fields).clone(), 0, memory,
+        )?);
+        let mut rows = Vec::with_capacity(tail.rows.len());
+        for row in &tail.rows {
+            work.charge(1 + row.wire_bytes().div_ceil(64))?;
+            let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+            tail.accepted.push(
+                super::super::temporal::visible(row, self.cut.evaluation_time_ms)
+                    && super::super::temporal::matches_indexed_time(&tail.temporal, &row.temporal, row.ingested_at_ms)
+                    && crate::metadata_filter::matches_document(document, &tail.facets, |cost| work.charge(cost))?,
+            );
+            let identity = Identity { id: row.record_id.clone(), version: row.version, revision: self.cut.sequence };
+            let reservation = memory::Reservation::new(document, &runtime.config, &row.record_id)?;
+            rows.push(memory::Row::analyze(identity, document, &runtime.config, &runtime.analyzer, reservation).await?);
+        }
+        self.snapshots[0] = runtime::Runtime::with_delta(&base, &rows)?;
+        self.metadata.as_mut().expect("WAL tail pins metadata").selections[0] =
+            LiveSelection::Ordinals(Arc::new((0..rows.len()).collect()));
+        Ok(())
     }
 
     pub(in crate::record) fn identity_at(&self, address: usize) -> Option<&Identity> {
@@ -455,15 +540,20 @@ async fn search_corpus(
         shards.iter().map(|shard| FacetReader::new(shard)).collect()
     };
     let mut pinned_readers = pinned_metadata.map(|metadata| {
-        metadata.facets.iter().map(PinnedFacets::reader).collect::<Vec<_>>()
+        metadata.facets.iter().map(|facets| facets.as_ref().map(PinnedFacets::reader)).collect::<Vec<_>>()
     });
     let accepts = |slot: usize, ordinal: usize, identity: &Identity| {
         Ok(if let (Some(metadata), Some(readers)) = (pinned_metadata, pinned_readers.as_mut()) {
-            let facets = &metadata.facets[slot];
-            if let Some(work) = &work {
-                work.charge(facets.cost)?;
+            if let Some(facets) = &metadata.facets[slot] {
+                if let Some(work) = &work {
+                    work.charge(facets.cost)?;
+                }
+                facets.accepts(readers[slot].as_mut().expect("selected facet reader"), ordinal)?
+            } else {
+                pinned.and_then(|corpus| corpus.wal_tail.as_ref())
+                    .and_then(|tail| tail.accepted.get(ordinal).copied())
+                    .ok_or_else(|| storage("WAL candidate outside selected tail"))?
             }
-            facets.accepts(&mut readers[slot], ordinal)?
         } else if !aligned {
             vectors[identity].passes_filter
         } else if let Some(filtered) = &filtered {

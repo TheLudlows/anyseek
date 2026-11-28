@@ -833,7 +833,7 @@ impl RecordPartition {
     }
 
     async fn score_retrieval_lane(
-        view: View,
+        mut view: View,
         lane: RetrievalLane,
         facets: Vec<FacetFilter>,
         limit: usize,
@@ -851,6 +851,10 @@ impl RecordPartition {
                 },
             )?;
             let result = runtime.block_on(async {
+                if let Some(corpus) = view.lexical.as_mut() {
+                    timeout_at(deadline, corpus.materialize_wal_tail(&work))
+                        .await.map_err(|_| RecordError::Busy)??;
+                }
                 let mut filters = facets;
                 filters.push(temporal::expiry_filter(view.evaluation));
                 let index = &view.retrieval.as_ref().unwrap().index;
@@ -907,7 +911,10 @@ impl RecordPartition {
         let (view, scored) =
             Self::score_retrieval_lane(view, lane, facets, limit, deadline, work.clone()).await?;
         let hits = scored.results;
-        let candidates = timeout_at(deadline, view.retrieval.as_ref().unwrap().candidates(hits))
+        let wal = view.lexical.as_ref().filter(|corpus| corpus.uses_wal_tail());
+        let candidates = timeout_at(
+            deadline, view.retrieval.as_ref().unwrap().candidates_at_cut(hits, wal),
+        )
             .await
             .map_err(|_| RecordError::Busy)??;
         let mut pinned = Vec::with_capacity(candidates.len());
@@ -1150,7 +1157,11 @@ impl View {
     ) -> Result<Self, EventTimeError> {
         let evaluation = inner.observe_time()?;
         let observed_at = Deadline::now();
-        let cut = published_cut(&partition.indexes, inner, dependencies)?;
+        let (cut, needs_wal) = match published_cut(&partition.indexes, inner, dependencies) {
+            Ok(cut) => (cut, false),
+            Err(RecordError::Busy) if pin_metadata.is_some() => (inner.state.seq, true),
+            Err(error) => return Err(error.into()),
+        };
         let records = &inner.state.records;
         let base = records
             .event_time_base()
@@ -1252,6 +1263,36 @@ impl View {
         // releasing the Record guard that selected this cut.
         let lexical = if dependencies == IndexDependencies::LexicalWithVectorMetadata {
             let index = &retrieval.as_ref().expect("captured retrieval").index;
+            let wal_tail = if needs_wal {
+                let (selection, work) = pin_metadata.expect("WAL read needs a fixed cut");
+                let root = index.read().await;
+                let packages = anchor.retained_packages();
+                let segment_count = root.segments.len();
+                // Package pins contain canonical paths, including the Windows
+                // extended path prefix. Compare against the same root identity.
+                let directory = std::fs::canonicalize(inner.journal.root()).map_err(storage)?;
+                if inner.index.detached_cache
+                    || segment_count != packages.len() + 1
+                    || !root.segments[1..].iter().zip(packages).all(|(segment, package)| {
+                        package.path(&directory)
+                            .is_ok_and(|path| path == segment.lexical.package_path())
+                    })
+                {
+                    return Err(RecordError::Busy.into());
+                }
+                let recent = records.recent_rows()?;
+                work.charge(recent.len())?;
+                let rows = recent.values().filter(|row| {
+                    row.document.is_some() && inner.locations.get(&row.record_id)
+                        .is_some_and(|address| address % segment_count == 0)
+                }).cloned().collect();
+                Some(lexical::runtime_query::WalTail::new(
+                    certified.seq, inner.locations.len(), rows,
+                    selection.facets.clone(), selection.temporal.clone(),
+                ))
+            } else {
+                None
+            };
             let filters = pin_metadata.map(|(selection, work)| {
                 let filters = selection.facets.iter().chain(&selection.temporal)
                     .cloned().chain(std::iter::once(temporal::expiry_filter(evaluation)))
@@ -1262,6 +1303,7 @@ impl View {
                 index,
                 lexical::Cut { sequence: cut, evaluation_time_ms: evaluation },
                 filters.as_ref().map(|(filters, work)| (filters.as_slice(), *work)),
+                wal_tail,
             ).await?)
         } else {
             None
@@ -1289,7 +1331,9 @@ impl View {
             _scope: scope,
             _admission: admission,
         };
-        view.recheck(partition, inner)?;
+        if !needs_wal {
+            view.recheck(partition, inner)?;
+        }
         Ok(view)
     }
 
