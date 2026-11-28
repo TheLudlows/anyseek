@@ -9,7 +9,7 @@ use crate::{
     min_heap::Result as SearchHit,
     search::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
-        ResultType, RrfOptions, SearchMode, SortOrder, prepare_query_vector, rrf_contribution,
+        ResultType, RrfOptions, SearchMode, SortOrder, prepare_vector, rrf_contribution,
     },
     vector::{Embedding, SearchVectorSegment},
 };
@@ -230,8 +230,8 @@ impl PinnedCorpus {
         limit: usize,
         work: &QueryWork,
     ) -> Result<ResultObject, RecordError> {
-        use crate::vector::{Inference, Precision, Quantization, SelectedVectorRows};
-        use crate::vector_similarity::{QuerySimd, similarity_embedding, similarity_embedding_simd};
+        use crate::vector::{Inference, Precision, Quantization, SelectedVectorRows, uses_vector_scale};
+        use crate::vector_similarity::{QuerySimd, TurboQuant, similarity_embedding, similarity_embedding_simd};
 
         let tail = self.wal_tail.as_ref();
         let metadata = self.metadata.as_ref().expect("pinned vector membership");
@@ -241,24 +241,35 @@ impl PinnedCorpus {
             return Err(RecordError::Busy);
         };
         let ann = ann_mode != crate::vector_similarity::AnnMode::All;
-        if (tail.is_some() || ann) && (*precision != Precision::F32 || *quantization != Quantization::None) {
+        if ann && (*precision != Precision::F32 || *quantization != Quantization::None) {
             return Err(RecordError::Busy);
         }
         crate::vector::validate_embedding(inference, &query).map_err(RecordError::Rejected)?;
         let n = root.segments.len();
-        let units = 1 + dimensions.div_ceil(64);
+        let width = if *quantization == Quantization::TurboQuantI8 {
+            TurboQuant::next_power_of_two(*dimensions)
+        } else {
+            *dimensions
+        };
+        let units = 1 + width.div_ceil(64);
+        let encoding_units = match quantization {
+            Quantization::None => 0,
+            Quantization::ScalarQuantizationI8 => units,
+            Quantization::TurboQuantI8 => units * (1 + width.ilog2() as usize),
+        };
         if tail.is_some() {
-            work.charge(units.saturating_mul(n + 1))?;
+            work.charge(units.saturating_mul(n + 1).saturating_add(encoding_units))?;
         } else if ann {
             work.charge(2 * dimensions.div_ceil(64) + n.saturating_mul(units))?;
         }
         let _memory = crate::record::build_budget::admit_memory(
-            (n * (limit * 256 + dimensions * size_of::<f32>())
-                + tail.map_or(0, |tail| tail.rows.len() * 128)) as u64,
+            (n * (limit * 256 + width * size_of::<f32>())
+                + tail.map_or(0, |tail| tail.rows.len() * 128
+                    + usize::from(encoding_units > 0) * width * 2 * size_of::<f32>())) as u64,
             crate::resources::Scope::current().as_ref(),
         )?;
         // An affine encoder uses the same bounds that were visible at capture.
-        let query = prepare_query_vector(
+        let query = prepare_vector(
             &root, query, metadata.vectors.as_ref().map(|vectors| vectors.query_bounds),
         );
         let jobs = root.segments.iter().enumerate().skip(usize::from(tail.is_some())).map(|(slot, segment)| {
@@ -303,8 +314,9 @@ impl PinnedCorpus {
                 .ok_or_else(|| storage("vector candidate outside selected segment"))?;
             hits.push((hit, key.id.as_str()));
         }
-        let query = &query.0;
-        let query_simd = QuerySimd::for_dispatch(query, root.is_simd);
+        let (query, scale, norm, zero_point, sum_q) = query;
+        let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
+        let scaled = uses_vector_scale(*quantization, *similarity);
         for (ordinal, row) in tail.rows.iter().enumerate() {
             work.charge(1)?;
             if !tail.accepts(ordinal, self.cut.evaluation_time_ms, work)? {
@@ -314,13 +326,18 @@ impl PinnedCorpus {
             let mut best = None;
             for field in root.schema_map.values().filter(|field| field.index_vector) {
                 let Some(value) = document.get(&field.field) else { continue };
-                work.charge(units)?;
-                let mut embedding = crate::vector::parse_external_embedding(value, inference).map_err(storage)?;
-                crate::vector::normalize_external_cosine(&mut embedding, inference, *similarity, root.is_simd);
+                work.charge(units + encoding_units)?;
+                let embedding = crate::vector::parse_external_embedding(value, inference).map_err(storage)?;
+                // Each successor is opened empty in the non-affine mode used
+                // by Record writes. Legacy affine vectors stay in sealed files.
+                let (embedding, row_scale, row_norm, row_zero_point, row_sum_q) =
+                    prepare_vector(&root, embedding, None);
+                let scales = scaled.then_some((scale, norm, zero_point, sum_q,
+                    row_scale, row_norm, row_zero_point, row_sum_q));
                 let score = if root.is_simd {
-                    unsafe { similarity_embedding_simd(&query_simd, &embedding, None, *similarity, Quantization::None, true) }
+                    unsafe { similarity_embedding_simd(&query_simd, &embedding, scales, *similarity, *quantization, true) }
                 } else {
-                    similarity_embedding(query, &embedding, None, *similarity, Quantization::None, true)
+                    similarity_embedding(&query, &embedding, scales, *similarity, *quantization, true)
                 };
                 if !score.is_nan() && score >= f32::MIN && best.is_none_or(|previous| score > previous) {
                     best = Some(score);

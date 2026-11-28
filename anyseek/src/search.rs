@@ -591,7 +591,7 @@ pub(crate) struct ResultSortIndex {
     pub order: SortOrder,
 }
 
-pub(crate) fn prepare_query_vector(
+pub(crate) fn prepare_vector(
     index: &crate::component::VectorIndex,
     mut query: Embedding,
     bounds: Option<(f32, f32)>,
@@ -711,7 +711,7 @@ pub(crate) async fn search_with_counts(
             } else {
                 None
             };
-            Some(prepare_query_vector(&index_ref, query, bounds))
+            Some(prepare_vector(&index_ref, query, bounds))
         } else {
             None
         };

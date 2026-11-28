@@ -36,12 +36,12 @@ fn apply_expiry(row: &mut Value, expiry: Option<(&str, u64)>) {
     }
 }
 
-async fn initialize(app: &Router) {
+async fn initialize(app: &Router, vector: Value) {
     let (status, body) = namespace_api(
         app, "POST", "/api/v1/index", TENANT,
         Some(json!({
             "operation_id":OperationId::new("four-create".into()),"collection_id":"graph",
-            "config":{"index_name":"graph","tokenizer":"TantivySimpleV1","vector":{"dimensions":2},"schema":[
+            "config":{"index_name":"graph","tokenizer":"TantivySimpleV1","vector":vector,"schema":[
                 {"field":"body","field_type":"Text","store":true,"index_lexical":true},
                 {"field":"private","field_type":"Text","store":false},
                 {"field":"vector","field_type":"Json","index_vector":true},
@@ -236,7 +236,7 @@ async fn four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal() {
     let service = open(&root).await;
     let app = router(service.clone());
     let sdk = LocalEngine::from_test_service(service.clone());
-    initialize(&app).await;
+    initialize(&app, json!({"dimensions":2})).await;
     let cut = populate(&app, None, true).await;
     build_at(&app, TENANT, EVENT_TIME_CHECKPOINT_PATH, cut).await;
     let (status, missing) = decode(http(&app, TENANT, request()).await).await;
@@ -434,18 +434,22 @@ async fn four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal() {
 
 #[tokio::test]
 async fn four_channel_ordinary_commit_preserves_the_selected_cut() {
-    for lagging in [true, false] {
-        assert_four_channel_selected_cut(lagging).await;
+    for (lagging, vector) in [
+        (true, json!({"dimensions":2})),
+        (false, json!({"dimensions":2})),
+        (true, json!({"dimensions":2,"quantization":"TurboQuantI8"})),
+    ] {
+        assert_four_channel_selected_cut(lagging, vector).await;
     }
 }
 
-async fn assert_four_channel_selected_cut(lagging: bool) {
+async fn assert_four_channel_selected_cut(lagging: bool, vector: Value) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("catalog");
     let service = open(&root).await;
     let app = router(service.clone());
     let sdk = LocalEngine::from_test_service(service.clone());
-    initialize(&app).await;
+    initialize(&app, vector).await;
     let indexed = populate(&app, None, false).await;
     build_at(&app, TENANT, EVENT_TIME_CHECKPOINT_PATH, indexed).await;
     build_at(&app, TENANT, CHECKPOINT_PATH, indexed).await;
@@ -530,7 +534,7 @@ async fn four_channel_ttl_fences_each_lane_and_off_page_proof() {
         let service = open(&temp.path().join("catalog")).await;
         let app = router(service.clone());
         let sdk = Arc::new(LocalEngine::from_test_service(service.clone()));
-        initialize(&app).await;
+        initialize(&app, json!({"dimensions":2})).await;
         let partition = service.record(TENANT, "graph").await.unwrap();
         let (clock, now) = crate::record::tests::test_clock(&partition).await;
         let expiry = now + 120_000;

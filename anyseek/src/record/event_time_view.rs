@@ -1035,24 +1035,19 @@ impl RecordPartition {
                 "combined candidate window exceeds the collection budget",
             ));
         }
-        let overlay_vectors = match (&inner.config.index.inference, vector_mode) {
+        let pin_vectors = match (&inner.config.index.inference, vector_mode) {
+            (crate::vector::Inference::External { .. }, Some(AnnMode::All)) => true,
             (crate::vector::Inference::External {
                 precision: crate::vector::Precision::F32,
                 quantization: crate::vector::Quantization::None,
-                similarity,
+                similarity: VectorSimilarity::Cosine,
                 ..
-            }, Some(mode)) => match mode {
-                AnnMode::All => true,
-                AnnMode::Nprobe(n) => *n > 0 && *similarity == VectorSimilarity::Cosine,
-                _ => false,
-            },
+            }, Some(AnnMode::Nprobe(n))) => *n > 0,
             _ => false,
         };
-        let pin_vectors = overlay_vectors || (matches!(vector_mode, Some(AnnMode::All))
-            && matches!(inner.config.index.inference, crate::vector::Inference::External { .. }));
-        let overlay_lexical = dependencies == IndexDependencies::LexicalWithVectorMetadata
+        let pin_lexical = dependencies == IndexDependencies::LexicalWithVectorMetadata
             && lanes == 2 && entity.is_none();
-        let pin_metadata = work.as_deref().filter(|_| pin_vectors || overlay_lexical);
+        let pin_metadata = work.as_deref().filter(|_| pin_vectors || pin_lexical);
         let view = timeout_at(
             deadline,
             View::capture(
@@ -1064,7 +1059,6 @@ impl RecordPartition {
                 pin_metadata.map(|work| (&selection, work)),
                 entity,
                 pin_vectors,
-                overlay_vectors || overlay_lexical,
             ),
         )
         .await
@@ -1194,13 +1188,12 @@ impl View {
         pin_metadata: Option<(&Selection, &QueryWork)>,
         entity: Option<&EntityRecall>,
         pin_vectors: bool,
-        overlay_allowed: bool,
     ) -> Result<Self, EventTimeError> {
         let evaluation = inner.observe_time()?;
         let observed_at = Deadline::now();
         let (cut, needs_wal) = match published_cut(&partition.indexes, inner, dependencies) {
             Ok(cut) => (cut, false),
-            Err(RecordError::Busy) if overlay_allowed && pin_metadata.is_some() => (inner.state.seq, true),
+            Err(RecordError::Busy) if pin_metadata.is_some() => (inner.state.seq, true),
             Err(error) => return Err(error.into()),
         };
         let records = &inner.state.records;

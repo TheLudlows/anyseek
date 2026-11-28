@@ -1004,23 +1004,31 @@ async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
         ("scalar-dot", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Dot"})),
         ("scalar-distance", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Euclidean"})),
         ("turbo", json!({"dimensions":3,"quantization":"TurboQuantI8"})),
+        ("turbo-dot", json!({"dimensions":3,"quantization":"TurboQuantI8","metric":"Dot"})),
+        ("turbo-distance", json!({"dimensions":17,"quantization":"TurboQuantI8","metric":"Euclidean"})),
         ("raw-i8", json!({"dimensions":3,"precision":"I8"})),
     ] {
+        let dimensions = vector["dimensions"].as_u64().unwrap() as usize;
         create_ann_fixture_collection(&service, id, vector).await;
         let path = format!("/api/v1/index/{id}/batch");
-        let row = |key: &str, vector: Value| {
+        let embedding = |values: [i32; 3]| {
+            let mut padded = vec![0; dimensions];
+            padded[..values.len()].copy_from_slice(&values);
+            json!(padded)
+        };
+        let row = |key: &str, values| {
             let mut row = mixed_row(key, key, None);
-            row["document"]["vector"] = vector;
+            row["document"]["vector"] = embedding(values);
             row
         };
-        write_mixed_to(&app, &path, vec![row("a", json!([4, 0, 1])), row("b", json!([0, 4, 0]))]).await;
+        write_mixed_to(&app, &path, vec![row("a", [4, 0, 1]), row("b", [0, 4, 0])]).await;
         assert_eq!(build(&app, master_headers(), id).await,
             (StatusCode::OK, json!({"indexed_seq":2})));
-        write_mixed_to(&app, &path, vec![row("tail", json!([3, 1, 0]))]).await;
+        write_mixed_to(&app, &path, vec![row("tail", [3, 1, 0])]).await;
 
         let partition = service.record("tenant", id).await.unwrap();
         wait_index_cut(&partition, 3).await;
-        let ordinary = json!({"query_vector":[3,1,1],"all":true,"length":4,"fields":["body"]});
+        let ordinary = json!({"query_vector":embedding([3, 1, 1]),"all":true,"length":4,"fields":["body"]});
         let (status, oracle) = request_mixed(&app, id, "tenant", ordinary.clone()).await;
         assert_eq!(status, StatusCode::OK, "{id} {oracle}");
         assert_eq!(oracle["visible_seq"], 3);
@@ -1057,7 +1065,7 @@ async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
 
         let lag_gate = directory.join(".test-vector-consumer-pause");
         std::fs::write(&lag_gate, b"pause").unwrap();
-        let mut update = row("tail", json!([-1, 4, -3]));
+        let mut update = row("tail", [-1, 4, -3]);
         update["operation_id"] = json!(OperationId::new("edit-tail".into()));
         update["expected"] = json!({"Match":1});
         update["document"]["body"] = json!("revised");
@@ -1068,20 +1076,23 @@ async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
         assert_eq!(status, StatusCode::OK, "{id} {ingested}");
         assert_eq!(ingested["results"][0]["receipt"]["seq"], 4);
         wait_marker(&directory.join(".test-vector-consumer-started")).await;
-        let (status, busy) = request_mixed(&app, id, "tenant", request.clone()).await;
-        assert_eq!((status, busy["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "{id} {busy}");
-
-        std::fs::remove_file(&lag_gate).unwrap();
-        wait_index_cut(&partition, 4).await;
         std::fs::remove_file(&pause).unwrap();
         let (status, captured) = pending.await.unwrap();
         assert_eq!(status, StatusCode::OK, "{id} {captured}");
         assert_eq!(captured["visible_seq"], 3);
         assert_eq!(captured["hits"], control["hits"], "{id} {captured}");
 
+        let (status, overlay) = request_mixed(&app, id, "tenant", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {overlay}");
+        assert_eq!(overlay["visible_seq"], 4);
+        assert_eq!(partition.committed_progress().await.vector_seq, 3);
+
+        std::fs::remove_file(&lag_gate).unwrap();
+        wait_index_cut(&partition, 4).await;
         let (status, current) = request_mixed(&app, id, "tenant", request).await;
         assert_eq!(status, StatusCode::OK, "{id} {current}");
         assert_eq!(current["visible_seq"], 4);
+        assert_eq!(overlay["hits"], current["hits"], "{id} {overlay}");
         let tail = current["hits"].as_array().unwrap().iter()
             .find(|hit| hit["record"]["record_id"] == "tail").unwrap();
         assert_eq!(tail["record"]["version"], 2);

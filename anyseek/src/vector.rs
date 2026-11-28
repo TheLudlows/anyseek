@@ -505,6 +505,11 @@ pub(crate) fn normalize_external_cosine(
     }
 }
 
+pub(crate) fn uses_vector_scale(quantization: Quantization, similarity: VectorSimilarity) -> bool {
+    quantization != Quantization::None
+        && (similarity != VectorSimilarity::Cosine || quantization == Quantization::TurboQuantI8)
+}
+
 pub(crate) fn validate_query_vector(inference: &Inference, mode: &crate::search::SearchMode, embedding: Option<&Embedding>) -> Result<(), String> {
     use crate::search::SearchMode;
     match mode {
@@ -1399,8 +1404,7 @@ impl VectorSegment {
         let level_id = if self.is_last_level_incomplete {
             self.vector_levels - 1
         } else { self.vector_levels };
-        let enable_scale = self.quantization != Quantization::None
-            && (self.vector_similarity != VectorSimilarity::Cosine || self.quantization == Quantization::TurboQuantI8);
+        let enable_scale = uses_vector_scale(self.quantization, self.vector_similarity);
 
         let non_affine = self.max_vector_value == f32::MIN;
 
@@ -1596,8 +1600,7 @@ impl SearchVectorSegment for VectorSegmentArc {
                 }
             };
 
-            let enable_scale = shard_ref.quantization != Quantization::None
-                && (shard_ref.vector_similarity != VectorSimilarity::Cosine || shard_ref.quantization == Quantization::TurboQuantI8);
+            let enable_scale = uses_vector_scale(shard_ref.quantization, shard_ref.vector_similarity);
             let selected_clusters: Vec<(u32, u32, f32, ClusterHeader)> = if ann_mode != AnnMode::All
             {
                 if let Some(work) = ann_work { work.charge(n_probe)?; }
