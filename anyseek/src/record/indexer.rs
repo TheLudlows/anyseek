@@ -317,7 +317,7 @@ impl RecordPartition {
                     max_segments:index.component_count().await+1,
                     max_address_slots:capacity::address_slots()?,
                 };
-                index.rotate_tail(tail,&mut ordinals,&mut locations,budget).await?;
+                index.rotate_tail(tail,&mut ordinals,&mut locations,budget,loaded.state.seq).await?;
                 let mut candidate = Candidate {
                     snapshot_bytes:checkpoint_codec::length(&config, &loaded.state)?,
                     state:loaded.state,index,ordinals,locations,

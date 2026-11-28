@@ -1518,7 +1518,7 @@ impl RecordPartition {
                 max_segments:index.component_count().await+1,
                 max_address_slots:capacity::address_slots()?,
             };
-            index.rotate_tail(tail,&mut ordinals,&mut locations,budget).await?;
+            index.rotate_tail(tail,&mut ordinals,&mut locations,budget,state.seq).await?;
         }
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let mut inner=Inner {

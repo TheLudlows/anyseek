@@ -118,12 +118,15 @@ impl PinnedCorpus {
             let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(tail) = &wal_tail {
-                // Each post-checkpoint write retires its previous physical row
+                // Each post-seal write retires its previous physical row
                 // before publishing the Record. Published masks retain exactly
                 // the unchanged frozen rows, even when either consumer stalls.
-                if selections.iter().map(LiveSelection::len).sum::<usize>() + tail.rows.len()
-                    != tail.live_count
-                    || snapshots.iter().any(|snapshot| snapshot.cut.sequence > tail.index_seq)
+                // A merge builds a snapshot later than the frozen cut, but
+                // it only replaces verified source identities and values.
+                if tail.index_seq > cut.sequence
+                    || selections.iter().map(LiveSelection::len).sum::<usize>() + tail.rows.len()
+                        != tail.live_count
+                    || snapshots.iter().any(|snapshot| snapshot.cut.sequence > cut.sequence)
                 {
                     return Err(RecordError::Busy);
                 }

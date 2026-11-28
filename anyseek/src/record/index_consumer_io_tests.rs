@@ -422,7 +422,7 @@ async fn component_ledger_old_tail_shutdown_and_typed_metadata_pressure() {
     let successor=next.read().await.segments[0].admission.clone();
     let mut credit=ComponentCredit::from_estimates(&admission,128,256,"old").unwrap();
     view.rotate_tail(next,&mut Vec::new(),&mut std::collections::BTreeMap::new(),
-        view::RotationBudget{max_segments:4,max_address_slots:100}).await.unwrap();
+        view::RotationBudget{max_segments:4,max_address_slots:100},0).await.unwrap();
     assert!(ComponentCredit::from_estimates(&admission,1,1,"late").is_err());
     // Already admitted old-generation work may finish, never on the successor.
     credit.append.pending.transfer(&admission,credit.identity).unwrap();

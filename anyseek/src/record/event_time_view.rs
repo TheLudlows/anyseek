@@ -1311,21 +1311,13 @@ impl View {
             let index = &retrieval.as_ref().expect("captured retrieval").index;
             let wal_tail = if needs_wal {
                 let (selection, work) = pin_metadata.expect("WAL read needs a fixed cut");
-                let root = index.read().await;
-                let packages = anchor.retained_packages();
-                let segment_count = root.segments.len();
-                // Package pins contain canonical paths, including the Windows
-                // extended path prefix. Compare against the same root identity.
-                let directory = std::fs::canonicalize(inner.journal.root()).map_err(storage)?;
-                if inner.index.detached_cache
-                    || segment_count != packages.len() + 1
-                    || !root.segments[1..].iter().zip(packages).all(|(segment, package)| {
-                        package.path(&directory)
-                            .is_ok_and(|path| path == segment.lexical.package_path())
-                    })
-                {
-                    return Err(RecordError::Busy.into());
-                }
+                // The retrieval publication binds the frozen cut and the
+                // successor slot to the same topology as this handle. The
+                // authoritative overlay must still span every write since it.
+                let index_seq = inner.index.frozen_through()
+                    .filter(|seq| *seq >= certified.seq)
+                    .ok_or(RecordError::Busy)?;
+                let segment_count = index.read().await.segments.len();
                 let recent = records.recent_rows()?;
                 work.charge(recent.len())?;
                 let rows = recent.values().filter(|row| {
@@ -1333,7 +1325,7 @@ impl View {
                         .is_some_and(|address| address % segment_count == 0)
                 }).cloned().collect();
                 Some(lexical::runtime_query::WalTail::new(
-                    certified.seq, inner.locations.len(), rows,
+                    index_seq, inner.locations.len(), rows,
                     selection.facets.clone(), selection.temporal.clone(),
                 ))
             } else {

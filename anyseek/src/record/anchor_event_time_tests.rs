@@ -1679,8 +1679,26 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
         tokio::spawn(async move { reader.query_time_mixed(request(), native_deadline()).await });
     wait_file(&root.join(".test-event-time-vector-worker-pause-entered")).await;
 
+    let lexical_gate = root.join(".test-lexical-consumer-pause");
+    let vector_gate = root.join(".test-vector-consumer-pause");
+    std::fs::write(&lexical_gate, b"hold").unwrap();
+    std::fs::write(&vector_gate, b"hold").unwrap();
+    let mut delete = write("delete-kept", "kept", "", ExpectedVersion::Match(1));
+    delete.document = None;
+    let batch = p.commit_writes(vec![
+        dated("update-after-seal", "tail", 28, ExpectedVersion::Match(2)),
+        delete,
+        dated("insert-after-seal", "added", 29, ExpectedVersion::Absent),
+    ]).await.unwrap();
+    let [CommittedItem::Committed(updated), CommittedItem::Committed(deleted), CommittedItem::Committed(inserted)] =
+        batch.results.as_slice() else { panic!("expected all three writes to commit"); };
+    let head = cut + 3;
+    assert_eq!((updated.seq, deleted.seq, inserted.seq), (cut + 1, cut + 2, head));
+    wait_file(&root.join(".test-lexical-consumer-started")).await;
+    wait_file(&root.join(".test-vector-consumer-started")).await;
+
     let merged = p.start_cache_merge_job(DEADLINE).unwrap().finish().await.unwrap();
-    assert_eq!(merged, cut);
+    assert_eq!(merged, head);
     {
         let inner = p.inner.lock().await;
         assert_eq!(inner.anchor.as_ref().unwrap().identity(), certificate);
@@ -1692,7 +1710,10 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
             "mixed reader must pin retired caches"
         );
     }
-    check_progress(p.committed_progress().await);
+    let progress = p.committed_progress().await;
+    assert_eq!(progress.committed_seq, Some(head));
+    assert_eq!((progress.lexical_seq, progress.vector_seq), (cut, cut));
+    assert!(progress.index_error.is_none() && !progress.recovery_required);
 
     std::fs::remove_file(vector).unwrap();
     // Reaching delivery confirms the old view scored and loaded the winners
@@ -1710,7 +1731,7 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
         "retired caches must be reclaimable after delivery"
     );
     let check_hits = |result: super::super::TimeVectorResult| {
-        assert_eq!(result.visible_seq, cut);
+        assert_eq!(result.visible_seq, head);
         let mut revisions = result
             .hits
             .iter()
@@ -1721,7 +1742,7 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
             })
             .collect::<Vec<_>>();
         revisions.sort_unstable();
-        assert_eq!(revisions, [("base", 1), ("kept", 1), ("tail", 2)]);
+        assert_eq!(revisions, [("added", 1), ("base", 1), ("tail", 3)]);
     };
     check_hits(
         p.query_time_mixed(request(), native_deadline())
@@ -1730,12 +1751,18 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
             .unwrap(),
     );
 
+    std::fs::remove_file(lexical_gate).unwrap();
+    std::fs::remove_file(vector_gate).unwrap();
+    p.inner.lock().await.index.drain_indexes().await.unwrap();
     p.finish_service_shutdown().await.unwrap();
     drop(p);
     let reopened = RecordPartition::open(&root, settings.max_journal_bytes)
         .await
         .unwrap();
-    check_progress(reopened.committed_progress().await);
+    let progress = reopened.committed_progress().await;
+    assert_eq!(progress.committed_seq, Some(head));
+    assert_eq!((progress.lexical_seq, progress.vector_seq), (head, head));
+    assert!(progress.index_error.is_none() && !progress.recovery_required);
     check_hits(
         reopened.query_time_mixed(request(), native_deadline())
             .await
