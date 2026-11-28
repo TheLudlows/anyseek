@@ -2198,6 +2198,7 @@ pub(crate) mod tests {
                 while PartitionJournal::validate_initial(size,minimum).is_err(){minimum+=1;}
                 if inner.config.max_journal_bytes==minimum {break;}inner.config.max_journal_bytes=minimum;
             }
+            inner.snapshot_bytes = checkpoint_codec::length(&inner.config, &inner.state).unwrap();
         }
         clock.set(now+7*86_400_000);settle_maintenance(&p).await;
         let inner=p.inner.lock().await;assert!(inner.healthy);assert_eq!(inner.state.history.floor,0);
