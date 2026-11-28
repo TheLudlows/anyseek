@@ -53,7 +53,7 @@ impl Context<'_> {
         successor.read().await.segments[0].lexical.admit_writer().await?;
         let budget=view::RotationBudget{max_segments:limit,
             max_address_slots:capacity::address_slots()?};
-        self.index.seal_cache_into_successor(successor,self.ordinals,self.locations,budget).await
+        self.index.seal_cache_into_successor(successor,self.ordinals,self.locations,budget,self.state.seq).await
     }
 }
 impl Context<'_> {

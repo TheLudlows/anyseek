@@ -1610,6 +1610,189 @@ async fn event_time_vector_cut_refuses_topology_handoff_and_group_publication() 
 }
 
 #[tokio::test]
+async fn mixed_query_delivers_pinned_view_across_cache_compaction() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("records");
+    let settings = config();
+    let p = RecordPartition::create(&root, settings.clone()).await.unwrap();
+    for id in ["base", "gone", "kept"] {
+        p.write(dated(id, id, 25, ExpectedVersion::Absent))
+            .await
+            .unwrap();
+    }
+    assert_eq!(build(&p).await, 3);
+
+    p.write(dated("first-tail", "tail", 26, ExpectedVersion::Absent))
+        .await
+        .unwrap();
+    assert_eq!(super::super::tests::seal_test_cache_tail(&p).await, 2);
+    p.write(dated("update-tail", "tail", 27, ExpectedVersion::Match(1)))
+        .await
+        .unwrap();
+    let mut delete = write("delete-base", "gone", "", ExpectedVersion::Match(1));
+    delete.document = None;
+    let cut = p.write(delete).await.unwrap().seq;
+    assert_eq!(cut, 6);
+    assert_eq!(super::super::tests::seal_test_cache_tail(&p).await, 3);
+
+    let (certificate, paths) = {
+        let inner = p.inner.lock().await;
+        let anchor = inner.anchor.as_ref().unwrap();
+        let selected = anchor.retained_packages()[0].path(&root).unwrap();
+        let sources = inner.index.capture_merge(3).await.unwrap().unwrap();
+        let paths = sources
+            .segments
+            .iter()
+            .map(|segment| segment.lexical.package_path().to_owned())
+            .collect::<Vec<_>>();
+        assert!(paths.iter().all(|path| path != &selected && path.is_dir()));
+        (anchor.identity().to_owned(), paths)
+    };
+    let request = || TimeMixedQuery {
+        window: TimeRange {
+            from_ms: Some(20),
+            to_ms: Some(30),
+        },
+        temporal: None,
+        lexical: Some("alpha".into()),
+        vector: Some((Embedding::F32(vec![1.0, 0.0]), AnnMode::All)),
+        entity: None,
+        facets: vec![],
+        fields: vec!["body".into()],
+        offset: 0,
+        length: 3,
+        rrf: Default::default(),
+    };
+    let check_progress = |progress: super::super::CommittedProgress| {
+        assert_eq!(progress.committed_seq, Some(cut));
+        assert_eq!((progress.lexical_seq, progress.vector_seq), (cut, cut));
+        assert!(progress.index_error.is_none() && !progress.recovery_required);
+    };
+    check_progress(p.committed_progress().await);
+    let check_hits = |result: super::super::TimeVectorResult, cut, expected: &[(&str, u64)]| {
+        assert_eq!(result.visible_seq, cut);
+        let mut revisions = result
+            .hits
+            .iter()
+            .map(|hit| {
+                assert_eq!(hit.channels.len(), 3);
+                assert_eq!(hit.record.document.as_ref().unwrap()["body"], "alpha");
+                (hit.record.record_id.as_str(), hit.record.version)
+            })
+            .collect::<Vec<_>>();
+        revisions.sort_unstable();
+        assert_eq!(revisions, expected);
+    };
+
+    let vector = root.join(".test-event-time-vector-worker-pause");
+    let delivery = root.join(".test-event-time-delivery-pause");
+    std::fs::write(&vector, b"hold").unwrap();
+    std::fs::write(&delivery, b"hold").unwrap();
+    let reader = p.clone();
+    let pending =
+        tokio::spawn(async move { reader.query_time_mixed(request(), native_deadline()).await });
+    wait_file(&root.join(".test-event-time-vector-worker-pause-entered")).await;
+
+    let lexical_gate = root.join(".test-lexical-consumer-pause");
+    let vector_gate = root.join(".test-vector-consumer-pause");
+    std::fs::write(&lexical_gate, b"hold").unwrap();
+    std::fs::write(&vector_gate, b"hold").unwrap();
+    let mut delete = write("delete-kept", "kept", "", ExpectedVersion::Match(1));
+    delete.document = None;
+    let batch = p.commit_writes(vec![
+        dated("update-after-seal", "tail", 28, ExpectedVersion::Match(2)),
+        delete,
+        dated("insert-after-seal", "added", 29, ExpectedVersion::Absent),
+    ]).await.unwrap();
+    let [CommittedItem::Committed(updated), CommittedItem::Committed(deleted), CommittedItem::Committed(inserted)] =
+        batch.results.as_slice() else { panic!("expected all three writes to commit"); };
+    let head = cut + 3;
+    assert_eq!((updated.seq, deleted.seq, inserted.seq), (cut + 1, cut + 2, head));
+    wait_file(&root.join(".test-lexical-consumer-started")).await;
+    wait_file(&root.join(".test-vector-consumer-started")).await;
+
+    let reject_install = root.join(".test-cache-merge-fail-before-install");
+    std::fs::write(&reject_install, b"hold").unwrap();
+    assert!(matches!(
+        p.start_cache_merge_job(DEADLINE).unwrap().finish().await,
+        Err(RecordError::Storage(_))
+    ));
+    std::fs::remove_file(reject_install).unwrap();
+    {
+        let inner = p.inner.lock().await;
+        assert_eq!(inner.anchor.as_ref().unwrap().identity(), certificate);
+        assert_eq!(inner.index.component_count().await, 4);
+        let live_paths = inner.index.storage_paths().await;
+        assert!(paths.iter().all(|path| live_paths.contains(path)));
+    }
+
+    let merged = p.start_cache_merge_job(DEADLINE).unwrap().finish().await.unwrap();
+    assert_eq!(merged, head);
+    {
+        let inner = p.inner.lock().await;
+        assert_eq!(inner.anchor.as_ref().unwrap().identity(), certificate);
+        assert_eq!(inner.index.component_count().await, 3);
+        let live_paths = inner.index.storage_paths().await;
+        assert!(paths.iter().all(|path| !live_paths.contains(path)));
+        assert!(
+            paths.iter().all(|path| path.is_dir()),
+            "mixed reader must pin retired caches"
+        );
+    }
+    let progress = p.committed_progress().await;
+    assert_eq!(progress.committed_seq, Some(head));
+    assert_eq!((progress.lexical_seq, progress.vector_seq), (cut, cut));
+    assert!(progress.index_error.is_none() && !progress.recovery_required);
+
+    std::fs::remove_file(vector).unwrap();
+    // The old view scores and loads the same winners after cache installation.
+    wait_file(&root.join(".test-event-time-delivery-started")).await;
+    std::fs::remove_file(delivery).unwrap();
+    check_hits(
+        pending.await.unwrap().map_err(EventTimeError::record_error).unwrap(),
+        cut,
+        &[("base", 1), ("kept", 1), ("tail", 2)],
+    );
+
+    p.inner.lock().await.reclaim_anchor_objects().await.unwrap();
+    assert!(
+        paths.iter().all(|path| !path.exists()),
+        "retired caches must be reclaimable after delivery"
+    );
+    let expected = [("added", 1), ("base", 1), ("tail", 3)];
+    check_hits(
+        p.query_time_mixed(request(), native_deadline())
+            .await
+            .map_err(EventTimeError::record_error)
+            .unwrap(),
+        head,
+        &expected,
+    );
+
+    std::fs::remove_file(lexical_gate).unwrap();
+    std::fs::remove_file(vector_gate).unwrap();
+    p.inner.lock().await.index.drain_indexes().await.unwrap();
+    p.finish_service_shutdown().await.unwrap();
+    drop(p);
+    let reopened = RecordPartition::open(&root, settings.max_journal_bytes)
+        .await
+        .unwrap();
+    let progress = reopened.committed_progress().await;
+    assert_eq!(progress.committed_seq, Some(head));
+    assert_eq!((progress.lexical_seq, progress.vector_seq), (head, head));
+    assert!(progress.index_error.is_none() && !progress.recovery_required);
+    check_hits(
+        reopened.query_time_mixed(request(), native_deadline())
+            .await
+            .map_err(EventTimeError::record_error)
+            .unwrap(),
+        head,
+        &expected,
+    );
+    reopened.finish_service_shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn event_time_vector_charges_positioned_ranges_and_bytes_through_delivery() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("records");
@@ -1915,32 +2098,31 @@ async fn event_time_vector_meters_filter_width_and_fusion_before_delivery() {
         .map_err(EventTimeError::record_error)
         .unwrap();
     assert_eq!(narrow.hits[0].record.record_id, "row-00");
-    let (window, vector, work_before_fusion) = p
-        .probe_event_time_vector_cut(25..26, 1, 4096, vec![filter(24)], native_deadline())
+    let (control, spent_wide) = run(24, 4096)
         .await
+        .map_err(EventTimeError::record_error)
         .unwrap();
-    assert_eq!(hit_ids(&window), ["row-00"]);
-    assert_eq!(vector, ["row-23"]);
-    assert!(spent_narrow < work_before_fusion);
-    // Two insertions (4 + 5 units) and materialization (2 units), followed
-    // by one ordering comparison. Refusal in either phase yields no page.
-    for budget in [spent_narrow, work_before_fusion, work_before_fusion + 11] {
+    assert!(spent_narrow < spent_wide);
+    // Budget exhaustion during scoring or final fusion suppresses the page.
+    for budget in [spent_narrow, spent_wide - 1] {
         assert!(
             matches!(run(24, budget).await, Err(EventTimeError::Record(RecordError::Rejected(message)))
             if message == "shared query work budget exhausted")
         );
     }
-    let (wide, spent_wide) = run(24, work_before_fusion + 13)
+    let (wide, exact) = run(24, spent_wide)
         .await
         .map_err(EventTimeError::record_error)
         .unwrap();
-    assert_eq!(spent_wide, work_before_fusion + 13);
+    assert_eq!(exact, spent_wide);
+    assert_eq!(wide.visible_seq, control.visible_seq);
+    assert_eq!(wide.hits[0].score, control.hits[0].score);
     assert_eq!(wide.hits[0].record.record_id, "row-00"); // Equal lane ranks break ties by ID.
     assert_eq!(wide.hits[0].channels[0].channel, "time");
 }
 
 #[tokio::test]
-async fn event_time_vector_cut_rejects_expiry_outside_the_time_window_and_version_changes() {
+async fn event_time_vector_delivery_checks_expiry_and_preserves_selected_version() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("records");
     let p = RecordPartition::create(&root, config()).await.unwrap();
@@ -2001,10 +2183,16 @@ async fn event_time_vector_cut_rejects_expiry_outside_the_time_window_and_versio
         }
         std::fs::remove_file(&gate).unwrap();
         std::fs::remove_file(&started).unwrap();
-        assert!(matches!(
-            pending.await.unwrap(),
-            Err(EventTimeError::Record(RecordError::Busy))
-        ));
+        let result = pending.await.unwrap();
+        if expiry {
+            assert!(matches!(result, Err(EventTimeError::Record(RecordError::Busy))));
+        } else {
+            let captured = result.map_err(EventTimeError::record_error).unwrap();
+            assert_eq!(captured.visible_seq, 2);
+            assert_eq!(captured.hits.len(), 1);
+            assert_eq!(captured.hits[0].record.record_id, "base");
+            assert_eq!(captured.hits[0].record.version, 1);
+        }
     }
     let output = p
         .query_time_vector(request(), native_deadline())
@@ -2061,7 +2249,7 @@ async fn event_time_window_refuses_oversize_suffix_without_changing_ordinary_rea
 }
 
 #[tokio::test]
-async fn four_channel_read_budget_and_both_watermarks_share_the_certified_cut() {
+async fn four_channel_pins_cut_and_shares_positioned_read_budget() {
     let temp = tempfile::tempdir().unwrap();
     let mut settings = config();
     settings.schema.extend(
@@ -2193,8 +2381,8 @@ async fn four_channel_read_budget_and_both_watermarks_share_the_certified_cut() 
     for cursor in [&p.indexes.vector, &p.indexes.lexical] {
         let guard = output.pin().await.unwrap();
         guard.deliver(|| ()).unwrap();
-        cursor.store(four.visible_seq - 1, std::sync::atomic::Ordering::Release);
-        assert!(matches!(guard.deliver(|| ()), Err(RecordError::Busy)));
+        cursor.store(four.visible_seq + 1, std::sync::atomic::Ordering::Release);
+        guard.deliver(|| ()).unwrap();
         cursor.store(four.visible_seq, std::sync::atomic::Ordering::Release);
     }
 }

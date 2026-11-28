@@ -180,11 +180,11 @@ struct EntityPublication {
 }
 
 impl EntityPublication {
-    fn check(&self, inner: &Inner) -> Result<(), RecordError> {
+    fn check(&self, inner: &Inner, require_current_cut: bool) -> Result<(), RecordError> {
         if !inner.healthy {
             return Err(RecordError::RecoveryRequired);
         }
-        if inner.state.seq != self.cut
+        if (require_current_cut && inner.state.seq != self.cut)
             || inner.state.group_publication_revision() != self.group_revision
             || inner
                 .anchor
@@ -266,8 +266,10 @@ impl EntityFrameOutput {
 
 impl EntityFrameGuard<'_> {
     pub(crate) fn deliver<T>(&self, handoff: impl FnOnce() -> T) -> Result<T, RecordError> {
-        self.output.publication.check(&self.inner)?;
-        if let Some(retrieval) = &self.output.retrieval {
+        let retrieval = self.output.retrieval.as_ref();
+        let require_current_cut = retrieval.is_none_or(|retrieval| retrieval.requires_current_cut());
+        self.output.publication.check(&self.inner, require_current_cut)?;
+        if let Some(retrieval) = retrieval {
             retrieval.check(&self.inner, self.output.publication.cut)?;
         }
         self.output.barrier.deliver(|| {
@@ -405,7 +407,7 @@ impl PreparedEntityPaths {
             .await
             .map_err(|_| RecordError::Busy)?;
         let snapshot = &self.view.snapshot;
-        snapshot.publication.check(&inner)?;
+        snapshot.publication.check(&inner, true)?;
         // Versions and canonical claims are immutable at the checked cut.
         // Bill each role before moving the complete result across the barrier.
         let roles = self.paths.seeds.len()

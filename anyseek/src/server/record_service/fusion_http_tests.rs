@@ -36,12 +36,12 @@ fn apply_expiry(row: &mut Value, expiry: Option<(&str, u64)>) {
     }
 }
 
-async fn initialize(app: &Router) {
+async fn initialize(app: &Router, vector: Value) {
     let (status, body) = namespace_api(
         app, "POST", "/api/v1/index", TENANT,
         Some(json!({
             "operation_id":OperationId::new("four-create".into()),"collection_id":"graph",
-            "config":{"index_name":"graph","tokenizer":"TantivySimpleV1","vector":{"dimensions":2},"schema":[
+            "config":{"index_name":"graph","tokenizer":"TantivySimpleV1","vector":vector,"schema":[
                 {"field":"body","field_type":"Text","store":true,"index_lexical":true},
                 {"field":"private","field_type":"Text","store":false},
                 {"field":"vector","field_type":"Json","index_vector":true},
@@ -236,7 +236,7 @@ async fn four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal() {
     let service = open(&root).await;
     let app = router(service.clone());
     let sdk = LocalEngine::from_test_service(service.clone());
-    initialize(&app).await;
+    initialize(&app, json!({"dimensions":2})).await;
     let cut = populate(&app, None, true).await;
     build_at(&app, TENANT, EVENT_TIME_CHECKPOINT_PATH, cut).await;
     let (status, missing) = decode(http(&app, TENANT, request()).await).await;
@@ -433,6 +433,94 @@ async fn four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal() {
 }
 
 #[tokio::test]
+async fn four_channel_ordinary_commit_preserves_the_selected_cut() {
+    for (lagging, vector) in [
+        (true, json!({"dimensions":2})),
+        (false, json!({"dimensions":2})),
+        (true, json!({"dimensions":2,"quantization":"TurboQuantI8"})),
+    ] {
+        assert_four_channel_selected_cut(lagging, vector).await;
+    }
+}
+
+async fn assert_four_channel_selected_cut(lagging: bool, vector: Value) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = LocalEngine::from_test_service(service.clone());
+    initialize(&app, vector).await;
+    let indexed = populate(&app, None, false).await;
+    build_at(&app, TENANT, EVENT_TIME_CHECKPOINT_PATH, indexed).await;
+    build_at(&app, TENANT, CHECKPOINT_PATH, indexed).await;
+    let entry = service.catalog.collection_entry(TENANT, "graph").await.unwrap();
+    let directory = root.join(entry.directory());
+    let lexical_gate = directory.join(".test-lexical-consumer-pause");
+    let vector_gate = directory.join(".test-vector-consumer-pause");
+    if lagging {
+        std::fs::write(&lexical_gate, b"pause").unwrap();
+        std::fs::write(&vector_gate, b"pause").unwrap();
+    }
+
+    let ingest = |operation_id: &str, expected: Value, body: &str| {
+        let mut doc = document("tail", body);
+        doc["vector"] = json!([1,0]);
+        doc["entity_ids"] = json!(["app:B"]);
+        json!({"records":[{
+            "operation_id":OperationId::new(operation_id.into()),"record_id":"tail",
+            "expected":expected,"document":doc,"temporal":{"event_time_ms":25}
+        }]})
+    };
+    let call = |payload| namespace_api(
+        &app, "POST", "/api/v1/index/graph/ingest", TENANT, Some(payload),
+    );
+    let (status, receipt) = call(ingest("four-tail-v1", json!("Absent"), "compressor old")).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 1);
+    let record = service.record(TENANT, "graph").await.unwrap();
+    let expected = if lagging { indexed } else { indexed + 1 };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if (progress.lexical_seq, progress.vector_seq) == (expected, expected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+
+    let pending = http(&app, TENANT, request()).await;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let (status, receipt) = call(ingest("four-tail-v2", json!({"Match":1}), "compressor new")).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 2);
+    let (status, pinned) = decode(pending).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["visible_seq"], indexed + 1);
+    let old = hits_by_id(&pinned)["tail"];
+    assert_eq!(old["record"]["version"], 1);
+    assert_eq!(old["record"]["document"]["body"], "compressor old");
+    assert_eq!(old["channels"].as_array().unwrap().len(), 4);
+
+    let next = embedded(&sdk, request()).await.unwrap();
+    assert_eq!(next["visible_seq"], indexed + 2);
+    let new = hits_by_id(&next)["tail"];
+    assert_eq!(new["record"]["version"], 2);
+    assert_eq!(new["record"]["document"]["body"], "compressor new");
+    assert_eq!(new["channels"].as_array().unwrap().len(), 4);
+
+    let withdrawn = http(&app, TENANT, request()).await;
+    assert_eq!(withdrawn.status(), StatusCode::OK);
+    if lagging {
+        std::fs::remove_file(lexical_gate).unwrap();
+        std::fs::remove_file(vector_gate).unwrap();
+    }
+    replace(&app, TENANT, 1, declaration(false, None)).await;
+    closes_without_data(withdrawn, "edge withdrawal after four-channel capture").await;
+}
+
+#[tokio::test]
 async fn four_channel_ttl_fences_each_lane_and_off_page_proof() {
     for role in [
         "time-only",
@@ -446,7 +534,7 @@ async fn four_channel_ttl_fences_each_lane_and_off_page_proof() {
         let service = open(&temp.path().join("catalog")).await;
         let app = router(service.clone());
         let sdk = Arc::new(LocalEngine::from_test_service(service.clone()));
-        initialize(&app).await;
+        initialize(&app, json!({"dimensions":2})).await;
         let partition = service.record(TENANT, "graph").await.unwrap();
         let (clock, now) = crate::record::tests::test_clock(&partition).await;
         let expiry = now + 120_000;

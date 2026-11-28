@@ -60,14 +60,22 @@ mod tests {
         config.max_operations = legacy_limit;
         let partition = RecordPartition::create(&path, config.clone()).await.unwrap();
         let mut state = partition.inner.lock().await.state.try_clone().unwrap();
-        // Seed canonical state without an fsync for every fixture row. The next
-        // write uses the regular write path, and reopening decodes the checkpoint and WAL.
+        // Seed a verified checkpoint without an fsync for every fixture row.
+        // Release the in-memory seed before opening the serving view so this
+        // capacity test does not retain two complete histories in one process.
         let seed_count = legacy_limit as u64 + 1;
         for seq in 1..=seed_count {
             apply(&mut state, &seed_record(seq)).unwrap();
         }
         state.admit_bytes(state_proof::length(&state).unwrap()).unwrap();
-        partition.inner.lock().await.publish_anchor_state(state, false).await.unwrap();
+        {
+            let (payload, _payload_memory, _disk) = anchor::snapshot_payload(&path, &config, &state).await.unwrap();
+            drop(state);
+            partition.inner.lock().await.journal.checkpoint(&payload).unwrap();
+        }
+        partition.finish_service_shutdown().await.unwrap();
+        drop(partition);
+        let partition = RecordPartition::open(&path, config.max_journal_bytes).await.unwrap();
         let last = tests::write("last", "last", "alpha terminal", ExpectedVersion::Absent);
         let receipt = partition.write(last.clone()).await.unwrap();
         assert_eq!(receipt.seq, seed_count + 1);

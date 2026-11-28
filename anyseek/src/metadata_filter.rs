@@ -1,7 +1,7 @@
 //! Shared schema validation and per-shard metadata predicates for all search modes.
 use crate::{
-    component::FacetReader,
-    index::{FieldType, SchemaField, VectorSegment},
+    component::{FacetPrefix, FacetReader},
+    index::{FacetField, FieldType, SchemaField, VectorSegment},
     record::RecordError,
     search::FacetFilter,
     utils::{read_f64, read_i64, read_u32},
@@ -238,29 +238,91 @@ pub(crate) fn compile_filters(
 #[inline]
 pub(crate) fn is_facet_filter(
     reader: &mut FacetReader<'_>,
+    fields: &[FacetField],
     filters: &[FilterSparse],
     doc_id: usize,
 ) -> Result<bool, crate::record::RecordError> {
-    for (filter, field) in filters.iter().zip(&reader.segment.facets) {
+    for (filter, field) in filters.iter().zip(fields) {
         if matches!(filter, FilterSparse::None) {
             continue;
         }
-        let bytes = reader.read(doc_id, field)?;
-        if bytes[crate::component::field_width(&field.field_type) - 1] == 0 {
-            return Ok(true);
-        }
-        if matches!(field.field_type, FieldType::String | FieldType::StringSet)
-            && read_u32(&bytes, 0) as usize >= field.values.len()
-        {
-            return Err(crate::record::RecordError::Storage(
-                "invalid metadata dictionary index".into(),
-            ));
-        }
-        if rejects(filter, &bytes, 0) {
+        let bytes = reader.read(doc_id, field.offset, &field.field_type)?;
+        if reject_field(filter, &field.field_type, field.values.len(), &bytes)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Resolve string predicates while the dictionaries belong to the selected
+/// cut. Scoring only needs the resulting IDs and the same metadata row prefix.
+pub(crate) struct PinnedFacets {
+    prefix: FacetPrefix,
+    fields: Vec<PinnedField>,
+    pub(crate) cost: usize,
+    _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedField {
+    offset: usize,
+    field_type: FieldType,
+    values: usize,
+    predicate: FilterSparse,
+}
+
+impl PinnedFacets {
+    pub(crate) fn capture(
+        shard: &VectorSegment,
+        filters: &[FacetFilter],
+        work: &crate::search::QueryWork,
+    ) -> Result<Self, RecordError> {
+        let bytes = metered_workspace_bytes(shard, filters, work)?;
+        let memory = crate::record::build_budget::admit_memory(
+            bytes, crate::resources::Scope::current().as_ref(),
+        )?;
+        let compiled = compile_filters(shard, filters).map_err(RecordError::Rejected)?;
+        let cost = filter_work(&compiled);
+        let fields = compiled.into_iter().zip(&shard.facets)
+            .filter(|(predicate, _)| !matches!(predicate, FilterSparse::None))
+            .map(|(predicate, field)| PinnedField {
+                offset: field.offset,
+                field_type: field.field_type.clone(),
+                values: field.values.len(),
+                predicate,
+            })
+            .collect();
+        Ok(Self { prefix: shard.facet_prefix(), fields, cost, _memory: memory })
+    }
+
+    pub(crate) fn reader(&self) -> FacetReader<'_> {
+        self.prefix.reader()
+    }
+
+    pub(crate) fn accepts(
+        &self, reader: &mut FacetReader<'_>, doc_id: usize,
+    ) -> Result<bool, RecordError> {
+        for field in &self.fields {
+            let bytes = reader.read(doc_id, field.offset, &field.field_type)?;
+            if reject_field(&field.predicate, &field.field_type, field.values, &bytes)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn reject_field(
+    filter: &FilterSparse, field_type: &FieldType, values: usize, bytes: &[u8; 9],
+) -> Result<bool, RecordError> {
+    if bytes[crate::component::field_width(field_type) - 1] == 0 {
+        return Ok(true);
+    }
+    if matches!(field_type, FieldType::String | FieldType::StringSet)
+        && read_u32(bytes, 0) as usize >= values
+    {
+        return Err(RecordError::Storage("invalid metadata dictionary index".into()));
+    }
+    Ok(rejects(filter, bytes, 0))
 }
 
 #[inline]

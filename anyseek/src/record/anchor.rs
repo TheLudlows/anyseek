@@ -810,7 +810,7 @@ impl Inner {
         let fenced=self.output.read().map_err(|_|RecordError::RecoveryRequired)?.fenced;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
         self.healthy=false;
-        self.index.seal_into_successor(&root,successor,&mut self.ordinals,&mut self.locations,budget,closure_limit(self.config.max_journal_bytes)?).await?;
+        self.index.seal_into_successor(&root,successor,&mut self.ordinals,&mut self.locations,budget,closure_limit(self.config.max_journal_bytes)?,self.state.seq).await?;
         self.healthy=true;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=fenced;
         Ok(())
@@ -839,7 +839,7 @@ impl Inner {
         let fenced=self.output.read().map_err(|_|RecordError::RecoveryRequired)?.fenced;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
         self.healthy=false;
-        self.index.seal_cache_into_successor(successor,&mut self.ordinals,&mut self.locations,budget).await?;
+        self.index.seal_cache_into_successor(successor,&mut self.ordinals,&mut self.locations,budget,self.state.seq).await?;
         self.healthy=true;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=fenced;
         if self.index.component_count().await>=limit && self.maintenance_requested.is_none() {
@@ -944,7 +944,7 @@ impl Inner {
             max_segments:index.component_count().await+1,
             max_address_slots:capacity::address_slots()?,
         };
-        index.rotate_tail(tail,&mut ordinals,&mut locations,budget).await?;
+        index.rotate_tail(tail,&mut ordinals,&mut locations,budget,next_seq).await?;
         #[cfg(test)]
         if root.join(".test-anchor-reject-loaded").exists() {
             return Err(storage("injected loaded candidate rejection before certificate"));

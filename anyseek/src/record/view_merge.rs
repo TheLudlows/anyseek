@@ -188,6 +188,8 @@ impl RetrievalView {
             source.visibility.invalidate();
         }
         root.segments = next_segments;
+        // Verified replacements inherit the frozen cut. The mutable component
+        // and its position are unchanged, even when its consumers are behind.
         self.physical_versions = physical_versions;
         self.retired = masks;
         *ordinals = mapped; *locations = next_locations;
@@ -201,12 +203,12 @@ impl RetrievalView {
     /// Record certificate or retaining a second authoritative file inventory.
     pub(in crate::record) async fn seal_cache_into_successor(
         &mut self, new_tail: VectorIndexArc, ordinals: &mut Vec<String>,
-        locations: &mut BTreeMap<String, usize>, budget: RotationBudget,
+        locations: &mut BTreeMap<String, usize>, budget: RotationBudget, sequence: u64,
     ) -> Result<(), RecordError> {
         self.drain_indexes().await?;
         self.tail.commit().await.map_err(storage)?;
         self.tail.read().await.segments[0].lexical.seal().await?;
-        self.rotate_tail(new_tail, ordinals, locations, budget).await?;
+        self.rotate_tail(new_tail, ordinals, locations, budget, sequence).await?;
         self.detached_cache = true;
         Ok(())
     }

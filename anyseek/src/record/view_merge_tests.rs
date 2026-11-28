@@ -6,9 +6,9 @@ async fn freeze(p: &RecordPartition) {
     let root = inner.journal.root().to_owned();
     let target = root.join(format!("cache-{:032x}", rand::random::<u128>()));
     let (tail, _) = build_at(&root, &target, &inner.config, &State::default()).await.unwrap();
-    let Inner { index, ordinals, locations, .. } = &mut *inner;
+    let Inner { index, ordinals, locations, state, .. } = &mut *inner;
     index.seal_cache_into_successor(tail, ordinals, locations,
-        RotationBudget { max_segments: 16, max_address_slots: 100_000 }).await.unwrap();
+        RotationBudget { max_segments: 16, max_address_slots: 100_000 }, state.seq).await.unwrap();
 }
 async fn prepare(p: &RecordPartition) -> (MergeSources, VectorIndexArc) {
     let (sources, state, settings, root) = {

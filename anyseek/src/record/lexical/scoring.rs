@@ -131,7 +131,7 @@ impl<'a> QueryStatistics<'a> {
                     &view.snapshot.field_totals
                 }
                 LiveSelection::Ordinals(live) => {
-                    for &ordinal in live {
+                    for &ordinal in live.iter() {
                         if let Some(work) = &work {
                             work.charge(field_count)?;
                         }
@@ -495,7 +495,7 @@ impl<'a> CorpusView<'a> {
                 }
                 live.insert(ordinal);
             }
-            views.push(ActiveView { snapshot, live: LiveSelection::Ordinals(live) });
+            views.push(ActiveView { snapshot, live: LiveSelection::Ordinals(Arc::new(live)) });
         }
         Ok(Self { views })
     }

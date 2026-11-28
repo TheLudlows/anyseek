@@ -10,6 +10,9 @@ pub(super) struct RotationBudget {
 pub(super) struct RetrievalView {
     query: VectorIndexArc,
     tail: VectorIndexArc,
+    // The frozen components cover this Record cut. Slot zero is the successor
+    // created empty at that cut and can be replaced by the committed WAL suffix.
+    frozen_through: Option<u64>,
     pub(super) physical_versions: usize,
     // Ordered like query components after the mutable tail, before certified packages.
     pub(super) pending_seals: Vec<segment::Package>,
@@ -185,6 +188,7 @@ impl RetrievalView {
         Self {
             query: index.clone(),
             tail: index,
+            frozen_through: None,
             physical_versions: ordinals.iter().filter(|key| !key.is_empty()).count(),
             pending_seals: Vec::new(),
             detached_cache: false,
@@ -199,15 +203,19 @@ impl RetrievalView {
         }
     }
     /// Install a new empty tail under the exclusive partition publication guard.
-    /// The persistence orchestrator must certify the old tail's segment before
-    /// invoking this transition; it grants no publication authority itself.
+    /// The caller has drained and sealed the old tail or authenticated a
+    /// loaded checkpoint at `sequence`. This publishes a retrieval cut only.
     pub(super) async fn rotate_tail(
         &mut self,
         new_tail: VectorIndexArc,
         ordinals: &mut Vec<String>,
         locations: &mut BTreeMap<String, usize>,
         budget: RotationBudget,
+        sequence: u64,
     ) -> Result<(), RecordError> {
+        if self.frozen_through.is_some_and(|previous| sequence < previous) {
+            return Err(storage("frozen retrieval cut regressed"));
+        }
         let tail_root = new_tail.read().await;
         if Arc::ptr_eq(&self.query, &new_tail)
             || tail_root.segments.len() != 1
@@ -299,9 +307,14 @@ impl RetrievalView {
         }
         *ordinals = mapped;
         self.tail = new_tail;
+        self.frozen_through = Some(sequence);
         self.lexical = None; // predecessor was drained before seal
         self.vector=None; self.reserved_rows=None; self.retired.clear();
         Ok(())
+    }
+
+    pub(super) fn frozen_through(&self) -> Option<u64> {
+        self.frozen_through
     }
 
     pub(super) async fn stable_tail_path(&self, root: &Path) -> Option<PathBuf> {
@@ -319,6 +332,7 @@ impl RetrievalView {
     pub(super) async fn seal_into_successor(
         &mut self, root: &Path, new_tail: VectorIndexArc, ordinals: &mut Vec<String>,
         locations: &mut BTreeMap<String,usize>, budget: RotationBudget, limit: u64,
+        sequence: u64,
     ) -> Result<(),RecordError> {
         self.drain_indexes().await?;
         let path=self.stable_tail_path(root).await.ok_or_else(||storage("tail lacks stable package identity"))?;
@@ -328,7 +342,7 @@ impl RetrievalView {
         let native=self.tail.read().await.segments[0].lexical.clone();
         native.seal().await?;
         let package=segment::Package::seal(root,&path,id,limit)?;
-        self.rotate_tail(new_tail,ordinals,locations,budget).await?;
+        self.rotate_tail(new_tail,ordinals,locations,budget,sequence).await?;
         // No fallible step after handoff. Native runtime pins in the query view
         // retain every private predecessor until replacement or recovery.
         self.pending_seals.insert(0,package);
@@ -558,6 +572,7 @@ mod tests {
                 index,
                 ordinals,
                 locations,
+                state,
                 ..
             } = &mut *inner;
             let original = ordinals.clone();
@@ -575,6 +590,7 @@ mod tests {
                         max_segments: 4,
                         max_address_slots: 100,
                     },
+                    state.seq,
                 );
                 tokio::pin!(pending);
                 assert!(futures::poll!(pending.as_mut()).is_pending());
@@ -593,6 +609,7 @@ mod tests {
                         max_segments: 4,
                         max_address_slots: 100,
                     },
+                    state.seq,
                 )
                 .await
                 .unwrap();
@@ -633,6 +650,7 @@ mod tests {
                 index,
                 ordinals,
                 locations,
+                state,
                 ..
             } = &mut *inner;
             let old_ordinals = ordinals.clone();
@@ -649,7 +667,7 @@ mod tests {
             ] {
                 assert!(matches!(
                     index
-                        .rotate_tail(tail.clone(), ordinals, locations, budget)
+                        .rotate_tail(tail.clone(), ordinals, locations, budget, state.seq)
                         .await,
                     Err(RecordError::Rejected(_))
                 ));
@@ -666,6 +684,7 @@ mod tests {
                         max_segments: 4,
                         max_address_slots: 100,
                     },
+                    state.seq,
                 )
                 .await
                 .unwrap();
@@ -703,6 +722,7 @@ mod tests {
                 index,
                 ordinals,
                 locations,
+                state,
                 ..
             } = &mut *inner;
             index
@@ -714,6 +734,7 @@ mod tests {
                         max_segments: 4,
                         max_address_slots: 100,
                     },
+                    state.seq,
                 )
                 .await
                 .unwrap();
@@ -756,6 +777,7 @@ mod tests {
                 index,
                 ordinals,
                 locations,
+                state,
                 ..
             } = &mut *inner;
             let previous = index.query.read().await.segments.len();
@@ -775,6 +797,7 @@ mod tests {
                         max_segments: 8,
                         max_address_slots: 10000,
                     },
+                    state.seq,
                 )
                 .await
                 .unwrap();

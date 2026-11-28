@@ -1518,7 +1518,7 @@ impl RecordPartition {
                 max_segments:index.component_count().await+1,
                 max_address_slots:capacity::address_slots()?,
             };
-            index.rotate_tail(tail,&mut ordinals,&mut locations,budget).await?;
+            index.rotate_tail(tail,&mut ordinals,&mut locations,budget,state.seq).await?;
         }
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let mut inner=Inner {
@@ -2198,6 +2198,7 @@ pub(crate) mod tests {
                 while PartitionJournal::validate_initial(size,minimum).is_err(){minimum+=1;}
                 if inner.config.max_journal_bytes==minimum {break;}inner.config.max_journal_bytes=minimum;
             }
+            inner.snapshot_bytes = checkpoint_codec::length(&inner.config, &inner.state).unwrap();
         }
         clock.set(now+7*86_400_000);settle_maintenance(&p).await;
         let inner=p.inner.lock().await;assert!(inner.healthy);assert_eq!(inner.state.history.floor,0);

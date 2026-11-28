@@ -35,6 +35,12 @@ async fn open(root: &FsPath) -> Arc<Service> {
     .unwrap()
 }
 
+async fn stop_periodic_sweep(service: &Service) {
+    let sweep = service.reclamation.lock().unwrap().take().unwrap();
+    sweep.abort();
+    assert!(sweep.await.unwrap_err().is_cancelled());
+}
+
 async fn build(app: &Router, headers: HeaderMap, collection: &str) -> (StatusCode, Value) {
     let mut request = axum::http::Request::builder().method("POST").uri(BUILD);
     *request.headers_mut().unwrap() = headers;
@@ -164,8 +170,12 @@ fn mixed_row(nonce: &str, id: &str, expiry: Option<u64>) -> Value {
 }
 
 async fn write_mixed(app: &Router, rows: Vec<Value>) {
+    write_mixed_to(app, BATCH, rows).await;
+}
+
+async fn write_mixed_to(app: &Router, path: &str, rows: Vec<Value>) {
     let (status, body) =
-        namespace_api(app, "POST", BATCH, "tenant", Some(json!({"writes":rows}))).await;
+        namespace_api(app, "POST", path, "tenant", Some(json!({"writes":rows}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for result in body["results"].as_array().unwrap() {
         assert_eq!(result["code"], "applied", "{body}");
@@ -530,6 +540,104 @@ async fn event_time_ann_opt_in_shares_a_cut_through_http_sdk_and_reopen() {
 }
 
 #[tokio::test]
+async fn event_time_ann_probes_frozen_clusters_and_scores_the_committed_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = local::LocalEngine::from_test_service(service.clone());
+    create_ann_fixture_collection(&service, "window", json!({"dimensions":2})).await;
+    for start in [0, 60] {
+        let rows = (start..start + 60).map(|ordinal| {
+            let id = format!("seed-{ordinal:03}");
+            let mut row = mixed_row(&id, &id, None);
+            row["document"] = if ordinal < 24 {
+                json!({"body":"seed","tags":["winner"],"vector":[1,0]})
+            } else {
+                json!({"body":"seed","tags":["loser"],"vector":[0,1]})
+            };
+            row
+        }).collect();
+        write_mixed(&app, rows).await;
+    }
+    assert_eq!(
+        build(&app, master_headers(), "window").await,
+        (StatusCode::OK, json!({"indexed_seq":120}))
+    );
+    let mut request = ann_request();
+    request["recall"]["time"] = json!({"from_ms":500,"to_ms":501});
+    request["filter"] = json!([{"StringSet":{"field":"tags","filter":["loser"]}}]);
+    let (status, pruned) = request_mixed(&app, "window", "tenant", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pruned}");
+    assert_eq!(pruned["hits"], json!([]));
+
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let lexical_gate = directory.join(".test-lexical-consumer-pause");
+    let vector_gate = directory.join(".test-vector-consumer-pause");
+    std::fs::write(&lexical_gate, b"pause").unwrap();
+    std::fs::write(&vector_gate, b"pause").unwrap();
+    let mut tail = mixed_row("ann-wal-tail", "tail", None);
+    tail["document"] = json!({"body":"needle","tags":["loser"],"vector":[1,0]});
+    let (status, ingested) = namespace_api(
+        &app, "POST", "/api/v1/index/window/ingest", "tenant",
+        Some(json!({"records":[tail]})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{ingested}");
+    assert_eq!(ingested["results"][0]["receipt"]["seq"], 121);
+    wait_marker(&directory.join(".test-lexical-consumer-started")).await;
+    wait_marker(&directory.join(".test-vector-consumer-started")).await;
+
+    let record = service.record("tenant", "window").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(121), 120, 120));
+    let (status, narrow) = request_mixed(&app, "window", "tenant", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{narrow}");
+    assert_eq!(narrow["visible_seq"], 121);
+    assert_eq!(narrow["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(narrow["hits"][0]["record"]["record_id"], "tail");
+    assert_eq!(narrow["hits"][0]["channels"][0]["raw_score"], 1.0);
+
+    let mut three = request.clone();
+    three["query"] = json!("needle");
+    let (status, fused) = request_mixed(&app, "window", "tenant", three.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{fused}");
+    assert_eq!(fused["visible_seq"], 121);
+    assert_eq!(fused["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(fused["hits"][0]["record"]["record_id"], "tail");
+    assert_eq!(fused["hits"][0]["channels"][0]["channel"], "lexical");
+    assert_eq!(fused["hits"][0]["channels"][1]["channel"], "vector");
+    let embedded = sdk.query_time_ann("tenant", "window", serde_json::from_value(three).unwrap()).await.unwrap();
+    let embedded: Value = serde_json::from_slice(&serde_json::to_vec(&embedded).unwrap()).unwrap();
+    assert_eq!(embedded["hits"], fused["hits"]);
+
+    let mut wide = request.clone();
+    wide["nprobe"] = json!(2);
+    let (status, probed) = request_mixed(&app, "window", "tenant", wide).await;
+    assert_eq!(status, StatusCode::OK, "{probed}");
+    assert_eq!(probed["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(probed["hits"][0], narrow["hits"][0]);
+    assert_eq!(probed["hits"][1]["record"]["record_id"], "seed-024");
+
+    std::fs::remove_file(lexical_gate).unwrap();
+    std::fs::remove_file(vector_gate).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if progress.lexical_seq == 121 && progress.vector_seq == 121 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let (status, caught_up) = request_mixed(&app, "window", "tenant", request).await;
+    assert_eq!(status, StatusCode::OK, "{caught_up}");
+    assert_eq!(caught_up["visible_seq"], 121);
+    assert_eq!(caught_up["hits"], narrow["hits"]);
+}
+
+#[tokio::test]
 async fn event_time_ann_rejects_ambiguous_requests_and_unsupported_layouts() {
     let temp = tempfile::tempdir().unwrap();
     let service = open(&temp.path().join("catalog")).await;
@@ -614,6 +722,33 @@ async fn wait_marker(marker: &FsPath) {
     .unwrap();
 }
 
+async fn wait_index_cut(partition: &RecordPartition, cut: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = partition.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if (progress.committed_seq, progress.lexical_seq, progress.vector_seq) == (Some(cut), cut, cut) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+}
+
+async fn read_time_text(app: &Router, sdk: Option<&local::LocalEngine>, request: Value) -> Value {
+    if let Some(sdk) = sdk {
+        let output = sdk
+            .query_time_text("tenant", "window", serde_json::from_value(request).unwrap())
+            .await
+            .unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&output).unwrap()).unwrap()
+    } else {
+        let (status, body) = request_mixed(app, "window", "tenant", request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
 #[tokio::test]
 async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let temp = tempfile::tempdir().unwrap();
@@ -623,9 +758,16 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
     create_mixed_collection(&app).await;
 
-    let request = json!({"recall":{"time":{"from_ms":0,"to_ms":1}},"query":"sentinel","length":4});
+    let request = json!({
+        "recall":{"time":{"from_ms":0,"to_ms":1}},
+        "query":"sentinel",
+        "filter":[{"StringSet":{"field":"tags","filter":["published"]}}],
+        "fields":["body"],
+        "length":4
+    });
     let mut row = mixed_row("original", "row", None);
     row["document"]["body"] = json!("sentinel original");
+    row["document"]["tags"] = json!(["published"]);
     write_mixed(&app, vec![row]).await;
     assert_eq!(
         build(&app, master_headers(), "window").await,
@@ -637,32 +779,20 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let gate = record_dir.join(".test-event-time-lexical-worker-pause");
     let entered = record_dir.join(".test-event-time-lexical-worker-pause-entered");
 
-    for (use_sdk, version) in [(false, 2), (true, 3)] {
+    for (use_sdk, version, tag) in [(false, 2, "draft"), (true, 3, "published")] {
+        let expected = read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request.clone()).await;
         std::fs::write(&gate, b"pause").unwrap();
         let request_copy = request.clone();
-        let pending = if use_sdk {
-            let reader = sdk.clone();
-            tokio::spawn(async move {
-                reader
-                    .query_time_text("tenant", "window", serde_json::from_value(request_copy).unwrap())
-                    .await
-                    .unwrap_err()
-                    .code()
-                    .to_owned()
-            })
-        } else {
-            let router = app.clone();
-            tokio::spawn(async move {
-                let (status, body) = request_mixed(&router, "window", "tenant", request_copy).await;
-                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-                assert!(body.get("hits").is_none(), "{body}");
-                body["code"].as_str().unwrap().to_owned()
-            })
-        };
+        let reader = sdk.clone();
+        let router = app.clone();
+        let pending = tokio::spawn(async move {
+            read_time_text(&router, use_sdk.then_some(reader.as_ref()), request_copy).await
+        });
         wait_marker(&entered).await;
         let mut update = mixed_row(&format!("patch-{version}"), "row", None);
         update["expected"] = json!({"Match":version - 1});
-        update["document"]["body"] = json!(format!("sentinel version {version}"));
+        update["document"]["body"] = json!(format!("sentinel sentinel version {version}"));
+        update["document"]["tags"] = json!([tag]);
         write_mixed(&app, vec![update]).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -678,27 +808,302 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
         }).await.unwrap();
         std::fs::remove_file(&gate).unwrap();
         std::fs::remove_file(&entered).unwrap();
-        assert_eq!(pending.await.unwrap(), "busy", "sdk={use_sdk}, cut={version}");
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], version - 1);
+        assert_eq!(captured["hits"], expected["hits"], "sdk={use_sdk}, cut={version}");
 
-        let fresh = if use_sdk {
-            let output = sdk
-                .query_time_text("tenant", "window", serde_json::from_value(request.clone()).unwrap())
-                .await
-                .unwrap();
-            serde_json::to_value(output).unwrap()
-        } else {
-            let (status, body) = request_mixed(&app, "window", "tenant", request.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body
-        };
+        let fresh = read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request.clone()).await;
         assert_eq!(fresh["visible_seq"], version);
-        assert_eq!(fresh["hits"].as_array().unwrap().len(), 1);
-        assert_eq!(fresh["hits"][0]["record"]["record_id"], "row");
-        assert_eq!(fresh["hits"][0]["record"]["version"], version);
+        if tag == "draft" {
+            assert_eq!(captured["hits"][0]["record"]["document"]["body"], "sentinel original");
+            assert_eq!(fresh["hits"], json!([]));
+        } else {
+            assert_eq!(captured["hits"], json!([]));
+            assert_eq!(fresh["hits"][0]["record"]["record_id"], "row");
+            assert_eq!(fresh["hits"][0]["record"]["version"], version);
+        }
     }
     assert_eq!(request_mixed(&app, "window", "outside", request).await.0, StatusCode::FORBIDDEN);
     drop(partition);
     drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_time_text_reads_back_the_selected_cut_after_a_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
+    create_mixed_collection(&app).await;
+    let mut initial = mixed_row("original", "row", None);
+    initial["document"]["body"] = json!("sentinel original");
+    write_mixed(&app, vec![initial]).await;
+    assert_eq!(
+        build(&app, master_headers(), "window").await,
+        (StatusCode::OK, json!({"indexed_seq":1}))
+    );
+
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let pause = directory.join(".test-event-time-readback-pause");
+    let started = directory.join(".test-event-time-readback-pause-entered");
+    let request = json!({
+        "recall":{"time":{"from_ms":18,"to_ms":22}},
+        "query":"sentinel",
+        "fields":["body"],
+        "length":4
+    });
+    let read = |use_sdk: bool| {
+        let app = app.clone();
+        let sdk = sdk.clone();
+        let request = request.clone();
+        async move {
+            read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request).await
+        }
+    };
+
+    for (use_sdk, cut, body, replacement) in [
+        (false, 1, "sentinel original", Some("sentinel updated")),
+        (true, 2, "sentinel updated", None),
+    ] {
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn(read(use_sdk));
+        wait_marker(&started).await;
+        let mut next = mixed_row(&format!("write-after-{cut}"), "row", None);
+        next["expected"] = json!({"Match":cut});
+        if let Some(replacement) = replacement {
+            next["document"]["body"] = json!(replacement);
+        } else {
+            next["document"] = Value::Null;
+            next["temporal"] = Value::Null;
+        }
+        write_mixed(&app, vec![next]).await;
+        std::fs::remove_file(&pause).unwrap();
+        std::fs::remove_file(&started).unwrap();
+
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], cut);
+        assert_eq!(captured["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(captured["hits"][0]["channels"][0]["channel"], "time");
+        assert_eq!(captured["hits"][0]["channels"][1]["channel"], "lexical");
+        let record = &captured["hits"][0]["record"];
+        assert_eq!(record["record_id"], "row");
+        assert_eq!(record["version"], cut);
+        assert_eq!(record["document"]["body"], body);
+
+        let fresh = read(use_sdk).await;
+        assert_eq!(fresh["visible_seq"], cut + 1);
+        if let Some(replacement) = replacement {
+            assert_eq!(fresh["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(fresh["hits"][0]["record"]["document"]["body"], replacement);
+        } else {
+            assert_eq!(fresh["hits"], json!([]));
+        }
+    }
+
+    drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
+    create_mixed_collection(&app).await;
+    write_mixed(&app, vec![mixed_row("base", "base", None)]).await;
+    assert_eq!(build(&app, master_headers(), "window").await,
+        (StatusCode::OK, json!({"indexed_seq":1})));
+    let mut row = mixed_row("tail", "tail", None);
+    row["document"]["body"] = json!("needle original");
+    row["document"]["vector"] = json!([1, 0]);
+    write_mixed(&app, vec![row]).await;
+
+    let partition = service.record("tenant", "window").await.unwrap();
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let pause = directory.join(".test-event-time-vector-worker-pause");
+    let entered = directory.join(".test-event-time-vector-worker-pause-entered");
+    let read = |ann: bool| {
+        let app = app.clone();
+        let sdk = sdk.clone();
+        async move {
+            let mut request = json!({
+                "recall":{"time":{"from_ms":18,"to_ms":22}},
+                "query_vector":[1,0],"fields":["body"],"length":4,
+            });
+            if ann {
+                request["nprobe"] = json!(1);
+                request["query"] = json!("needle");
+                let result = sdk.query_time_ann("tenant", "window", serde_json::from_value(request).unwrap())
+                    .await.unwrap();
+                serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap()
+            } else {
+                request["all"] = json!(true);
+                let (status, body) = request_mixed(&app, "window", "tenant", request).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body
+            }
+        }
+    };
+
+    for (ann, cut, replacement) in [(false, 2, Some("needle revised")), (true, 3, None)] {
+        wait_index_cut(&partition, cut).await;
+        let control = read(ann).await;
+        assert_eq!(control["visible_seq"], cut);
+        let original = control["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail").unwrap();
+        assert!(original["channels"].as_array().unwrap().iter().any(|channel| channel["channel"] == "vector"));
+
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn(read(ann));
+        wait_marker(&entered).await;
+        let mut update = mixed_row(&format!("edit-{cut}"), "tail", None);
+        update["expected"] = json!({"Match":cut - 1});
+        if let Some(body) = replacement {
+            update["document"]["body"] = json!(body);
+            update["document"]["vector"] = json!([0, 1]);
+        } else {
+            update["document"] = Value::Null;
+            update["temporal"] = Value::Null;
+        }
+        write_mixed(&app, vec![update]).await;
+        wait_index_cut(&partition, cut + 1).await;
+        std::fs::remove_file(&pause).unwrap();
+        std::fs::remove_file(&entered).unwrap();
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], cut);
+        assert_eq!(captured["hits"], control["hits"]);
+
+        let latest = read(ann).await;
+        assert_eq!(latest["visible_seq"], cut + 1);
+        let current = latest["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail");
+        if let Some(body) = replacement {
+            let current = current.unwrap();
+            assert_eq!(current["record"]["version"], cut);
+            assert_eq!(current["record"]["document"]["body"], body);
+        } else {
+            assert!(current.is_none());
+        }
+    }
+    drop(partition);
+    drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    for (id, vector) in [
+        ("scalar-cosine", json!({"dimensions":3,"quantization":"ScalarQuantizationI8"})),
+        ("scalar-dot", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Dot"})),
+        ("scalar-distance", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Euclidean"})),
+        ("turbo", json!({"dimensions":3,"quantization":"TurboQuantI8"})),
+        ("turbo-dot", json!({"dimensions":3,"quantization":"TurboQuantI8","metric":"Dot"})),
+        ("turbo-distance", json!({"dimensions":17,"quantization":"TurboQuantI8","metric":"Euclidean"})),
+        ("raw-i8", json!({"dimensions":3,"precision":"I8"})),
+    ] {
+        let dimensions = vector["dimensions"].as_u64().unwrap() as usize;
+        create_ann_fixture_collection(&service, id, vector).await;
+        let path = format!("/api/v1/index/{id}/batch");
+        let embedding = |values: [i32; 3]| {
+            let mut padded = vec![0; dimensions];
+            padded[..values.len()].copy_from_slice(&values);
+            json!(padded)
+        };
+        let row = |key: &str, values| {
+            let mut row = mixed_row(key, key, None);
+            row["document"]["vector"] = embedding(values);
+            row
+        };
+        write_mixed_to(&app, &path, vec![row("a", [4, 0, 1]), row("b", [0, 4, 0])]).await;
+        assert_eq!(build(&app, master_headers(), id).await,
+            (StatusCode::OK, json!({"indexed_seq":2})));
+        write_mixed_to(&app, &path, vec![row("tail", [3, 1, 0])]).await;
+
+        let partition = service.record("tenant", id).await.unwrap();
+        wait_index_cut(&partition, 3).await;
+        let ordinary = json!({"query_vector":embedding([3, 1, 1]),"all":true,"length":4,"fields":["body"]});
+        let (status, oracle) = request_mixed(&app, id, "tenant", ordinary.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {oracle}");
+        assert_eq!(oracle["visible_seq"], 3);
+        let mut request = ordinary;
+        request["recall"] = json!({"time":{"from_ms":18,"to_ms":22}});
+        if id == "scalar-cosine" {
+            request["query"] = json!("tail");
+        }
+        let (status, control) = request_mixed(&app, id, "tenant", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {control}");
+        assert_eq!(control["visible_seq"], 3);
+        let ordinary_hits = oracle["hits"].as_array().unwrap();
+        let hits = control["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(ordinary_hits.len(), hits.len());
+        for (rank, ordinary_hit) in ordinary_hits.iter().enumerate() {
+            let hit = hits.iter().find(|hit| hit["record"]["record_id"] == ordinary_hit["record"]["record_id"]).unwrap();
+            let channel = hit["channels"].as_array().unwrap().iter().find(|c| c["channel"] == "vector").unwrap();
+            assert_eq!(channel["rank"], rank, "{id} {channel}");
+            assert_eq!(channel["raw_score"], ordinary_hit["score"], "{id} {channel}");
+        }
+
+        let entry = service.catalog.collection_entry("tenant", id).await.unwrap();
+        let directory = root.join(entry.directory());
+        let pause = directory.join(".test-event-time-vector-worker-pause");
+        let entered = directory.join(".test-event-time-vector-worker-pause-entered");
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn({
+            let app = app.clone();
+            let request = request.clone();
+            async move { request_mixed(&app, id, "tenant", request).await }
+        });
+        wait_marker(&entered).await;
+
+        let lag_gate = directory.join(".test-vector-consumer-pause");
+        std::fs::write(&lag_gate, b"pause").unwrap();
+        let mut update = row("tail", [-1, 4, -3]);
+        update["operation_id"] = json!(OperationId::new("edit-tail".into()));
+        update["expected"] = json!({"Match":1});
+        update["document"]["body"] = json!("revised");
+        let (status, ingested) = namespace_api(
+            &app, "POST", &format!("/api/v1/index/{id}/ingest"), "tenant",
+            Some(json!({"records":[update]})),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{id} {ingested}");
+        assert_eq!(ingested["results"][0]["receipt"]["seq"], 4);
+        wait_marker(&directory.join(".test-vector-consumer-started")).await;
+        std::fs::remove_file(&pause).unwrap();
+        let (status, captured) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{id} {captured}");
+        assert_eq!(captured["visible_seq"], 3);
+        assert_eq!(captured["hits"], control["hits"], "{id} {captured}");
+
+        let (status, overlay) = request_mixed(&app, id, "tenant", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {overlay}");
+        assert_eq!(overlay["visible_seq"], 4);
+        assert_eq!(partition.committed_progress().await.vector_seq, 3);
+
+        std::fs::remove_file(&lag_gate).unwrap();
+        wait_index_cut(&partition, 4).await;
+        let (status, current) = request_mixed(&app, id, "tenant", request).await;
+        assert_eq!(status, StatusCode::OK, "{id} {current}");
+        assert_eq!(current["visible_seq"], 4);
+        assert_eq!(overlay["hits"], current["hits"], "{id} {overlay}");
+        let tail = current["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail").unwrap();
+        assert_eq!(tail["record"]["version"], 2);
+        assert_eq!(tail["record"]["document"]["body"], "revised");
+    }
     drop(app);
     service.shutdown().wait().await.unwrap();
 }
@@ -710,6 +1115,7 @@ async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() 
         let root = tmp.path().join("catalog");
         let service = open(&root).await;
         let app = router(service.clone());
+        stop_periodic_sweep(&service).await;
         let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
         create_mixed_collection(&app).await;
         let p = service.record("tenant", "window").await.unwrap();
@@ -933,7 +1339,8 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
         BATCH,
         "tenant",
         Some(json!({"writes":[
-            dated("both", 20, json!([1,0])), dated("later", 100, json!([0,1]))
+            dated("both", 20, json!([1,0])), dated("later", 100, json!([0,1])),
+            dated("unchanged", 110, json!([0.6,0.8]))
         ]})),
     )
     .await;
@@ -954,11 +1361,11 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
     );
     assert_eq!(
         build(&app, master_headers(), "window").await,
-        (StatusCode::OK, json!({"indexed_seq":2}))
+        (StatusCode::OK, json!({"indexed_seq":3}))
     );
     let (status, body) = call("tenant", query.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["visible_seq"], 2);
+    assert_eq!(body["visible_seq"], 3);
     assert!(body["count_total"].is_null());
     assert_eq!(
         body["hits"][0]["record"]["document"],
@@ -966,7 +1373,7 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
     );
     assert_eq!(body["hits"][0]["channels"][0]["channel"], "time");
     assert_eq!(body["hits"][0]["channels"][1]["channel"], "vector");
-    assert_eq!(body["hits"][1]["record"]["record_id"], "later");
+    assert_eq!(body["hits"][1]["record"]["record_id"], "unchanged");
     assert_eq!(
         call("outside", query.clone()).await.0,
         StatusCode::FORBIDDEN
@@ -990,26 +1397,60 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
         .collection_entry("tenant", "window")
         .await
         .unwrap();
-    let gate = root
-        .join(entry.directory())
-        .join(".test-vector-consumer-pause");
+    let directory = root.join(entry.directory());
+    let gate = directory.join(".test-vector-consumer-pause");
     std::fs::write(&gate, b"pause").unwrap();
+    let mut updated = dated("both", 20, json!([0,1]));
+    updated["operation_id"] = json!(OperationId::new("wal-update-vector".into()));
+    updated["expected"] = json!({"Match":1});
+    let deleted = json!({
+        "operation_id":OperationId::new("wal-delete-vector".into()),
+        "record_id":"later","expected":{"Match":1},"document":null
+    });
     let (status, written) = namespace_api(
         &app,
         "POST",
         "/api/v1/index/window/ingest",
         "tenant",
-        Some(json!({"records":[dated("tail", 21, json!([1,0]))]})),
+        Some(json!({"records":[updated, deleted, dated("tail", 21, json!([1,0]))]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{written}");
-    assert_eq!(written["results"][0]["receipt"]["seq"], 3);
-    let busy = call("tenant", query).await;
+    assert_eq!(written["results"][2]["receipt"]["seq"], 6);
+    wait_marker(&directory.join(".test-vector-consumer-started")).await;
+    let record = service.record("tenant", "window").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.vector_seq), (Some(6), 3));
+    let mut query = query;
+    query["length"] = json!(3);
+    let (status, pending) = call("tenant", query.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["visible_seq"], 6);
+    let hits = pending["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    let vector = |id: &str| hits.iter()
+        .find(|hit| hit["record"]["record_id"] == id).unwrap()["channels"]
+        .as_array().unwrap().iter().find(|channel| channel["channel"] == "vector").unwrap();
+    assert_eq!(vector("tail")["rank"], 0);
+    assert_eq!(vector("unchanged")["rank"], 1);
+    assert_eq!(vector("both")["rank"], 2);
+    assert!(hits.iter().all(|hit| hit["record"]["record_id"] != "later"));
+    let sdk = local::LocalEngine::from_test_service(service.clone());
+    let embedded = sdk.query_time_vector("tenant", "window", serde_json::from_value(query.clone()).unwrap())
+        .await.unwrap();
+    let embedded: Value = serde_json::from_slice(&serde_json::to_vec(&embedded).unwrap()).unwrap();
+    assert_eq!(embedded["hits"], pending["hits"]);
     std::fs::remove_file(gate).unwrap();
-    assert_eq!(
-        (busy.0, busy.1["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("busy"))
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while record.committed_progress().await.vector_seq != 6 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let (status, ready) = call("tenant", query).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["hits"], pending["hits"]);
+    drop(record);
+    drop(sdk);
     drop(app);
     service.shutdown().wait().await.unwrap();
 }
@@ -1152,7 +1593,7 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "rejected");
-    let mut unsupported = triple;
+    let mut unsupported = triple.clone();
     unsupported["query"] = json!("\"match other\"");
     let mut punctuation = text.clone();
     punctuation["query"] = json!("!!!");
@@ -1187,27 +1628,86 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
         .unwrap();
     let partition = root.join(entry.directory());
     let gate = partition.join(".test-lexical-consumer-pause");
+    let vector_gate = partition.join(".test-vector-consumer-pause");
     std::fs::write(&gate, b"pause").unwrap();
+    std::fs::write(&vector_gate, b"pause").unwrap();
+    let mut updated = mixed_row("wal-update", "both", None);
+    updated["expected"] = json!({"Match":1});
+    updated["document"]["body"] = json!("other");
+    let mut deleted = mixed_row("wal-delete", "lexical", None);
+    deleted["expected"] = json!({"Match":1});
+    deleted["document"] = Value::Null;
+    deleted["temporal"] = Value::Null;
+    let mut added = mixed_row("wal-add", "tail", None);
+    added["document"]["body"] = json!("match match");
+    added["document"]["tags"] = json!(["broad"]);
     let (status, ingested) = namespace_api(
         &app,
         "POST",
         "/api/v1/index/window/ingest",
         "tenant",
-        Some(json!({"records":[mixed_row("publish", "tail", None)]})),
+        Some(json!({"records":[updated, deleted, added]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ingested}");
-    assert_eq!(ingested["results"][0]["receipt"]["seq"], 17);
+    assert_eq!(ingested["results"][2]["receipt"]["seq"], 19);
     wait_marker(&partition.join(".test-lexical-consumer-started")).await;
-    let busy = call("tenant", text.clone()).await;
-    let embedded = sdk
-        .query_time_text("tenant", "window", serde_json::from_value(text).unwrap())
-        .await;
+    wait_marker(&partition.join(".test-vector-consumer-started")).await;
+    let record = service.record("tenant", "window").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(19), 16, 16));
+
+    let mut other = text.clone();
+    other["query"] = json!("other");
+    let mut expected = Vec::new();
+    triple["filter"] = json!([{"StringSet":{"field":"tags","filter":["broad"]}}]);
+    for request in [text, other, triple] {
+        let http = read_time_text(&app, None, request.clone()).await;
+        let embedded = read_time_text(&app, Some(&sdk), request.clone()).await;
+        assert_eq!(http["visible_seq"], 19);
+        let hits = http["hits"].as_array().unwrap();
+        assert!(hits.iter().all(|hit| hit["record"]["record_id"] != "lexical"));
+        assert_eq!(embedded["hits"], http["hits"]);
+        expected.push((request, http["hits"].clone()));
+    }
+    assert_eq!(expected[0].1[0]["record"]["record_id"], "tail");
+    assert_eq!(expected[0].1[0]["channels"][1]["channel"], "lexical");
+    let updated = expected[0].1.as_array().unwrap().iter()
+        .find(|hit| hit["record"]["record_id"] == "both").unwrap();
+    assert_eq!(updated["record"]["version"], 2);
+    assert_eq!(updated["channels"].as_array().unwrap().len(), 1);
+
+    std::fs::remove_file(vector_gate).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            assert_eq!(progress.lexical_seq, 16);
+            if progress.vector_seq == 19 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let staggered = read_time_text(&app, None, expected[0].0.clone()).await;
+    assert_eq!(staggered["hits"], expected[0].1);
+
     std::fs::remove_file(gate).unwrap();
-    assert_eq!(busy.0, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(busy.1["code"], "busy");
-    assert!(busy.1.get("hits").is_none());
-    assert_eq!(embedded.unwrap_err().code(), "busy");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = record.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if progress.lexical_seq == 19 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    for (request, hits) in expected {
+        let aligned = read_time_text(&app, None, request).await;
+        assert_eq!(aligned["hits"], hits);
+    }
+    drop(record);
     drop(sdk);
     drop(app);
     service.shutdown().wait().await.unwrap();
@@ -1221,6 +1721,7 @@ async fn event_time_zero_weight_candidates_do_not_fence_http_or_sdk_delivery() {
         let root = temp.path().join("catalog");
         let service = open(&root).await;
         let app = router(service.clone());
+        stop_periodic_sweep(&service).await;
         let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
         create_mixed_collection(&app).await;
         let partition = service.record("tenant", "window").await.unwrap();
@@ -1368,9 +1869,7 @@ async fn event_time_http_authority_reopen_and_work_limits() {
         let app = router(service.clone());
         // Logical expiry is exercised by the query. Keep the periodic sweep
         // from replacing the selected projection while the test damages it.
-        let sweep = service.reclamation.lock().unwrap().take().unwrap();
-        sweep.abort();
-        assert!(sweep.await.unwrap_err().is_cancelled());
+        stop_periodic_sweep(&service).await;
         (service, app)
     }
 

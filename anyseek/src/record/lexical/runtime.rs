@@ -1323,6 +1323,7 @@ impl Runtime {
             drop(index);
             partition.compact_journal().await.unwrap();
             assert_eq!(query(&partition, SearchMode::Lexical).await.count_total, 1);
+            partition.finish_service_shutdown().await.unwrap();
             drop(partition);
             let reopened = RecordPartition::open(&root.0, config.max_journal_bytes)
                 .await
@@ -1333,6 +1334,8 @@ impl Runtime {
                 .await
                 .unwrap();
             assert_eq!(query(&reopened, SearchMode::Lexical).await.count_total, 2);
+            reopened.finish_service_shutdown().await.unwrap();
+            drop(reopened);
         }
         #[tokio::test]
         async fn metadata_component_does_not_build_or_warm_lexical_dictionaries() {
