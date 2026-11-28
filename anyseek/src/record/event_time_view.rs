@@ -417,11 +417,7 @@ impl RecordPartition {
             fields: None,
         };
         let entity_selection = entity.is_some().then(|| selection.clone());
-        let vector_wal_mode = if entity.is_none() {
-            vector.as_ref().map(|(_, mode)| mode.clone())
-        } else {
-            None
-        };
+        let vector_wal_mode = vector.as_ref().map(|(_, mode)| mode);
         let (mut view, time) = self
             .capture_and_read(
                 window,
@@ -564,6 +560,7 @@ impl RecordPartition {
             let retrieval = RetrievalPublication::capture(
                 self,
                 view.retrieval.as_ref().expect("four-way retrieval"),
+                fixed_retrieval_cut,
                 work.clone(),
             )?;
             Some(EntityFrameOutput::mixed(
@@ -1004,7 +1001,7 @@ impl RecordPartition {
         work: Option<Arc<crate::search::QueryWork>>,
         lanes: usize,
         entity: Option<&EntityRecall>,
-        vector_wal_mode: Option<AnnMode>,
+        vector_wal_mode: Option<&AnnMode>,
     ) -> Result<(View, Window), EventTimeError> {
         if window.is_empty() || limit == 0 || limit > MAX_RESULTS {
             return Err(
@@ -1044,7 +1041,7 @@ impl RecordPartition {
                 ..
             }, Some(mode)) => match mode {
                 AnnMode::All => true,
-                AnnMode::Nprobe(n) => n > 0 && *similarity == VectorSimilarity::Cosine,
+                AnnMode::Nprobe(n) => *n > 0 && *similarity == VectorSimilarity::Cosine,
                 _ => false,
             },
             _ => false,
@@ -1115,9 +1112,8 @@ impl RecordPartition {
         if Deadline::now() >= deadline {
             return Err(RecordError::Busy.into());
         }
-        // Text-only fusion has already qualified its candidates and copied
-        // all returned rows from sources pinned under the same Record cut.
-        // A later successful publication cannot change that completed result.
+        // Fixed views qualify candidates and copy rows at the selected cut,
+        // so later ordinary commits do not invalidate their results.
         if require_current_cut {
             view.recheck(self, &inner)?;
         } else if !inner.healthy || self.indexes.error().is_some() {
@@ -1133,6 +1129,7 @@ impl RecordPartition {
 pub(super) struct RetrievalPublication {
     indexes: std::sync::Weak<index_consumers::Cursors>,
     topology: view::QueryTopology,
+    fixed_cut: bool,
     work: Arc<QueryWork>,
 }
 
@@ -1140,13 +1137,19 @@ impl RetrievalPublication {
     fn capture(
         partition: &RecordPartition,
         handle: &query::Handle,
+        fixed_cut: bool,
         work: Arc<QueryWork>,
     ) -> Result<Self, RecordError> {
         Ok(Self {
             indexes: Arc::downgrade(&partition.indexes),
             topology: view::QueryTopology::capture(handle, &work)?,
+            fixed_cut,
             work,
         })
+    }
+
+    pub(super) fn requires_current_cut(&self) -> bool {
+        !self.fixed_cut
     }
 
     pub(super) fn check(&self, inner: &Inner, cut: u64) -> Result<(), RecordError> {
@@ -1155,13 +1158,16 @@ impl RetrievalPublication {
             .indexes
             .upgrade()
             .ok_or(RecordError::RecoveryRequired)?;
-        if published_cut(
-            &indexes,
-            inner,
-            IndexDependencies::LexicalWithVectorMetadata,
-        )? != cut
-            || !inner.index.matches_topology_witness(&self.topology)
+        if self.fixed_cut {
+            if indexes.error().is_some() {
+                return Err(RecordError::RecoveryRequired);
+            }
+        } else if published_cut(&indexes, inner, IndexDependencies::LexicalWithVectorMetadata)?
+            != cut
         {
+            return Err(RecordError::Busy);
+        }
+        if !inner.index.matches_topology_witness(&self.topology) {
             return Err(RecordError::Busy);
         }
         Ok(())

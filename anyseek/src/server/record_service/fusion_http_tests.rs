@@ -433,6 +433,71 @@ async fn four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal() {
 }
 
 #[tokio::test]
+async fn four_channel_wal_tail_survives_an_ordinary_commit_before_delivery() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = LocalEngine::from_test_service(service.clone());
+    initialize(&app).await;
+    let indexed = populate(&app, None, false).await;
+    build_at(&app, TENANT, EVENT_TIME_CHECKPOINT_PATH, indexed).await;
+    build_at(&app, TENANT, CHECKPOINT_PATH, indexed).await;
+    let entry = service.catalog.collection_entry(TENANT, "graph").await.unwrap();
+    let directory = root.join(entry.directory());
+    let lexical_gate = directory.join(".test-lexical-consumer-pause");
+    let vector_gate = directory.join(".test-vector-consumer-pause");
+    std::fs::write(&lexical_gate, b"pause").unwrap();
+    std::fs::write(&vector_gate, b"pause").unwrap();
+
+    let ingest = |operation_id: &str, expected: Value, body: &str| {
+        let mut doc = document("tail", body);
+        doc["vector"] = json!([1,0]);
+        doc["entity_ids"] = json!(["app:B"]);
+        json!({"records":[{
+            "operation_id":OperationId::new(operation_id.into()),"record_id":"tail",
+            "expected":expected,"document":doc,"temporal":{"event_time_ms":25}
+        }]})
+    };
+    let call = |payload| namespace_api(
+        &app, "POST", "/api/v1/index/graph/ingest", TENANT, Some(payload),
+    );
+    let (status, receipt) = call(ingest("four-tail-v1", json!("Absent"), "compressor old")).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 1);
+    let record = service.record(TENANT, "graph").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.lexical_seq, progress.vector_seq), (indexed, indexed));
+
+    let pending = http(&app, TENANT, request()).await;
+    assert_eq!(pending.status(), StatusCode::OK);
+    let (status, receipt) = call(ingest("four-tail-v2", json!({"Match":1}), "compressor new")).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 2);
+    let (status, pinned) = decode(pending).await;
+    assert_eq!(status, StatusCode::OK, "{pinned}");
+    assert_eq!(pinned["visible_seq"], indexed + 1);
+    let old = hits_by_id(&pinned)["tail"];
+    assert_eq!(old["record"]["version"], 1);
+    assert_eq!(old["record"]["document"]["body"], "compressor old");
+    assert_eq!(old["channels"].as_array().unwrap().len(), 4);
+
+    let next = embedded(&sdk, request()).await.unwrap();
+    assert_eq!(next["visible_seq"], indexed + 2);
+    let new = hits_by_id(&next)["tail"];
+    assert_eq!(new["record"]["version"], 2);
+    assert_eq!(new["record"]["document"]["body"], "compressor new");
+    assert_eq!(new["channels"].as_array().unwrap().len(), 4);
+
+    let withdrawn = http(&app, TENANT, request()).await;
+    assert_eq!(withdrawn.status(), StatusCode::OK);
+    std::fs::remove_file(lexical_gate).unwrap();
+    std::fs::remove_file(vector_gate).unwrap();
+    replace(&app, TENANT, 1, declaration(false, None)).await;
+    closes_without_data(withdrawn, "edge withdrawal after four-channel WAL capture").await;
+}
+
+#[tokio::test]
 async fn four_channel_ttl_fences_each_lane_and_off_page_proof() {
     for role in [
         "time-only",

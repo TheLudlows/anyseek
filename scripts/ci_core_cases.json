@@ -13,6 +13,7 @@
   "server::record_service::event_time_tests::event_time_ann_probes_frozen_clusters_and_scores_the_committed_tail",
   "server::record_service::event_time_tests::event_time_ann_rejects_ambiguous_requests_and_unsupported_layouts",
   "server::record_service::entity::tests::fusion::four_channel_http_sdk_prove_same_cut_dedup_filters_and_withdrawal",
+  "server::record_service::entity::tests::fusion::four_channel_wal_tail_survives_an_ordinary_commit_before_delivery",
   "server::record_service::entity::tests::fusion::four_channel_ttl_fences_each_lane_and_off_page_proof",
   "record::anchor::event_time_tests::four_channel_read_budget_and_both_watermarks_share_the_certified_cut",
   "record::anchor::event_time_tests::event_time_vector_charges_positioned_ranges_and_bytes_through_delivery",
