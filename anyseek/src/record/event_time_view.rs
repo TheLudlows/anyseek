@@ -381,7 +381,6 @@ impl RecordPartition {
             + usize::from(entity.is_some());
         let lane_bound = lanes.max(3);
         let entity_weight = entity.as_ref().map(|(_, weight)| *weight);
-        let fixed_text_cut = lexical.is_some() && vector.is_none() && entity.is_none();
         if lanes == 1 {
             return Err(
                 RecordError::Rejected("mixed query requires a retrieval channel".into()).into(),
@@ -429,6 +428,7 @@ impl RecordPartition {
                 entity.as_ref().map(|(request, _)| request),
             )
             .await?;
+        let fixed_text_cut = view.lexical.as_ref().is_some_and(|corpus| corpus.pins_metadata());
         let mut ranks = Vec::new();
         for (input, channel, weight) in [
             (
@@ -910,21 +910,27 @@ impl RecordPartition {
         let candidates = timeout_at(deadline, view.retrieval.as_ref().unwrap().candidates(hits))
             .await
             .map_err(|_| RecordError::Busy)??;
-        let inner = timeout_at(deadline, self.inner.lock())
-            .await
-            .map_err(|_| RecordError::Busy)?;
-        view.recheck(self, &inner)?;
         let mut pinned = Vec::with_capacity(candidates.len());
-        for (rank, candidate) in candidates.into_iter().enumerate() {
-            work.charge(1)?;
-            pinned.push(
-                timeout_at(deadline, candidate.pin(rank, &inner))
-                    .await
-                    .map_err(|_| RecordError::Busy)??
-                    .ok_or(RecordError::Busy)?,
-            );
+        if let Some(corpus) = view.lexical.as_ref().filter(|corpus| corpus.pins_metadata()) {
+            for (rank, candidate) in candidates.into_iter().enumerate() {
+                work.charge(1)?;
+                pinned.push(candidate.pin_captured(rank, corpus, |id| view.source(id))?);
+            }
+        } else {
+            let inner = timeout_at(deadline, self.inner.lock())
+                .await
+                .map_err(|_| RecordError::Busy)?;
+            view.recheck(self, &inner)?;
+            for (rank, candidate) in candidates.into_iter().enumerate() {
+                work.charge(1)?;
+                pinned.push(
+                    timeout_at(deadline, candidate.pin(rank, &inner))
+                        .await
+                        .map_err(|_| RecordError::Busy)??
+                        .ok_or(RecordError::Busy)?,
+                );
+            }
         }
-        drop(inner);
         let worker = crate::resources::spawn_blocking(move || {
             work.clone().with_reads(|| {
                 let mut evidence = Vec::with_capacity(pinned.len());
@@ -1005,9 +1011,22 @@ impl RecordPartition {
                 "combined candidate window exceeds the collection budget",
             ));
         }
+        let pin_metadata = work.as_deref().filter(|_| {
+            dependencies == IndexDependencies::LexicalWithVectorMetadata
+                && lanes == 2
+                && entity.is_none()
+        });
         let view = timeout_at(
             deadline,
-            View::capture(self, &mut inner, admission, limit, dependencies, entity),
+            View::capture(
+                self,
+                &mut inner,
+                admission,
+                limit,
+                dependencies,
+                pin_metadata.map(|work| (&selection, work)),
+                entity,
+            ),
         )
         .await
         .map_err(|_| RecordError::Busy)??;
@@ -1126,6 +1145,7 @@ impl View {
         admission: OwnedSemaphorePermit,
         limit: usize,
         dependencies: IndexDependencies,
+        pin_metadata: Option<(&Selection, &QueryWork)>,
         entity: Option<&EntityRecall>,
     ) -> Result<Self, EventTimeError> {
         let evaluation = inner.observe_time()?;
@@ -1232,10 +1252,17 @@ impl View {
         // releasing the Record guard that selected this cut.
         let lexical = if dependencies == IndexDependencies::LexicalWithVectorMetadata {
             let index = &retrieval.as_ref().expect("captured retrieval").index;
-            Some(lexical::runtime_query::PinnedCorpus::capture(index, lexical::Cut {
-                sequence: cut,
-                evaluation_time_ms: evaluation,
-            }).await?)
+            let filters = pin_metadata.map(|(selection, work)| {
+                let filters = selection.facets.iter().chain(&selection.temporal)
+                    .cloned().chain(std::iter::once(temporal::expiry_filter(evaluation)))
+                    .collect::<Vec<_>>();
+                (filters, work)
+            });
+            Some(lexical::runtime_query::PinnedCorpus::capture(
+                index,
+                lexical::Cut { sequence: cut, evaluation_time_ms: evaluation },
+                filters.as_ref().map(|(filters, work)| (filters.as_slice(), *work)),
+            ).await?)
         } else {
             None
         };

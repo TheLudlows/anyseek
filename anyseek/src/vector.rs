@@ -1376,7 +1376,7 @@ impl VectorSegment {
                 work.vector_visits.tail_members.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let doc_id = (level_id << 16) | (record.doc_id as usize);
-            if self.is_deleted(doc_id) || is_facet_filter(facets, facet_filter, doc_id)? {
+            if self.is_deleted(doc_id) || is_facet_filter(facets, &self.facets, facet_filter, doc_id)? {
                 continue;
             }
             if field_filter_set.is_empty() || field_filter_set.contains(&(record.field_id as u16)) {
@@ -1672,7 +1672,7 @@ impl SearchVectorSegment for VectorSegmentArc {
 
                         let doc_id = (level_id << 16) | (record.header.doc_id as usize);
                         if shard_ref.is_deleted(doc_id)
-                            || is_facet_filter(&mut facets, &facet_filter, doc_id)?
+                            || is_facet_filter(&mut facets, &shard_ref.facets, &facet_filter, doc_id)?
                         {
                             continue;
                         }

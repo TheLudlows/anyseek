@@ -430,8 +430,9 @@ pub(super) struct Snapshot {
     _directory_owner: Option<directory::DirectoryOwner>,
 }
 
+#[derive(Clone)]
 enum LiveSelection {
-    Ordinals(BTreeSet<usize>),
+    Ordinals(Arc<BTreeSet<usize>>),
     Published(Arc<visibility::LiveView>),
 }
 impl LiveSelection {
@@ -552,7 +553,7 @@ impl Snapshot {
         if live.len() != identities.len() {
             return Err(storage("active identity absent from lexical package"));
         }
-        Ok(ActiveView { snapshot: self, live: LiveSelection::Ordinals(live) })
+        Ok(ActiveView { snapshot: self, live: LiveSelection::Ordinals(Arc::new(live)) })
     }
 }
 

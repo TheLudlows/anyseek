@@ -31,6 +31,19 @@ impl Candidate {
             .ok_or_else(|| storage("published candidate missing from current records"))?;
         Ok(Some(PinnedCandidate { rank, candidate: self, source }))
     }
+
+    pub(super) fn pin_captured(
+        self,
+        rank: usize,
+        corpus: &lexical::runtime_query::PinnedCorpus,
+        source: impl FnOnce(&str) -> state_values::RecordSource,
+    ) -> Result<PinnedCandidate, RecordError> {
+        if corpus.identity_at(self.hit.doc_id) != Some(&self.identity) {
+            return Err(RecordError::Busy);
+        }
+        let source = source(&self.identity.id);
+        Ok(PinnedCandidate { rank, candidate: self, source })
+    }
 }
 
 pub(super) struct PinnedCandidate {

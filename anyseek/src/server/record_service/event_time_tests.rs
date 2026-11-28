@@ -614,6 +614,20 @@ async fn wait_marker(marker: &FsPath) {
     .unwrap();
 }
 
+async fn read_time_text(app: &Router, sdk: Option<&local::LocalEngine>, request: Value) -> Value {
+    if let Some(sdk) = sdk {
+        let output = sdk
+            .query_time_text("tenant", "window", serde_json::from_value(request).unwrap())
+            .await
+            .unwrap();
+        serde_json::to_value(output).unwrap()
+    } else {
+        let (status, body) = request_mixed(app, "window", "tenant", request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
 #[tokio::test]
 async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let temp = tempfile::tempdir().unwrap();
@@ -623,9 +637,16 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
     create_mixed_collection(&app).await;
 
-    let request = json!({"recall":{"time":{"from_ms":0,"to_ms":1}},"query":"sentinel","length":4});
+    let request = json!({
+        "recall":{"time":{"from_ms":0,"to_ms":1}},
+        "query":"sentinel",
+        "filter":[{"StringSet":{"field":"tags","filter":["published"]}}],
+        "fields":["body"],
+        "length":4
+    });
     let mut row = mixed_row("original", "row", None);
     row["document"]["body"] = json!("sentinel original");
+    row["document"]["tags"] = json!(["published"]);
     write_mixed(&app, vec![row]).await;
     assert_eq!(
         build(&app, master_headers(), "window").await,
@@ -637,32 +658,20 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
     let gate = record_dir.join(".test-event-time-lexical-worker-pause");
     let entered = record_dir.join(".test-event-time-lexical-worker-pause-entered");
 
-    for (use_sdk, version) in [(false, 2), (true, 3)] {
+    for (use_sdk, version, tag) in [(false, 2, "draft"), (true, 3, "published")] {
+        let expected = read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request.clone()).await;
         std::fs::write(&gate, b"pause").unwrap();
         let request_copy = request.clone();
-        let pending = if use_sdk {
-            let reader = sdk.clone();
-            tokio::spawn(async move {
-                reader
-                    .query_time_text("tenant", "window", serde_json::from_value(request_copy).unwrap())
-                    .await
-                    .unwrap_err()
-                    .code()
-                    .to_owned()
-            })
-        } else {
-            let router = app.clone();
-            tokio::spawn(async move {
-                let (status, body) = request_mixed(&router, "window", "tenant", request_copy).await;
-                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
-                assert!(body.get("hits").is_none(), "{body}");
-                body["code"].as_str().unwrap().to_owned()
-            })
-        };
+        let reader = sdk.clone();
+        let router = app.clone();
+        let pending = tokio::spawn(async move {
+            read_time_text(&router, use_sdk.then_some(reader.as_ref()), request_copy).await
+        });
         wait_marker(&entered).await;
         let mut update = mixed_row(&format!("patch-{version}"), "row", None);
         update["expected"] = json!({"Match":version - 1});
-        update["document"]["body"] = json!(format!("sentinel version {version}"));
+        update["document"]["body"] = json!(format!("sentinel sentinel version {version}"));
+        update["document"]["tags"] = json!([tag]);
         write_mixed(&app, vec![update]).await;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -678,23 +687,20 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
         }).await.unwrap();
         std::fs::remove_file(&gate).unwrap();
         std::fs::remove_file(&entered).unwrap();
-        assert_eq!(pending.await.unwrap(), "busy", "sdk={use_sdk}, cut={version}");
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], version - 1);
+        assert_eq!(captured["hits"], expected["hits"], "sdk={use_sdk}, cut={version}");
 
-        let fresh = if use_sdk {
-            let output = sdk
-                .query_time_text("tenant", "window", serde_json::from_value(request.clone()).unwrap())
-                .await
-                .unwrap();
-            serde_json::to_value(output).unwrap()
-        } else {
-            let (status, body) = request_mixed(&app, "window", "tenant", request.clone()).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body
-        };
+        let fresh = read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request.clone()).await;
         assert_eq!(fresh["visible_seq"], version);
-        assert_eq!(fresh["hits"].as_array().unwrap().len(), 1);
-        assert_eq!(fresh["hits"][0]["record"]["record_id"], "row");
-        assert_eq!(fresh["hits"][0]["record"]["version"], version);
+        if tag == "draft" {
+            assert_eq!(captured["hits"][0]["record"]["document"]["body"], "sentinel original");
+            assert_eq!(fresh["hits"], json!([]));
+        } else {
+            assert_eq!(captured["hits"], json!([]));
+            assert_eq!(fresh["hits"][0]["record"]["record_id"], "row");
+            assert_eq!(fresh["hits"][0]["record"]["version"], version);
+        }
     }
     assert_eq!(request_mixed(&app, "window", "outside", request).await.0, StatusCode::FORBIDDEN);
     drop(partition);
@@ -729,22 +735,12 @@ async fn event_time_text_reads_back_the_selected_cut_after_a_commit() {
         "fields":["body"],
         "length":4
     });
-    let read = |use_sdk| {
+    let read = |use_sdk: bool| {
         let app = app.clone();
         let sdk = sdk.clone();
         let request = request.clone();
         async move {
-            if use_sdk {
-                let result = sdk
-                    .query_time_text("tenant", "window", serde_json::from_value(request).unwrap())
-                    .await
-                    .unwrap();
-                serde_json::to_value(result).unwrap()
-            } else {
-                let (status, body) = request_mixed(&app, "window", "tenant", request).await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-                body
-            }
+            read_time_text(&app, use_sdk.then_some(sdk.as_ref()), request).await
         }
     };
 

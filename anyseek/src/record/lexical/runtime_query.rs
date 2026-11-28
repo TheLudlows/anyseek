@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use crate::{
     component::{FacetReader, RetrievalSegment},
     index::VectorIndexArc,
+    metadata_filter::PinnedFacets,
     min_heap::Result as SearchHit,
     search::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
@@ -18,6 +19,13 @@ pub(in crate::record) struct PinnedCorpus {
     index: VectorIndexArc,
     cut: Cut,
     snapshots: Vec<Arc<Snapshot>>,
+    metadata: Option<PinnedMetadata>,
+    _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedMetadata {
+    selections: Vec<LiveSelection>,
+    facets: Vec<PinnedFacets>,
     _memory: crate::resources::MemoryReservation,
 }
 
@@ -25,6 +33,7 @@ impl PinnedCorpus {
     pub(in crate::record) async fn capture(
         index: &VectorIndexArc,
         cut: Cut,
+        pin_metadata: Option<(&[FacetFilter], &QueryWork)>,
     ) -> Result<Self, RecordError> {
         let root = index.read().await;
         let bytes = size_of::<Arc<Snapshot>>() * root.segments.len();
@@ -36,7 +45,45 @@ impl PinnedCorpus {
         for segment in &root.segments {
             snapshots.push(segment.lexical.snapshot().await?);
         }
-        Ok(Self { index: index.clone(), cut, snapshots, _memory: memory })
+        let metadata = if let Some((filters, work)) = pin_metadata {
+            let scope = crate::resources::Scope::current();
+            // The frozen path shares published membership pages. Only the
+            // bounded fallback joins identities and allocates ordinal sets.
+            let memory = crate::record::build_budget::admit_memory(
+                (root.segments.len() * 512 + runtime::MUTABLE_TAIL_UPDATES * 128) as u64,
+                scope.as_ref(),
+            )?;
+            let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+            if shards.iter().any(|shard| shard.failed) {
+                return Err(RecordError::RecoveryRequired);
+            }
+            let active = shards.iter().map(|shard| {
+                let active = shard.active.as_ref().ok_or_else(|| storage("native metadata statistics absent"))?;
+                if active.revisions.len() != active.keys.len() {
+                    return Err(storage("vector revision identities missing"));
+                }
+                Ok(active)
+            }).collect::<Result<Vec<_>, RecordError>>()?;
+            work.charge(snapshots.len())?;
+            let selections = capture_aligned(&root.segments, &snapshots, &active, Some(work))?
+                .ok_or(RecordError::Busy)?;
+            let facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(PinnedMetadata { selections, facets, _memory: memory })
+        } else {
+            None
+        };
+        Ok(Self { index: index.clone(), cut, snapshots, metadata, _memory: memory })
+    }
+
+    pub(in crate::record) fn pins_metadata(&self) -> bool {
+        self.metadata.is_some()
+    }
+
+    pub(in crate::record) fn identity_at(&self, address: usize) -> Option<&Identity> {
+        let segments = self.snapshots.len();
+        self.snapshots.get(address.checked_rem(segments)?)?
+            .identities.0.get(address / segments).map(Arc::as_ref)
     }
 
     pub(in crate::record) async fn search(
@@ -48,7 +95,7 @@ impl PinnedCorpus {
         search_corpus(
             &self.index, text, None, SearchMode::Lexical, QueryType::Union,
             0, length, ResultType::TopkCount, vec![], filters, vec![],
-            self.cut, Some(&self.snapshots),
+            self.cut, Some(self),
         ).await
     }
 }
@@ -86,7 +133,7 @@ async fn search_corpus(
     filters: Vec<FacetFilter>,
     sort: Vec<ResultSort>,
     cut: Cut,
-    pinned: Option<&[Arc<Snapshot>]>,
+    pinned: Option<&PinnedCorpus>,
 ) -> Result<ResultObject, RecordError> {
     let work = QueryWork::current();
     if let Some(work) = &work {
@@ -176,7 +223,7 @@ async fn search_corpus(
     // The field layout is fixed for the captured topology. Compile the query
     // before taking component guards, then capture membership and native cuts.
     let native_fields = match pinned {
-        Some(snapshots) => snapshots.first().ok_or_else(|| storage("empty native corpus"))?.fields.clone(),
+        Some(pinned) => pinned.snapshots.first().ok_or_else(|| storage("empty native corpus"))?.fields.clone(),
         None => first.lexical.snapshot().await?.fields.clone(),
     };
     let names = config
@@ -228,7 +275,12 @@ async fn search_corpus(
         ..Default::default()
     };
 
-    let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+    let pinned_metadata = pinned.and_then(|pinned| pinned.metadata.as_ref());
+    let shards = if pinned_metadata.is_some() {
+        Vec::new()
+    } else {
+        futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await
+    };
     if shards.iter().any(|shard| shard.failed) {
         return Err(RecordError::RecoveryRequired);
     }
@@ -241,12 +293,12 @@ async fn search_corpus(
         active_shards.push(active);
     }
     let current;
-    let snapshots = if let Some(snapshots) = pinned {
+    let snapshots = if let Some(pinned) = pinned {
         // A fixed reader does not suppress a newly reported runtime failure.
         for segment in &root.segments {
             segment.lexical.visible_status()?;
         }
-        snapshots
+        &pinned.snapshots
     } else {
         let mut latest = Vec::with_capacity(root.segments.len());
         for segment in &root.segments {
@@ -257,7 +309,9 @@ async fn search_corpus(
     };
     let views = snapshots.iter().map(Arc::as_ref).collect::<Vec<_>>();
     scoring::validate_bounds(&plan.scores, &boosts, native_fields.len())?;
-    let strict = if let Some(work) = &work {
+    let strict = if let Some(metadata) = pinned_metadata {
+        Some(metadata.selections.clone())
+    } else if let Some(work) = &work {
         work.charge(snapshots.len())?;
         // An exact-cut consumer may use a published pair or an aligned bounded
         // tail, but cannot scan the whole corpus to rejoin mismatched identities.
@@ -305,7 +359,7 @@ async fn search_corpus(
                 let identity = Identity { id: key.clone(), version, revision };
                 let row = VectorRow {
                     address: local * shards.len() + slot,
-                    passes_filter: !crate::metadata_filter::is_facet_filter(&mut facets, &compiled, local)?,
+                    passes_filter: !crate::metadata_filter::is_facet_filter(&mut facets, &shard.facets, &compiled, local)?,
                 };
                 if vectors.insert(identity, row).is_some() {
                     return Err(storage("duplicate live vector revision identity"));
@@ -314,7 +368,7 @@ async fn search_corpus(
         }
         Some((memory, buffer))
     };
-    let n = shards.len();
+    let n = root.segments.len();
     let corpus = if let Some(selections) = selections {
         Some(scoring::CorpusView::from_selections(&views, selections, cut)?)
     } else {
@@ -326,7 +380,7 @@ async fn search_corpus(
             let idx = match s.field.as_str() {
                 "_id" => usize::MAX,
                 "_score" => usize::MAX - 1,
-                _ => *shards[0].facets_map.get(&s.field)?,
+                _ => *shards.first()?.facets_map.get(&s.field)?,
             };
             Some(ResultSortIndex { idx, order: s.order.clone() })
         })
@@ -335,7 +389,7 @@ async fn search_corpus(
     // String-set filter expansion can depend on the metadata dictionary.
     // Reserve its workspace before compiling the predicates.
     let mut compiled = Vec::new();
-    let _filter_workspace = if aligned && !filters.is_empty() {
+    let _filter_workspace = if pinned_metadata.is_none() && aligned && !filters.is_empty() {
         let mut bytes = (shards.len() as u64) * (size_of::<FacetReader<'_>>() as u64);
         for shard in &shards {
             let facet_bytes = match &work {
@@ -373,7 +427,7 @@ async fn search_corpus(
             if let (Some(work), Some(checks)) = (&work, &checks) {
                 work.charge(checks[slot])?;
             }
-            if !crate::metadata_filter::is_facet_filter(&mut facets[slot], &compiled[slot], ordinal)? {
+            if !crate::metadata_filter::is_facet_filter(&mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)? {
                 accepted.insert(ordinal * n + slot, scope.as_ref())?;
             }
             Ok(())
@@ -400,14 +454,23 @@ async fn search_corpus(
     } else {
         shards.iter().map(|shard| FacetReader::new(shard)).collect()
     };
+    let mut pinned_readers = pinned_metadata.map(|metadata| {
+        metadata.facets.iter().map(PinnedFacets::reader).collect::<Vec<_>>()
+    });
     let accepts = |slot: usize, ordinal: usize, identity: &Identity| {
-        Ok(if !aligned {
+        Ok(if let (Some(metadata), Some(readers)) = (pinned_metadata, pinned_readers.as_mut()) {
+            let facets = &metadata.facets[slot];
+            if let Some(work) = &work {
+                work.charge(facets.cost)?;
+            }
+            facets.accepts(&mut readers[slot], ordinal)?
+        } else if !aligned {
             vectors[identity].passes_filter
         } else if let Some(filtered) = &filtered {
             filtered.addresses.contains(&(ordinal * n + slot))
         } else {
             compiled.is_empty()
-                || !crate::metadata_filter::is_facet_filter(&mut facets[slot], &compiled[slot], ordinal)?
+                || !crate::metadata_filter::is_facet_filter(&mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)?
         })
     };
     let address = |slot: usize, ordinal: usize, identity: &Identity| {
@@ -582,7 +645,7 @@ fn capture_aligned(
                 selected.insert(ordinal);
             }
         }
-        selections.push(LiveSelection::Ordinals(selected));
+        selections.push(LiveSelection::Ordinals(Arc::new(selected)));
     }
     Ok(Some(selections))
 }

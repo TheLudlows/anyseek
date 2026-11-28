@@ -22,12 +22,28 @@ const FACET_BLOCK_BYTES: usize = 4096;
 pub(crate) type VectorIndexArc = Arc<RwLock<VectorIndex>>;
 pub(crate) type VectorSegmentArc = Arc<RwLock<VectorSegment>>;
 
-/// Query-local metadata reads bound to one guarded component. An isolated
+/// Query-local metadata reads bounded to published rows. An isolated
 /// lookup stays narrow. A second lookup in the same block enables reuse.
 pub(crate) struct FacetReader<'a> {
-    pub(crate) segment: &'a VectorSegment,
+    file: &'a File,
+    rows: usize,
+    stride: usize,
     previous_block: Option<usize>,
     cached: Option<FacetBlock>,
+}
+
+/// Metadata rows are appended. This handle keeps the file and its previously
+/// published prefix readable while the component appends at higher ordinals.
+pub(crate) struct FacetPrefix {
+    file: Arc<File>,
+    rows: usize,
+    stride: usize,
+}
+
+impl FacetPrefix {
+    pub(crate) fn reader(&self) -> FacetReader<'_> {
+        FacetReader::with_prefix(&self.file, self.rows, self.stride)
+    }
 }
 
 struct FacetBlock {
@@ -39,24 +55,28 @@ struct FacetBlock {
 
 impl<'a> FacetReader<'a> {
     pub(crate) fn new(segment: &'a VectorSegment) -> Self {
-        Self { segment, previous_block: None, cached: None }
+        Self::with_prefix(&segment.facets_file, segment.indexed_doc_count, segment.facets_size_sum)
     }
 
-    pub(crate) fn read(&mut self, ordinal: usize, field: &FacetField) -> Result<[u8; 9], RecordError> {
-        let segment = self.segment;
-        segment.read_facet_with(ordinal, field, |range, dst| {
+    fn with_prefix(file: &'a File, rows: usize, stride: usize) -> Self {
+        Self { file, rows, stride, previous_block: None, cached: None }
+    }
+
+    pub(crate) fn read(&mut self, ordinal: usize, offset: usize, field_type: &FieldType) -> Result<[u8; 9], RecordError> {
+        let file = self.file;
+        let length = metadata_length(self.rows, self.stride)?;
+        read_facet_with(ordinal, self.stride, length, offset, field_type, |range, dst| {
             let start = range.start / FACET_BLOCK_BYTES * FACET_BLOCK_BYTES;
             let end = range.end - start;
             if end > FACET_BLOCK_BYTES {
-                return segment.facets_file.read_exact_at(range.start as u64, dst).map_err(read_error);
+                return file.read_exact_at(range.start as u64, dst).map_err(read_error);
             }
             let cached = self.cached.as_ref()
                 .is_some_and(|block| block.start == start && end <= block.valid);
             if !cached {
                 if self.previous_block.replace(start) != Some(start) {
-                    return segment.facets_file.read_exact_at(range.start as u64, dst).map_err(read_error);
+                    return file.read_exact_at(range.start as u64, dst).map_err(read_error);
                 }
-                let length = segment.metadata_length()?;
                 let capacity = length.min(FACET_BLOCK_BYTES);
                 if self.cached.is_none() {
                     let memory = admit_memory(capacity as u64, Scope::current().as_ref())?;
@@ -65,7 +85,7 @@ impl<'a> FacetReader<'a> {
                 let block = self.cached.as_mut().expect("admitted metadata block");
                 let count = (length - start).min(capacity);
                 block.valid = 0;
-                segment.facets_file.read_exact_at(start as u64, &mut block.bytes[..count]).map_err(read_error)?;
+                file.read_exact_at(start as u64, &mut block.bytes[..count]).map_err(read_error)?;
                 block.start = start;
                 block.valid = count;
             }
@@ -130,7 +150,7 @@ pub(crate) struct VectorSegment {
     pub facets: Vec<FacetField>,
     pub facets_map: HashMap<String, usize>,
     pub facets_size_sum: usize,
-    facets_file: File,
+    facets_file: Arc<File>,
     pub string_set_to_single_term_id_vec: Vec<AHashMap<String, AHashSet<u32>>>,
     pub is_simd: bool,
     pub is_vector_indexing: bool,
@@ -216,7 +236,7 @@ fn assemble(path: &Path, meta: IndexMetaObject, schema: &[SchemaField], saved: O
     }
     let new=saved.is_none();
     let mut vector_file=open_file(&path.join(VECTOR),new)?;
-    let facets_file=open_file(&path.join(FACETS),new)?;
+    let facets_file=Arc::new(open_file(&path.join(FACETS),new)?);
     if new { vector_file.write_all(&[0]).map_err(|e|e.to_string())?;vector_file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
         if width>0 {facets_file.set_len((width*ROARING_BLOCK_SIZE) as u64).map_err(|e|e.to_string())?;}
     }
@@ -351,7 +371,7 @@ impl VectorSegment {
     }
     #[cfg(test)]
     pub(crate) fn readonly_metadata_for_test(&mut self) {
-        self.facets_file = File::open(self.path.join(FACETS)).unwrap();
+        self.facets_file = Arc::new(File::open(self.path.join(FACETS)).unwrap());
     }
     /// Read one fixed-width facet value and its presence byte without allocating.
     pub(crate) fn read_facet(
@@ -359,38 +379,15 @@ impl VectorSegment {
         ordinal: usize,
         field: &FacetField,
     ) -> Result<[u8; 9], RecordError> {
-        self.read_facet_with(ordinal, field, |range, dst| {
-            self.facets_file.read_exact_at(range.start as u64, dst).map_err(read_error)
-        })
+        let length = metadata_length(self.indexed_doc_count, self.facets_size_sum)?;
+        read_facet_with(
+            ordinal, self.facets_size_sum, length, field.offset, &field.field_type,
+            |range, dst| self.facets_file.read_exact_at(range.start as u64, dst).map_err(read_error),
+        )
     }
 
-    fn metadata_length(&self) -> Result<usize, RecordError> {
-        self.indexed_doc_count.checked_mul(self.facets_size_sum)
-            .ok_or_else(|| RecordError::Storage("metadata length overflow".into()))
-    }
-
-    fn read_facet_with(
-        &self,
-        ordinal: usize,
-        field: &FacetField,
-        read: impl FnOnce(Range<usize>, &mut [u8]) -> Result<(), RecordError>,
-    ) -> Result<[u8; 9], RecordError> {
-        let width = field_width(&field.field_type);
-        let offset = ordinal
-            .checked_mul(self.facets_size_sum)
-            .and_then(|row| row.checked_add(field.offset))
-            .ok_or_else(|| RecordError::Storage("metadata offset overflow".into()))?;
-        let length = self.metadata_length()?;
-        let end = offset.checked_add(width).filter(|end| *end <= length)
-            .ok_or_else(|| RecordError::Storage("metadata field outside component rows".into()))?;
-        let mut bytes = [0; 9];
-        read(offset..end, &mut bytes[..width])?;
-        if bytes[width - 1] > 1 {
-            return Err(RecordError::Storage(
-                "invalid metadata presence byte".into(),
-            ));
-        }
-        Ok(bytes)
+    pub(crate) fn facet_prefix(&self) -> FacetPrefix {
+        FacetPrefix { file: self.facets_file.clone(), rows: self.indexed_doc_count, stride: self.facets_size_sum }
     }
 
     pub(crate) async fn append(&mut self, document:Document)->Result<(),String>{
@@ -470,7 +467,8 @@ impl VectorSegment {
                 .set_len(capacity as u64)
                 .map_err(|e| e.to_string())?;
         }
-        self.facets_file
+        let mut file = self.facets_file.as_ref();
+        file
             .seek(SeekFrom::Start(start as u64))
             .map_err(|e| e.to_string())?;
         for (i, facet) in self.facets.iter_mut().enumerate() {
@@ -545,14 +543,39 @@ impl VectorSegment {
                     _ => {}
                 };
             }
-            self.facets_file
-                .write_all(&bytes[..width])
+            file.write_all(&bytes[..width])
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
 
+}
+
+fn metadata_length(rows: usize, stride: usize) -> Result<usize, RecordError> {
+    rows.checked_mul(stride)
+        .ok_or_else(|| RecordError::Storage("metadata length overflow".into()))
+}
+
+fn read_facet_with(
+    ordinal: usize,
+    stride: usize,
+    length: usize,
+    offset: usize,
+    field_type: &FieldType,
+    read: impl FnOnce(Range<usize>, &mut [u8]) -> Result<(), RecordError>,
+) -> Result<[u8; 9], RecordError> {
+    let width = field_width(field_type);
+    let offset = ordinal.checked_mul(stride).and_then(|row| row.checked_add(offset))
+        .ok_or_else(|| RecordError::Storage("metadata offset overflow".into()))?;
+    let end = offset.checked_add(width).filter(|end| *end <= length)
+        .ok_or_else(|| RecordError::Storage("metadata field outside component rows".into()))?;
+    let mut bytes = [0; 9];
+    read(offset..end, &mut bytes[..width])?;
+    if bytes[width - 1] > 1 {
+        return Err(RecordError::Storage("invalid metadata presence byte".into()));
+    }
+    Ok(bytes)
 }
 
 #[allow(async_fn_in_trait)]
