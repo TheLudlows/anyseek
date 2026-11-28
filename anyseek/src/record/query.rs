@@ -40,7 +40,7 @@ impl Candidate {
         corpus: &lexical::runtime_query::PinnedCorpus,
         source: impl FnOnce(&str) -> state_values::RecordSource,
     ) -> Result<PinnedCandidate, RecordError> {
-        if corpus.identity_at(self.hit.doc_id) != Some(&self.identity) {
+        if corpus.identity_at(self.hit.doc_id).as_deref() != Some(&self.identity) {
             return Err(RecordError::Busy);
         }
         let source = source(&self.identity.id);
@@ -165,7 +165,7 @@ impl Handle {
                 // These identities come directly from the committed Record
                 // owners, rather than a physical vector/metadata ordinal.
                 let identity = wal.identity_at(hit.doc_id)
-                    .ok_or_else(|| storage("WAL candidate outside selected rows"))?.clone();
+                    .ok_or_else(|| storage("WAL candidate outside selected rows"))?.into_owned();
                 candidates.push(Candidate { identity, fingerprint: None, hit });
                 continue;
             }

@@ -487,6 +487,24 @@ pub(crate) fn validate_vectors_in_schema<'a>(
     Ok(())
 }
 
+pub(crate) fn normalize_external_cosine(
+    embedding: &mut Embedding,
+    inference: &Inference,
+    similarity: VectorSimilarity,
+    is_simd: bool,
+) {
+    if similarity == VectorSimilarity::Cosine
+        && matches!(inference, Inference::External { .. })
+        && let Embedding::F32(values) = embedding
+    {
+        if is_simd {
+            unsafe { normalize_f32_simd(values); }
+        } else {
+            normalize_f32(values);
+        }
+    }
+}
+
 pub(crate) fn validate_query_vector(inference: &Inference, mode: &crate::search::SearchMode, embedding: Option<&Embedding>) -> Result<(), String> {
     use crate::search::SearchMode;
     match mode {
@@ -718,18 +736,8 @@ impl VectorSegment {
                             self.vector_precision,
                             self.vector_dimensions_original,
                         ) {
-                            if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
-                                && let Embedding::F32(ref mut fvecs) = embedding
-                            {
-                                if self.is_simd {
-                                    unsafe {
-                                        normalize_f32_simd(fvecs);
-                                    }
-                                } else {
-                                    normalize_f32(fvecs);
-                                }
-                            };
+                            normalize_external_cosine(&mut embedding, &self.meta.inference,
+                                self.vector_similarity, self.is_simd);
 
                             let (scale, norm, zero_point, sum_q) = if (self.quantization
                                 == Quantization::ScalarQuantizationI8
@@ -911,18 +919,8 @@ impl VectorSegment {
                                 *IS_SYSTEM_LE,
                             )
                         {
-                            if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
-                                && let Embedding::F32(ref mut fvecs) = embedding
-                            {
-                                if self.is_simd {
-                                    unsafe {
-                                        normalize_f32_simd(fvecs);
-                                    }
-                                } else {
-                                    normalize_f32(fvecs);
-                                }
-                            };
+                            normalize_external_cosine(&mut embedding, &self.meta.inference,
+                                self.vector_similarity, self.is_simd);
 
                             let (scale, norm, zero_point, sum_q) = if (self.quantization
                                 == Quantization::ScalarQuantizationI8
@@ -1328,6 +1326,7 @@ pub(crate) trait SearchVectorSegment {
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
+        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
     ) -> Result<ResultObject, RecordError>;
 }
 
@@ -1360,6 +1359,7 @@ impl VectorSegment {
         top_k: &mut TopK<'_>,
         work: Option<(&QueryWork, usize)>,
         ann_work: Option<&QueryWork>,
+        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
     ) -> Result<(), RecordError> {
         let level_id = if self.is_last_level_incomplete {
             self.vector_levels - 1
@@ -1376,7 +1376,8 @@ impl VectorSegment {
                 work.vector_visits.tail_members.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let doc_id = (level_id << 16) | (record.doc_id as usize);
-            if self.is_deleted(doc_id) || is_facet_filter(facets, &self.facets, facet_filter, doc_id)? {
+            if !selected.map_or_else(|| !self.is_deleted(doc_id), |contains| contains(doc_id))
+                || is_facet_filter(facets, &self.facets, facet_filter, doc_id)? {
                 continue;
             }
             if field_filter_set.is_empty() || field_filter_set.contains(&(record.field_id as u16)) {
@@ -1443,6 +1444,7 @@ impl SearchVectorSegment for VectorSegmentArc {
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
+        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
     ) -> Result<ResultObject, RecordError> {
         let mut result_object: ResultObject = Default::default();
 
@@ -1527,6 +1529,7 @@ impl SearchVectorSegment for VectorSegmentArc {
                     &mut top_k,
                     work.map(|work| (work, row_cost)),
                     ann_work,
+                    selected,
                 )?;
         }
 
@@ -1671,7 +1674,7 @@ impl SearchVectorSegment for VectorSegmentArc {
                         );
 
                         let doc_id = (level_id << 16) | (record.header.doc_id as usize);
-                        if shard_ref.is_deleted(doc_id)
+                        if !selected.map_or_else(|| !shard_ref.is_deleted(doc_id), |contains| contains(doc_id))
                             || is_facet_filter(&mut facets, &shard_ref.facets, &facet_filter, doc_id)?
                         {
                             continue;
@@ -1718,7 +1721,7 @@ impl SearchVectorSegment for VectorSegmentArc {
 
                             let doc_id = (level_id << 16) | (record.header.doc_id as usize);
 
-                            if !shard_ref.is_deleted(doc_id)
+                            if selected.is_some() || !shard_ref.is_deleted(doc_id)
                             {
                                 top_k.push(
                                     doc_id,

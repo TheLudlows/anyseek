@@ -416,6 +416,8 @@ impl RecordPartition {
             fields: None,
         };
         let entity_selection = entity.is_some().then(|| selection.clone());
+        let allow_vector_wal = entity.is_none()
+            && vector.as_ref().is_some_and(|(_, mode)| *mode == crate::vector_similarity::AnnMode::All);
         let (mut view, time) = self
             .capture_and_read(
                 window,
@@ -426,9 +428,10 @@ impl RecordPartition {
                 Some(work.clone()),
                 lanes,
                 entity.as_ref().map(|(request, _)| request),
+                allow_vector_wal,
             )
             .await?;
-        let fixed_text_cut = view.lexical.as_ref().is_some_and(|corpus| corpus.pins_metadata());
+        let fixed_retrieval_cut = view.lexical.as_ref().is_some_and(|corpus| corpus.pins_metadata());
         let mut ranks = Vec::new();
         for (input, channel, weight) in [
             (
@@ -538,7 +541,7 @@ impl RecordPartition {
             }
         }
         let ranked = rank_fused(fused, &work)?;
-        let inner = if fixed_text_cut {
+        let inner = if fixed_retrieval_cut {
             None
         } else {
             let inner = timeout_at(deadline, self.inner.lock())
@@ -548,7 +551,7 @@ impl RecordPartition {
             Some(inner)
         };
         #[cfg(test)]
-        if fixed_text_cut {
+        if fixed_retrieval_cut {
             timeout_at(deadline, query::pause(&view.root, ".test-event-time-readback-pause"))
                 .await
                 .map_err(|_| RecordError::Busy)??;
@@ -617,7 +620,7 @@ impl RecordPartition {
             .await
             .map_err(|_| RecordError::Busy)?
             .map_err(storage)??;
-        self.deliver_view(view, output, deadline, expiry, !fixed_text_cut)
+        self.deliver_view(view, output, deadline, expiry, !fixed_retrieval_cut)
             .await
     }
 
@@ -728,6 +731,7 @@ impl RecordPartition {
                 Some(work.clone()),
                 2,
                 None,
+                false,
             )
             .await
             .map_err(EventTimeError::record_error)?;
@@ -776,6 +780,7 @@ impl RecordPartition {
                 Some(work.clone()),
                 2,
                 None,
+                false,
             )
             .await
             .map_err(EventTimeError::record_error)?;
@@ -851,7 +856,9 @@ impl RecordPartition {
                 },
             )?;
             let result = runtime.block_on(async {
-                if let Some(corpus) = view.lexical.as_mut() {
+                if matches!(&lane, RetrievalLane::Lexical(_))
+                    && let Some(corpus) = view.lexical.as_mut()
+                {
                     timeout_at(deadline, corpus.materialize_wal_tail(&work))
                         .await.map_err(|_| RecordError::Busy)??;
                 }
@@ -866,6 +873,11 @@ impl RecordPartition {
                             work.with_async_reads(corpus.search(text, limit, filters)).await
                         }
                         RetrievalLane::Vector(vector, ann_mode) => {
+                            if let Some(corpus) = corpus.filter(|corpus| corpus.uses_wal_tail()) {
+                                return work.clone().with_async_reads(
+                                    corpus.search_wal_vector(vector, limit, filters, &work),
+                                ).await;
+                            }
                             crate::search::search_with_counts(
                                 index,
                                 String::new(),
@@ -972,6 +984,7 @@ impl RecordPartition {
                 None,
                 1,
                 None,
+                false,
             )
             .await?;
         self.deliver_window(view, output, deadline, None).await
@@ -987,6 +1000,7 @@ impl RecordPartition {
         work: Option<Arc<crate::search::QueryWork>>,
         lanes: usize,
         entity: Option<&EntityRecall>,
+        allow_vector_wal: bool,
     ) -> Result<(View, Window), EventTimeError> {
         if window.is_empty() || limit == 0 || limit > MAX_RESULTS {
             return Err(
@@ -1018,11 +1032,17 @@ impl RecordPartition {
                 "combined candidate window exceeds the collection budget",
             ));
         }
-        let pin_metadata = work.as_deref().filter(|_| {
-            dependencies == IndexDependencies::LexicalWithVectorMetadata
-                && lanes == 2
-                && entity.is_none()
-        });
+        let exact_wal = allow_vector_wal && matches!(
+            inner.config.index.inference,
+            crate::vector::Inference::External {
+                precision: crate::vector::Precision::F32,
+                quantization: crate::vector::Quantization::None,
+                ..
+            }
+        );
+        let pin_metadata = work.as_deref().filter(|_| exact_wal
+            || (dependencies == IndexDependencies::LexicalWithVectorMetadata
+                && lanes == 2 && entity.is_none()));
         let view = timeout_at(
             deadline,
             View::capture(
@@ -1033,6 +1053,7 @@ impl RecordPartition {
                 dependencies,
                 pin_metadata.map(|work| (&selection, work)),
                 entity,
+                exact_wal,
             ),
         )
         .await
@@ -1154,6 +1175,7 @@ impl View {
         dependencies: IndexDependencies,
         pin_metadata: Option<(&Selection, &QueryWork)>,
         entity: Option<&EntityRecall>,
+        exact_wal: bool,
     ) -> Result<Self, EventTimeError> {
         let evaluation = inner.observe_time()?;
         let observed_at = Deadline::now();
@@ -1261,7 +1283,7 @@ impl View {
         // The handles fix the component topology, but a mutable component can
         // replace its published Searcher. Pin the lexical snapshots before
         // releasing the Record guard that selected this cut.
-        let lexical = if dependencies == IndexDependencies::LexicalWithVectorMetadata {
+        let lexical = if dependencies == IndexDependencies::LexicalWithVectorMetadata || needs_wal {
             let index = &retrieval.as_ref().expect("captured retrieval").index;
             let wal_tail = if needs_wal {
                 let (selection, work) = pin_metadata.expect("WAL read needs a fixed cut");
@@ -1293,7 +1315,7 @@ impl View {
             } else {
                 None
             };
-            let filters = pin_metadata.map(|(selection, work)| {
+            let filters = pin_metadata.filter(|_| needs_wal || !exact_wal).map(|(selection, work)| {
                 let filters = selection.facets.iter().chain(&selection.temporal)
                     .cloned().chain(std::iter::once(temporal::expiry_filter(evaluation)))
                     .collect::<Vec<_>>();

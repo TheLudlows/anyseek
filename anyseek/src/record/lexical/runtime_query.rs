@@ -1,7 +1,7 @@
 //! Record-only query execution: native lexical postings, existing vector/metadata
 //! component, possibly lagging native prefixes, and one global rank fusion.
 use super::*;
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 use crate::{
     component::{FacetReader, RetrievalSegment},
     index::VectorIndexArc,
@@ -11,7 +11,7 @@ use crate::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
         ResultType, RrfOptions, SearchMode, SortOrder, rrf_contribution,
     },
-    vector::Embedding,
+    vector::{Embedding, SearchVectorSegment},
 };
 
 /// The native readers selected while the Record cut is still held by its caller.
@@ -49,6 +49,17 @@ impl WalTail {
         temporal: Vec<FacetFilter>,
     ) -> Self {
         Self { index_seq, live_count, rows, facets, temporal, accepted: Vec::new() }
+    }
+
+    fn accepts(&self, ordinal: usize, evaluation: u64, work: &QueryWork) -> Result<bool, RecordError> {
+        if let Some(&accepted) = self.accepted.get(ordinal) {
+            return Ok(accepted);
+        }
+        let row = &self.rows[ordinal];
+        let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+        Ok(super::super::temporal::visible(row, evaluation)
+            && super::super::temporal::matches_indexed_time(&self.temporal, &row.temporal, row.ingested_at_ms)
+            && crate::metadata_filter::matches_document(document, &self.facets, |cost| work.charge(cost))?)
     }
 }
 
@@ -147,14 +158,10 @@ impl PinnedCorpus {
             reader.searcher(), &manifest, (*template.fields).clone(), 0, memory,
         )?);
         let mut rows = Vec::with_capacity(tail.rows.len());
-        for row in &tail.rows {
+        for (ordinal, row) in tail.rows.iter().enumerate() {
             work.charge(1 + row.wire_bytes().div_ceil(64))?;
             let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
-            tail.accepted.push(
-                super::super::temporal::visible(row, self.cut.evaluation_time_ms)
-                    && super::super::temporal::matches_indexed_time(&tail.temporal, &row.temporal, row.ingested_at_ms)
-                    && crate::metadata_filter::matches_document(document, &tail.facets, |cost| work.charge(cost))?,
-            );
+            tail.accepted.push(tail.accepts(ordinal, self.cut.evaluation_time_ms, work)?);
             let identity = Identity { id: row.record_id.clone(), version: row.version, revision: self.cut.sequence };
             let reservation = memory::Reservation::new(document, &runtime.config, &row.record_id)?;
             rows.push(memory::Row::analyze(identity, document, &runtime.config, &runtime.analyzer, reservation).await?);
@@ -165,10 +172,105 @@ impl PinnedCorpus {
         Ok(())
     }
 
-    pub(in crate::record) fn identity_at(&self, address: usize) -> Option<&Identity> {
+    pub(in crate::record) fn identity_at(&self, address: usize) -> Option<Cow<'_, Identity>> {
         let segments = self.snapshots.len();
-        self.snapshots.get(address.checked_rem(segments)?)?
+        let slot = address.checked_rem(segments)?;
+        let ordinal = address / segments;
+        if let Some(tail) = self.wal_tail.as_ref().filter(|_| slot == 0) {
+            let row = tail.rows.get(ordinal)?;
+            return Some(Cow::Owned(Identity {
+                id: row.record_id.clone(), version: row.version, revision: self.cut.sequence,
+            }));
+        }
+        self.snapshots.get(slot)?
             .identities.0.get(address / segments).map(Arc::as_ref)
+            .map(Cow::Borrowed)
+    }
+
+    /// Exact external F32 recall over the same frozen membership and committed
+    /// Record rows used by the lexical WAL overlay.
+    pub(in crate::record) async fn search_wal_vector(
+        &self,
+        mut query: Embedding,
+        limit: usize,
+        filters: Vec<FacetFilter>,
+        work: &QueryWork,
+    ) -> Result<ResultObject, RecordError> {
+        use crate::vector::{Inference, Precision, Quantization};
+        use crate::vector_similarity::{AnnMode, QuerySimd, similarity_embedding, similarity_embedding_simd};
+
+        let tail = self.wal_tail.as_ref().expect("committed vector tail");
+        let metadata = self.metadata.as_ref().expect("pinned vector membership");
+        let root = self.index.read().await;
+        let inference = &root.meta.inference;
+        let Inference::External { dimensions, precision: Precision::F32, quantization: Quantization::None, similarity } = inference else {
+            return Err(RecordError::Busy);
+        };
+        crate::vector::validate_embedding(inference, &query).map_err(RecordError::Rejected)?;
+        let n = root.segments.len();
+        let units = 1 + dimensions.div_ceil(64);
+        work.charge(units.saturating_mul(n + 1))?;
+        let _memory = crate::record::build_budget::admit_memory(
+            (n * (limit * 256 + dimensions * size_of::<f32>()) + tail.rows.len() * 128) as u64,
+            crate::resources::Scope::current().as_ref(),
+        )?;
+        crate::vector::normalize_external_cosine(&mut query, inference, *similarity, root.is_simd);
+        let jobs = root.segments.iter().enumerate().skip(1).map(|(slot, segment)| {
+            let query = query.clone();
+            let filters = filters.clone();
+            let selected = &metadata.selections[slot];
+            async move {
+                let contains = |ordinal| selected.contains(&ordinal);
+                let mut scored = segment.vector.search_vector_segment(
+                    Some((query, 1.0, 0.0, 0, 0)), limit, false, None,
+                    AnnMode::All, vec![], filters, Some(work), Some(&contains),
+                ).await?;
+                for hit in &mut scored.results {
+                    hit.doc_id = hit.doc_id * n + slot;
+                }
+                Ok::<_, RecordError>(scored.results)
+            }
+        });
+        let mut hits = Vec::new();
+        for channel in futures::future::try_join_all(jobs).await? {
+            for hit in channel {
+                work.charge(1)?;
+                let key = self.snapshots[hit.doc_id % n].identities.0.get(hit.doc_id / n)
+                    .ok_or_else(|| storage("vector candidate outside selected segment"))?;
+                hits.push((hit, key.id.as_str()));
+            }
+        }
+        let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
+        for (ordinal, row) in tail.rows.iter().enumerate() {
+            work.charge(1)?;
+            if !tail.accepts(ordinal, self.cut.evaluation_time_ms, work)? {
+                continue;
+            }
+            let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+            let mut best = None;
+            for field in root.schema_map.values().filter(|field| field.index_vector) {
+                let Some(value) = document.get(&field.field) else { continue };
+                work.charge(units)?;
+                let mut embedding = crate::vector::parse_external_embedding(value, inference).map_err(storage)?;
+                crate::vector::normalize_external_cosine(&mut embedding, inference, *similarity, root.is_simd);
+                let score = if root.is_simd {
+                    unsafe { similarity_embedding_simd(&query_simd, &embedding, None, *similarity, Quantization::None, true) }
+                } else {
+                    similarity_embedding(&query, &embedding, None, *similarity, Quantization::None, true)
+                };
+                if !score.is_nan() && score >= f32::MIN && best.is_none_or(|previous| score > previous) {
+                    best = Some(score);
+                }
+            }
+            if let Some(score) = best {
+                hits.push((SearchHit { doc_id: ordinal * n, score, ..Default::default() }, row.record_id.as_str()));
+            }
+        }
+        crate::search::sort_with_work(&mut hits, work, |(a, a_key), (b, b_key)| {
+            crate::min_heap::score_ordering(b.score, a.score).then_with(|| a_key.cmp(b_key))
+        })?;
+        let results = hits.into_iter().take(limit).map(|(hit, _)| hit).collect::<Vec<_>>();
+        Ok(ResultObject { result_count: results.len(), results, ..Default::default() })
     }
 
     pub(in crate::record) async fn search(

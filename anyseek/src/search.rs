@@ -2,7 +2,7 @@
 use crate::record::RecordError;
 use crate::{index::VectorIndexArc, min_heap::Result,
     vector::{Embedding, Inference, Quantization, SearchVectorSegment},
-    vector_similarity::{AnnMode, QuantizedVector, VectorSimilarity, normalize_f32, normalize_f32_simd,
+    vector_similarity::{AnnMode, QuantizedVector, VectorSimilarity,
         quantize_f32_to_i8, quantize_f32_to_i8_simd}};
 use serde::{Serialize, Deserialize};
 use std::ops::Range;
@@ -660,18 +660,8 @@ pub(crate) async fn search_with_counts(
         let query_vector = if index_ref.is_vector_indexing
         {
             Some(if let Some(mut qv) = query_vector {
-                if index_ref.vector_similarity == VectorSimilarity::Cosine
-                    && matches!(index_ref.meta.inference, Inference::External { .. })
-                    && let Embedding::F32(ref mut fvecs) = qv
-                {
-                    if index_ref.is_simd {
-                        unsafe {
-                            normalize_f32_simd(fvecs);
-                        }
-                    } else {
-                        normalize_f32(fvecs);
-                    }
-                };
+                crate::vector::normalize_external_cosine(&mut qv, &index_ref.meta.inference,
+                    index_ref.vector_similarity, index_ref.is_simd);
 
                 if (index_ref.quantization == Quantization::ScalarQuantizationI8
                     || index_ref.quantization == Quantization::TurboQuantI8)
@@ -832,7 +822,7 @@ pub(crate) async fn search_with_counts(
             async move {
                 #[cfg(test)] crate::record::query_test_gate().await;
                 let mut result = shard.search_vector_segment(query, offset + length, include_uncommitted,
-                    similarity_threshold, ann, fields, filters, work.as_deref()).await?;
+                    similarity_threshold, ann, fields, filters, work.as_deref(), None).await?;
                 for hit in &mut result.results { hit.doc_id = hit.doc_id * segment_count + slot; }
                 Ok(result)
             }

@@ -1018,7 +1018,8 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
         BATCH,
         "tenant",
         Some(json!({"writes":[
-            dated("both", 20, json!([1,0])), dated("later", 100, json!([0,1]))
+            dated("both", 20, json!([1,0])), dated("later", 100, json!([0,1])),
+            dated("unchanged", 110, json!([0.6,0.8]))
         ]})),
     )
     .await;
@@ -1039,11 +1040,11 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
     );
     assert_eq!(
         build(&app, master_headers(), "window").await,
-        (StatusCode::OK, json!({"indexed_seq":2}))
+        (StatusCode::OK, json!({"indexed_seq":3}))
     );
     let (status, body) = call("tenant", query.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["visible_seq"], 2);
+    assert_eq!(body["visible_seq"], 3);
     assert!(body["count_total"].is_null());
     assert_eq!(
         body["hits"][0]["record"]["document"],
@@ -1051,7 +1052,7 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
     );
     assert_eq!(body["hits"][0]["channels"][0]["channel"], "time");
     assert_eq!(body["hits"][0]["channels"][1]["channel"], "vector");
-    assert_eq!(body["hits"][1]["record"]["record_id"], "later");
+    assert_eq!(body["hits"][1]["record"]["record_id"], "unchanged");
     assert_eq!(
         call("outside", query.clone()).await.0,
         StatusCode::FORBIDDEN
@@ -1075,26 +1076,60 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
         .collection_entry("tenant", "window")
         .await
         .unwrap();
-    let gate = root
-        .join(entry.directory())
-        .join(".test-vector-consumer-pause");
+    let directory = root.join(entry.directory());
+    let gate = directory.join(".test-vector-consumer-pause");
     std::fs::write(&gate, b"pause").unwrap();
+    let mut updated = dated("both", 20, json!([0,1]));
+    updated["operation_id"] = json!(OperationId::new("wal-update-vector".into()));
+    updated["expected"] = json!({"Match":1});
+    let deleted = json!({
+        "operation_id":OperationId::new("wal-delete-vector".into()),
+        "record_id":"later","expected":{"Match":1},"document":null
+    });
     let (status, written) = namespace_api(
         &app,
         "POST",
         "/api/v1/index/window/ingest",
         "tenant",
-        Some(json!({"records":[dated("tail", 21, json!([1,0]))]})),
+        Some(json!({"records":[updated, deleted, dated("tail", 21, json!([1,0]))]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{written}");
-    assert_eq!(written["results"][0]["receipt"]["seq"], 3);
-    let busy = call("tenant", query).await;
+    assert_eq!(written["results"][2]["receipt"]["seq"], 6);
+    wait_marker(&directory.join(".test-vector-consumer-started")).await;
+    let record = service.record("tenant", "window").await.unwrap();
+    let progress = record.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.vector_seq), (Some(6), 3));
+    let mut query = query;
+    query["length"] = json!(3);
+    let (status, pending) = call("tenant", query.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{pending}");
+    assert_eq!(pending["visible_seq"], 6);
+    let hits = pending["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 3);
+    let vector = |id: &str| hits.iter()
+        .find(|hit| hit["record"]["record_id"] == id).unwrap()["channels"]
+        .as_array().unwrap().iter().find(|channel| channel["channel"] == "vector").unwrap();
+    assert_eq!(vector("tail")["rank"], 0);
+    assert_eq!(vector("unchanged")["rank"], 1);
+    assert_eq!(vector("both")["rank"], 2);
+    assert!(hits.iter().all(|hit| hit["record"]["record_id"] != "later"));
+    let sdk = local::LocalEngine::from_test_service(service.clone());
+    let embedded = sdk.query_time_vector("tenant", "window", serde_json::from_value(query.clone()).unwrap())
+        .await.unwrap();
+    let embedded: Value = serde_json::from_slice(&serde_json::to_vec(&embedded).unwrap()).unwrap();
+    assert_eq!(embedded["hits"], pending["hits"]);
     std::fs::remove_file(gate).unwrap();
-    assert_eq!(
-        (busy.0, busy.1["code"].as_str()),
-        (StatusCode::TOO_MANY_REQUESTS, Some("busy"))
-    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while record.committed_progress().await.vector_seq != 6 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    let (status, ready) = call("tenant", query).await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["hits"], pending["hits"]);
+    drop(record);
+    drop(sdk);
     drop(app);
     service.shutdown().wait().await.unwrap();
 }
@@ -1237,7 +1272,7 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "rejected");
-    let mut unsupported = triple;
+    let mut unsupported = triple.clone();
     unsupported["query"] = json!("\"match other\"");
     let mut punctuation = text.clone();
     punctuation["query"] = json!("!!!");
@@ -1284,6 +1319,7 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
     deleted["temporal"] = Value::Null;
     let mut added = mixed_row("wal-add", "tail", None);
     added["document"]["body"] = json!("match match");
+    added["document"]["tags"] = json!(["broad"]);
     let (status, ingested) = namespace_api(
         &app,
         "POST",
@@ -1303,7 +1339,8 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
     let mut other = text.clone();
     other["query"] = json!("other");
     let mut expected = Vec::new();
-    for request in [text, other] {
+    triple["filter"] = json!([{"StringSet":{"field":"tags","filter":["broad"]}}]);
+    for request in [text, other, triple] {
         let http = read_time_text(&app, None, request.clone()).await;
         let embedded = read_time_text(&app, Some(&sdk), request.clone()).await;
         assert_eq!(http["visible_seq"], 19);
