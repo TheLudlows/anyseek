@@ -381,6 +381,7 @@ impl RecordPartition {
             + usize::from(entity.is_some());
         let lane_bound = lanes.max(3);
         let entity_weight = entity.as_ref().map(|(_, weight)| *weight);
+        let fixed_text_cut = lexical.is_some() && vector.is_none() && entity.is_none();
         if lanes == 1 {
             return Err(
                 RecordError::Rejected("mixed query requires a retrieval channel".into()).into(),
@@ -537,10 +538,21 @@ impl RecordPartition {
             }
         }
         let ranked = rank_fused(fused, &work)?;
-        let inner = timeout_at(deadline, self.inner.lock())
-            .await
-            .map_err(|_| RecordError::Busy)?;
-        view.recheck(self, &inner)?;
+        let inner = if fixed_text_cut {
+            None
+        } else {
+            let inner = timeout_at(deadline, self.inner.lock())
+                .await
+                .map_err(|_| RecordError::Busy)?;
+            view.recheck(self, &inner)?;
+            Some(inner)
+        };
+        #[cfg(test)]
+        if fixed_text_cut {
+            timeout_at(deadline, query::pause(&view.root, ".test-event-time-readback-pause"))
+                .await
+                .map_err(|_| RecordError::Busy)??;
+        }
         let entity_frame = if view.entity {
             let retrieval = RetrievalPublication::capture(
                 self,
@@ -566,7 +578,7 @@ impl RecordPartition {
             .take(length)
             .map(|(id, hit)| {
                 work.charge(1)?;
-                let source = inner.state.records.source(&id)?.ok_or(RecordError::Busy)?;
+                let source = view.source(&id);
                 Ok::<_, RecordError>((id, hit, source))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -605,7 +617,8 @@ impl RecordPartition {
             .await
             .map_err(|_| RecordError::Busy)?
             .map_err(storage)??;
-        self.deliver_view(view, output, deadline, expiry).await
+        self.deliver_view(view, output, deadline, expiry, !fixed_text_cut)
+            .await
     }
 
     pub(crate) async fn query_event_time(
@@ -1026,7 +1039,7 @@ impl RecordPartition {
             .into_iter()
             .chain(output.hits.iter().filter_map(|hit| hit.expires_at_ms))
             .min();
-        self.deliver_view(view, output, deadline, expiry).await
+        self.deliver_view(view, output, deadline, expiry, true).await
     }
 
     async fn deliver_view<T>(
@@ -1035,6 +1048,7 @@ impl RecordPartition {
         output: T,
         deadline: Deadline,
         expiry: Option<u64>,
+        require_current_cut: bool,
     ) -> Result<T, EventTimeError> {
         #[cfg(test)]
         pause_delivery(&self.inner, deadline).await;
@@ -1045,7 +1059,14 @@ impl RecordPartition {
         if Deadline::now() >= deadline {
             return Err(RecordError::Busy.into());
         }
-        view.recheck(self, &inner)?;
+        // Text-only fusion has already qualified its candidates and copied
+        // all returned rows from sources pinned under the same Record cut.
+        // A later successful publication cannot change that completed result.
+        if require_current_cut {
+            view.recheck(self, &inner)?;
+        } else if !inner.healthy || self.indexes.error().is_some() {
+            return Err(RecordError::RecoveryRequired.into());
+        }
         if expiry.is_some_and(|expiry| expiry <= evaluation) {
             return Err(RecordError::Busy.into());
         }
@@ -1092,6 +1113,13 @@ impl RetrievalPublication {
 }
 
 impl View {
+    fn source(&self, id: &str) -> state_values::RecordSource {
+        match self.suffix.binary_search_by(|row| row.record_id.as_str().cmp(id)) {
+            Ok(index) => state_values::RecordSource::Recent(self.suffix[index].clone()),
+            Err(_) => state_values::RecordSource::Sealed(self.base.clone()),
+        }
+    }
+
     async fn capture(
         partition: &RecordPartition,
         inner: &mut Inner,

@@ -704,6 +704,95 @@ async fn event_time_lexical_snapshot_stays_at_the_selected_cut() {
 }
 
 #[tokio::test]
+async fn event_time_text_reads_back_the_selected_cut_after_a_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
+    create_mixed_collection(&app).await;
+    let mut initial = mixed_row("original", "row", None);
+    initial["document"]["body"] = json!("sentinel original");
+    write_mixed(&app, vec![initial]).await;
+    assert_eq!(
+        build(&app, master_headers(), "window").await,
+        (StatusCode::OK, json!({"indexed_seq":1}))
+    );
+
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let pause = directory.join(".test-event-time-readback-pause");
+    let started = directory.join(".test-event-time-readback-pause-entered");
+    let request = json!({
+        "recall":{"time":{"from_ms":18,"to_ms":22}},
+        "query":"sentinel",
+        "fields":["body"],
+        "length":4
+    });
+    let read = |use_sdk| {
+        let app = app.clone();
+        let sdk = sdk.clone();
+        let request = request.clone();
+        async move {
+            if use_sdk {
+                let result = sdk
+                    .query_time_text("tenant", "window", serde_json::from_value(request).unwrap())
+                    .await
+                    .unwrap();
+                serde_json::to_value(result).unwrap()
+            } else {
+                let (status, body) = request_mixed(&app, "window", "tenant", request).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body
+            }
+        }
+    };
+
+    for (use_sdk, cut, body, replacement) in [
+        (false, 1, "sentinel original", Some("sentinel updated")),
+        (true, 2, "sentinel updated", None),
+    ] {
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn(read(use_sdk));
+        wait_marker(&started).await;
+        let mut next = mixed_row(&format!("write-after-{cut}"), "row", None);
+        next["expected"] = json!({"Match":cut});
+        if let Some(replacement) = replacement {
+            next["document"]["body"] = json!(replacement);
+        } else {
+            next["document"] = Value::Null;
+            next["temporal"] = Value::Null;
+        }
+        write_mixed(&app, vec![next]).await;
+        std::fs::remove_file(&pause).unwrap();
+        std::fs::remove_file(&started).unwrap();
+
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], cut);
+        assert_eq!(captured["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(captured["hits"][0]["channels"][0]["channel"], "time");
+        assert_eq!(captured["hits"][0]["channels"][1]["channel"], "lexical");
+        let record = &captured["hits"][0]["record"];
+        assert_eq!(record["record_id"], "row");
+        assert_eq!(record["version"], cut);
+        assert_eq!(record["document"]["body"], body);
+
+        let fresh = read(use_sdk).await;
+        assert_eq!(fresh["visible_seq"], cut + 1);
+        if let Some(replacement) = replacement {
+            assert_eq!(fresh["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(fresh["hits"][0]["record"]["document"]["body"], replacement);
+        } else {
+            assert_eq!(fresh["hits"], json!([]));
+        }
+    }
+
+    drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() {
     for mixed in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
