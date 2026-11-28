@@ -1117,14 +1117,15 @@ impl RecordPartition {
         if Deadline::now() >= deadline {
             return Err(RecordError::Busy.into());
         }
-        // Fixed views qualify candidates and copy rows at the selected cut,
-        // so later ordinary commits do not invalidate their results.
+        // Fixed views qualify candidates and copy rows at the selected cut.
+        // The captured files and ordinal mapping remain pinned across merges.
         if require_current_cut {
             view.recheck(self, &inner)?;
-        } else if !inner.healthy || self.indexes.error().is_some() {
-            return Err(RecordError::RecoveryRequired.into());
-        } else if view.corpus.as_ref().is_some_and(|corpus| corpus.pins_current_vectors()) {
-            view.recheck_publication(&inner)?;
+        } else {
+            if !inner.healthy || self.indexes.error().is_some() {
+                return Err(RecordError::RecoveryRequired.into());
+            }
+            view.recheck_authority(&inner)?;
         }
         if expiry.is_some_and(|expiry| expiry <= evaluation) {
             return Err(RecordError::Busy.into());
@@ -1135,8 +1136,7 @@ impl RecordPartition {
 
 pub(super) struct RetrievalPublication {
     indexes: std::sync::Weak<index_consumers::Cursors>,
-    topology: view::QueryTopology,
-    fixed_cut: bool,
+    topology: Option<view::QueryTopology>,
     work: Arc<QueryWork>,
 }
 
@@ -1149,33 +1149,29 @@ impl RetrievalPublication {
     ) -> Result<Self, RecordError> {
         Ok(Self {
             indexes: Arc::downgrade(&partition.indexes),
-            topology: view::QueryTopology::capture(handle, &work)?,
-            fixed_cut,
+            topology: (!fixed_cut).then(|| view::QueryTopology::capture(handle, &work)).transpose()?,
             work,
         })
     }
 
     pub(super) fn requires_current_cut(&self) -> bool {
-        !self.fixed_cut
+        self.topology.is_some()
     }
 
     pub(super) fn check(&self, inner: &Inner, cut: u64) -> Result<(), RecordError> {
-        self.work.charge(1 + self.topology.comparison_bound())?;
+        self.work.charge(1 + self.topology.as_ref().map_or(0, view::QueryTopology::comparison_bound))?;
         let indexes = self
             .indexes
             .upgrade()
             .ok_or(RecordError::RecoveryRequired)?;
-        if self.fixed_cut {
-            if indexes.error().is_some() {
-                return Err(RecordError::RecoveryRequired);
+        if let Some(topology) = &self.topology {
+            if published_cut(&indexes, inner, IndexDependencies::LexicalWithVectorMetadata)? != cut
+                || !inner.index.matches_topology_witness(topology)
+            {
+                return Err(RecordError::Busy);
             }
-        } else if published_cut(&indexes, inner, IndexDependencies::LexicalWithVectorMetadata)?
-            != cut
-        {
-            return Err(RecordError::Busy);
-        }
-        if !inner.index.matches_topology_witness(&self.topology) {
-            return Err(RecordError::Busy);
+        } else if indexes.error().is_some() {
+            return Err(RecordError::RecoveryRequired);
         }
         Ok(())
     }
@@ -1378,13 +1374,15 @@ impl View {
     }
 
     fn recheck(&self, partition: &RecordPartition, inner: &Inner) -> Result<(), RecordError> {
-        if published_cut(&partition.indexes, inner, self.dependencies)? != self.cut {
+        if published_cut(&partition.indexes, inner, self.dependencies)? != self.cut
+            || self.retrieval.as_ref().is_some_and(|handle| !inner.index.matches_query_topology(handle))
+        {
             return Err(RecordError::Busy);
         }
-        self.recheck_publication(inner)
+        self.recheck_authority(inner)
     }
 
-    fn recheck_publication(&self, inner: &Inner) -> Result<(), RecordError> {
+    fn recheck_authority(&self, inner: &Inner) -> Result<(), RecordError> {
         if inner.state.group_publication_revision() != self.group_revision
             || inner
                 .anchor
@@ -1404,11 +1402,6 @@ impl View {
                 .records
                 .entity_base()
                 .is_some_and(|base| Arc::ptr_eq(base, &self.base))
-        {
-            return Err(RecordError::Busy);
-        }
-        if let Some(retrieval) = &self.retrieval
-            && !inner.index.matches_query_topology(retrieval)
         {
             return Err(RecordError::Busy);
         }

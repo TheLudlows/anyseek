@@ -1610,7 +1610,7 @@ async fn event_time_vector_cut_refuses_topology_handoff_and_group_publication() 
 }
 
 #[tokio::test]
-async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
+async fn mixed_query_delivers_pinned_view_across_cache_compaction() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("records");
     let settings = config();
@@ -1669,6 +1669,20 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
         assert!(progress.index_error.is_none() && !progress.recovery_required);
     };
     check_progress(p.committed_progress().await);
+    let check_hits = |result: super::super::TimeVectorResult, cut, expected: &[(&str, u64)]| {
+        assert_eq!(result.visible_seq, cut);
+        let mut revisions = result
+            .hits
+            .iter()
+            .map(|hit| {
+                assert_eq!(hit.channels.len(), 3);
+                assert_eq!(hit.record.document.as_ref().unwrap()["body"], "alpha");
+                (hit.record.record_id.as_str(), hit.record.version)
+            })
+            .collect::<Vec<_>>();
+        revisions.sort_unstable();
+        assert_eq!(revisions, expected);
+    };
 
     let vector = root.join(".test-event-time-vector-worker-pause");
     let delivery = root.join(".test-event-time-delivery-pause");
@@ -1716,39 +1730,28 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
     assert!(progress.index_error.is_none() && !progress.recovery_required);
 
     std::fs::remove_file(vector).unwrap();
-    // Reaching delivery confirms the old view scored and loaded the winners
-    // after cache installation. Only publication is rejected.
+    // The old view scores and loads the same winners after cache installation.
     wait_file(&root.join(".test-event-time-delivery-started")).await;
     std::fs::remove_file(delivery).unwrap();
-    assert!(matches!(
-        pending.await.unwrap(),
-        Err(EventTimeError::Record(RecordError::Busy))
-    ));
+    check_hits(
+        pending.await.unwrap().map_err(EventTimeError::record_error).unwrap(),
+        cut,
+        &[("base", 1), ("kept", 1), ("tail", 2)],
+    );
 
     p.inner.lock().await.reclaim_anchor_objects().await.unwrap();
     assert!(
         paths.iter().all(|path| !path.exists()),
         "retired caches must be reclaimable after delivery"
     );
-    let check_hits = |result: super::super::TimeVectorResult| {
-        assert_eq!(result.visible_seq, head);
-        let mut revisions = result
-            .hits
-            .iter()
-            .map(|hit| {
-                assert_eq!(hit.channels.len(), 3);
-                assert_eq!(hit.record.document.as_ref().unwrap()["body"], "alpha");
-                (hit.record.record_id.as_str(), hit.record.version)
-            })
-            .collect::<Vec<_>>();
-        revisions.sort_unstable();
-        assert_eq!(revisions, [("added", 1), ("base", 1), ("tail", 3)]);
-    };
+    let expected = [("added", 1), ("base", 1), ("tail", 3)];
     check_hits(
         p.query_time_mixed(request(), native_deadline())
             .await
             .map_err(EventTimeError::record_error)
             .unwrap(),
+        head,
+        &expected,
     );
 
     std::fs::remove_file(lexical_gate).unwrap();
@@ -1768,6 +1771,8 @@ async fn mixed_query_pins_compacted_sources_until_its_rejected_delivery() {
             .await
             .map_err(EventTimeError::record_error)
             .unwrap(),
+        head,
+        &expected,
     );
     reopened.finish_service_shutdown().await.unwrap();
 }

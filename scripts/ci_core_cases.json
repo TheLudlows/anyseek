@@ -18,7 +18,7 @@
   "server::record_service::entity::tests::fusion::four_channel_ordinary_commit_preserves_the_selected_cut",
   "server::record_service::entity::tests::fusion::four_channel_ttl_fences_each_lane_and_off_page_proof",
   "record::anchor::event_time_tests::four_channel_pins_cut_and_shares_positioned_read_budget",
-  "record::anchor::event_time_tests::mixed_query_pins_compacted_sources_until_its_rejected_delivery",
+  "record::anchor::event_time_tests::mixed_query_delivers_pinned_view_across_cache_compaction",
   "record::anchor::event_time_tests::event_time_vector_charges_positioned_ranges_and_bytes_through_delivery",
   "record::anchor::event_time_tests::event_time_vector_budget_counts_filtered_work_across_selected_shards",
   "record::anchor::event_time_tests::event_time_vector_delivery_checks_expiry_and_preserves_selected_version",
