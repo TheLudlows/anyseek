@@ -35,6 +35,12 @@ async fn open(root: &FsPath) -> Arc<Service> {
     .unwrap()
 }
 
+async fn stop_periodic_sweep(service: &Service) {
+    let sweep = service.reclamation.lock().unwrap().take().unwrap();
+    sweep.abort();
+    assert!(sweep.await.unwrap_err().is_cancelled());
+}
+
 async fn build(app: &Router, headers: HeaderMap, collection: &str) -> (StatusCode, Value) {
     let mut request = axum::http::Request::builder().method("POST").uri(BUILD);
     *request.headers_mut().unwrap() = headers;
@@ -1109,6 +1115,7 @@ async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() 
         let root = tmp.path().join("catalog");
         let service = open(&root).await;
         let app = router(service.clone());
+        stop_periodic_sweep(&service).await;
         let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
         create_mixed_collection(&app).await;
         let p = service.record("tenant", "window").await.unwrap();
@@ -1714,6 +1721,7 @@ async fn event_time_zero_weight_candidates_do_not_fence_http_or_sdk_delivery() {
         let root = temp.path().join("catalog");
         let service = open(&root).await;
         let app = router(service.clone());
+        stop_periodic_sweep(&service).await;
         let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
         create_mixed_collection(&app).await;
         let partition = service.record("tenant", "window").await.unwrap();
@@ -1861,9 +1869,7 @@ async fn event_time_http_authority_reopen_and_work_limits() {
         let app = router(service.clone());
         // Logical expiry is exercised by the query. Keep the periodic sweep
         // from replacing the selected projection while the test damages it.
-        let sweep = service.reclamation.lock().unwrap().take().unwrap();
-        sweep.abort();
-        assert!(sweep.await.unwrap_err().is_cancelled());
+        stop_periodic_sweep(&service).await;
         (service, app)
     }
 
