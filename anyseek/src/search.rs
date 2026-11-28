@@ -1,7 +1,7 @@
 //! Query configuration and Record's private vector-component execution.
 use crate::record::RecordError;
 use crate::{index::VectorIndexArc, min_heap::Result,
-    vector::{Embedding, Inference, Quantization, SearchVectorSegment},
+    vector::{Embedding, Quantization, SearchVectorSegment},
     vector_similarity::{AnnMode, QuantizedVector, VectorSimilarity,
         quantize_f32_to_i8, quantize_f32_to_i8_simd}};
 use serde::{Serialize, Deserialize};
@@ -562,8 +562,6 @@ pub enum FacetFilter {
         filter: Vec<String>,
     },
 }
-
-pub(crate) use crate::metadata_filter::FilterSparse;
 
 /// Specifies the sort order for the search results.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]

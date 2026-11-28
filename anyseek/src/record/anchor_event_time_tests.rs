@@ -1915,32 +1915,31 @@ async fn event_time_vector_meters_filter_width_and_fusion_before_delivery() {
         .map_err(EventTimeError::record_error)
         .unwrap();
     assert_eq!(narrow.hits[0].record.record_id, "row-00");
-    let (window, vector, work_before_fusion) = p
-        .probe_event_time_vector_cut(25..26, 1, 4096, vec![filter(24)], native_deadline())
+    let (control, spent_wide) = run(24, 4096)
         .await
+        .map_err(EventTimeError::record_error)
         .unwrap();
-    assert_eq!(hit_ids(&window), ["row-00"]);
-    assert_eq!(vector, ["row-23"]);
-    assert!(spent_narrow < work_before_fusion);
-    // Two insertions (4 + 5 units) and materialization (2 units), followed
-    // by one ordering comparison. Refusal in either phase yields no page.
-    for budget in [spent_narrow, work_before_fusion, work_before_fusion + 11] {
+    assert!(spent_narrow < spent_wide);
+    // Budget exhaustion during scoring or final fusion suppresses the page.
+    for budget in [spent_narrow, spent_wide - 1] {
         assert!(
             matches!(run(24, budget).await, Err(EventTimeError::Record(RecordError::Rejected(message)))
             if message == "shared query work budget exhausted")
         );
     }
-    let (wide, spent_wide) = run(24, work_before_fusion + 13)
+    let (wide, exact) = run(24, spent_wide)
         .await
         .map_err(EventTimeError::record_error)
         .unwrap();
-    assert_eq!(spent_wide, work_before_fusion + 13);
+    assert_eq!(exact, spent_wide);
+    assert_eq!(wide.visible_seq, control.visible_seq);
+    assert_eq!(wide.hits[0].score, control.hits[0].score);
     assert_eq!(wide.hits[0].record.record_id, "row-00"); // Equal lane ranks break ties by ID.
     assert_eq!(wide.hits[0].channels[0].channel, "time");
 }
 
 #[tokio::test]
-async fn event_time_vector_cut_rejects_expiry_outside_the_time_window_and_version_changes() {
+async fn event_time_vector_delivery_checks_expiry_and_preserves_selected_version() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("records");
     let p = RecordPartition::create(&root, config()).await.unwrap();
@@ -2001,10 +2000,16 @@ async fn event_time_vector_cut_rejects_expiry_outside_the_time_window_and_versio
         }
         std::fs::remove_file(&gate).unwrap();
         std::fs::remove_file(&started).unwrap();
-        assert!(matches!(
-            pending.await.unwrap(),
-            Err(EventTimeError::Record(RecordError::Busy))
-        ));
+        let result = pending.await.unwrap();
+        if expiry {
+            assert!(matches!(result, Err(EventTimeError::Record(RecordError::Busy))));
+        } else {
+            let captured = result.map_err(EventTimeError::record_error).unwrap();
+            assert_eq!(captured.visible_seq, 2);
+            assert_eq!(captured.hits.len(), 1);
+            assert_eq!(captured.hits[0].record.record_id, "base");
+            assert_eq!(captured.hits[0].record.version, 1);
+        }
     }
     let output = p
         .query_time_vector(request(), native_deadline())
@@ -2061,7 +2066,7 @@ async fn event_time_window_refuses_oversize_suffix_without_changing_ordinary_rea
 }
 
 #[tokio::test]
-async fn four_channel_read_budget_and_both_watermarks_share_the_certified_cut() {
+async fn four_channel_pins_cut_and_shares_positioned_read_budget() {
     let temp = tempfile::tempdir().unwrap();
     let mut settings = config();
     settings.schema.extend(
@@ -2193,8 +2198,8 @@ async fn four_channel_read_budget_and_both_watermarks_share_the_certified_cut() 
     for cursor in [&p.indexes.vector, &p.indexes.lexical] {
         let guard = output.pin().await.unwrap();
         guard.deliver(|| ()).unwrap();
-        cursor.store(four.visible_seq - 1, std::sync::atomic::Ordering::Release);
-        assert!(matches!(guard.deliver(|| ()), Err(RecordError::Busy)));
+        cursor.store(four.visible_seq + 1, std::sync::atomic::Ordering::Release);
+        guard.deliver(|| ()).unwrap();
         cursor.store(four.visible_seq, std::sync::atomic::Ordering::Release);
     }
 }

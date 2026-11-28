@@ -887,6 +887,113 @@ async fn event_time_text_reads_back_the_selected_cut_after_a_commit() {
 }
 
 #[tokio::test]
+async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = Arc::new(local::LocalEngine::from_test_service(service.clone()));
+    create_mixed_collection(&app).await;
+    write_mixed(&app, vec![mixed_row("base", "base", None)]).await;
+    assert_eq!(build(&app, master_headers(), "window").await,
+        (StatusCode::OK, json!({"indexed_seq":1})));
+    let mut row = mixed_row("tail", "tail", None);
+    row["document"]["body"] = json!("needle original");
+    row["document"]["vector"] = json!([1, 0]);
+    write_mixed(&app, vec![row]).await;
+
+    let partition = service.record("tenant", "window").await.unwrap();
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let pause = directory.join(".test-event-time-vector-worker-pause");
+    let entered = directory.join(".test-event-time-vector-worker-pause-entered");
+    let caught_up = |cut| {
+        let partition = &partition;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let progress = partition.committed_progress().await;
+                    assert!(progress.index_error.is_none());
+                    if (progress.committed_seq, progress.lexical_seq, progress.vector_seq)
+                        == (Some(cut), cut, cut)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.unwrap();
+        }
+    };
+    let read = |ann: bool| {
+        let app = app.clone();
+        let sdk = sdk.clone();
+        async move {
+            let mut request = json!({
+                "recall":{"time":{"from_ms":18,"to_ms":22}},
+                "query_vector":[1,0],"fields":["body"],"length":4,
+            });
+            if ann {
+                request["nprobe"] = json!(1);
+                request["query"] = json!("needle");
+                let result = sdk.query_time_ann("tenant", "window", serde_json::from_value(request).unwrap())
+                    .await.unwrap();
+                serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap()
+            } else {
+                request["all"] = json!(true);
+                let (status, body) = request_mixed(&app, "window", "tenant", request).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                body
+            }
+        }
+    };
+
+    for (ann, cut, replacement) in [(false, 2, Some("needle revised")), (true, 3, None)] {
+        caught_up(cut).await;
+        let control = read(ann).await;
+        assert_eq!(control["visible_seq"], cut);
+        let original = control["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail").unwrap();
+        assert!(original["channels"].as_array().unwrap().iter().any(|channel| channel["channel"] == "vector"));
+
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn(read(ann));
+        wait_marker(&entered).await;
+        let mut update = mixed_row(&format!("edit-{cut}"), "tail", None);
+        update["expected"] = json!({"Match":cut - 1});
+        if let Some(body) = replacement {
+            update["document"]["body"] = json!(body);
+            update["document"]["vector"] = json!([0, 1]);
+        } else {
+            update["document"] = Value::Null;
+            update["temporal"] = Value::Null;
+        }
+        write_mixed(&app, vec![update]).await;
+        caught_up(cut + 1).await;
+        std::fs::remove_file(&pause).unwrap();
+        std::fs::remove_file(&entered).unwrap();
+        let captured = pending.await.unwrap();
+        assert_eq!(captured["visible_seq"], cut);
+        assert_eq!(captured["hits"], control["hits"]);
+
+        let latest = read(ann).await;
+        assert_eq!(latest["visible_seq"], cut + 1);
+        let current = latest["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail");
+        if let Some(body) = replacement {
+            let current = current.unwrap();
+            assert_eq!(current["record"]["version"], cut);
+            assert_eq!(current["record"]["document"]["body"], body);
+        } else {
+            assert!(current.is_none());
+        }
+    }
+    drop(partition);
+    drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() {
     for mixed in [true, false] {
         let tmp = tempfile::tempdir().unwrap();

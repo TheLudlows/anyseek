@@ -9,7 +9,7 @@ use crate::{
     clustering::{ClusterHeader, Medoid, ParentMedoid},
     index::{Clustering, Document, FieldType, IS_SYSTEM_LE, VectorSegment, VectorSegmentArc},
     min_heap,
-    search::{ResultObject, FacetFilter, FilterSparse, QueryWork},
+    search::{ResultObject, FacetFilter, QueryWork},
     metadata_filter::{compile_filters, is_facet_filter},
     utils::decode_bytes_from_base64_string,
     vector_similarity::{
@@ -1326,8 +1326,43 @@ pub(crate) trait SearchVectorSegment {
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
-        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
+        selected: Option<SelectedVectorRows<'_>>,
     ) -> Result<ResultObject, RecordError>;
+}
+
+/// Ordinary appends extend the buffer. A component commit can rewrite its
+/// incomplete level and move buffered vectors into the file.
+#[derive(Clone, Copy)]
+pub(crate) struct VectorPrefix {
+    committed_docs: usize,
+    indexed_vectors: usize,
+    buffered_vectors: usize,
+}
+
+impl VectorPrefix {
+    pub(crate) fn capture(shard: &VectorSegment) -> Self {
+        Self {
+            committed_docs: shard.committed_doc_count,
+            indexed_vectors: shard.indexed_vector_count,
+            buffered_vectors: shard.block_vector_buffer.len(),
+        }
+    }
+
+    fn check(self, shard: &VectorSegment) -> Result<(), RecordError> {
+        if self.committed_docs != shard.committed_doc_count
+            || self.buffered_vectors > shard.block_vector_buffer.len()
+        {
+            return Err(RecordError::Busy);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedVectorRows<'a> {
+    pub(crate) contains: &'a (dyn Fn(usize) -> bool + Sync),
+    pub(crate) facets: &'a crate::metadata_filter::PinnedFacets,
+    pub(crate) prefix: Option<VectorPrefix>,
 }
 
 /// Defines the source of search results, which can be lexical, vector-based, or a hybrid of both.
@@ -1354,12 +1389,12 @@ impl VectorSegment {
         sum_q: i32,
         vector_similarity: &VectorSimilarity,
         field_filter_set: &AHashSet<u16>,
-        facet_filter: &[FilterSparse],
-        facets: &mut FacetReader<'_>,
+        rejects_facet: &mut impl FnMut(usize) -> Result<bool, RecordError>,
         top_k: &mut TopK<'_>,
         work: Option<(&QueryWork, usize)>,
         ann_work: Option<&QueryWork>,
-        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
+        selected: Option<SelectedVectorRows<'_>>,
+        buffered_vectors: usize,
     ) -> Result<(), RecordError> {
         let level_id = if self.is_last_level_incomplete {
             self.vector_levels - 1
@@ -1369,15 +1404,15 @@ impl VectorSegment {
 
         let non_affine = self.max_vector_value == f32::MIN;
 
-        for record in self.block_vector_buffer.iter() {
+        for record in &self.block_vector_buffer[..buffered_vectors] {
             if let Some((work, row_cost)) = work { work.charge(row_cost)?; }
             #[cfg(test)]
             if let Some((work, _)) = work {
                 work.vector_visits.tail_members.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let doc_id = (level_id << 16) | (record.doc_id as usize);
-            if !selected.map_or_else(|| !self.is_deleted(doc_id), |contains| contains(doc_id))
-                || is_facet_filter(facets, &self.facets, facet_filter, doc_id)? {
+            if !selected.map_or_else(|| !self.is_deleted(doc_id), |rows| (rows.contains)(doc_id))
+                || rejects_facet(doc_id)? {
                 continue;
             }
             if field_filter_set.is_empty() || field_filter_set.contains(&(record.field_id as u16)) {
@@ -1444,32 +1479,41 @@ impl SearchVectorSegment for VectorSegmentArc {
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
-        selected: Option<&(dyn Fn(usize) -> bool + Sync)>,
+        selected: Option<SelectedVectorRows<'_>>,
     ) -> Result<ResultObject, RecordError> {
         let mut result_object: ResultObject = Default::default();
 
         let shard_ref = self.read().await;
         if shard_ref.failed { return Err(RecordError::RecoveryRequired); }
+        let prefix = selected.and_then(|rows| rows.prefix);
+        if let Some(prefix) = prefix { prefix.check(&shard_ref)?; }
+        let indexed_vectors = prefix.map_or(shard_ref.indexed_vector_count, |cut| cut.indexed_vectors);
+        let buffered_vectors = prefix.map_or(shard_ref.block_vector_buffer.len(), |cut| cut.buffered_vectors);
         if let Some(work) = work { work.charge(1)?; }
         let ann_work = work.filter(|_| ann_mode != AnnMode::All);
         let _strict_workspace = if let Some(work) = work {
-            let bytes = crate::metadata_filter::metered_workspace_bytes(&shard_ref, &facet_filter, work)?;
+            let bytes = if selected.is_some() { 0 } else {
+                crate::metadata_filter::metered_workspace_bytes(&shard_ref, &facet_filter, work)?
+            };
             let bytes = bytes.checked_add((length as u64).saturating_mul(256))
                 .ok_or_else(|| RecordError::Rejected("vector workspace budget overflow".into()))?;
             Some(admit_memory(bytes, Scope::current().as_ref())?)
         } else { None };
-        let facet_filter = match compile_filters(&shard_ref, &facet_filter) {
-            Ok(filters) => filters,
-            Err(error) => return Err(RecordError::Rejected(error)),
+        let facet_filter = if selected.is_some() {
+            Vec::new()
+        } else {
+            compile_filters(&shard_ref, &facet_filter).map_err(RecordError::Rejected)?
         };
         // Reserve each scanned row's full compiled filter cost, including
         // string ID binary searches even if the row is rejected early.
-        let row_cost = work.map_or(0, |_| 1 + crate::metadata_filter::filter_work(&facet_filter));
+        let row_cost = work.map_or(0, |_| 1 + selected.map_or_else(
+            || crate::metadata_filter::filter_work(&facet_filter), |rows| rows.facets.cost,
+        ));
         let mut observed_cluster_count = 0;
 
         let non_affine = shard_ref.max_vector_value == f32::MIN;
 
-        if !shard_ref.is_vector_indexing || shard_ref.indexed_vector_count == 0 {
+        if !shard_ref.is_vector_indexing || indexed_vectors == 0 {
             return Ok(result_object);
         }
 
@@ -1510,9 +1554,13 @@ impl SearchVectorSegment for VectorSegmentArc {
         };
         let mut top_k = TopK::new(length, similarity_threshold, vector_similarity, similarity_normalization);
         top_k.keys = shard_ref.active.as_ref().map(|active| active.keys.as_slice());
-        let mut facets = FacetReader::new(&shard_ref);
+        let mut facets = selected.map_or_else(|| FacetReader::new(&shard_ref), |rows| rows.facets.reader());
+        let mut rejects_facet = |ordinal| match selected {
+            Some(rows) => rows.facets.accepts(&mut facets, ordinal).map(|accepted| !accepted),
+            None => is_facet_filter(&mut facets, &shard_ref.facets, &facet_filter, ordinal),
+        };
 
-        if include_uncommitted && shard_ref.uncommitted && !shard_ref.block_vector_buffer.is_empty()
+        if include_uncommitted && shard_ref.uncommitted && buffered_vectors > 0
         {
             shard_ref
                 .search_vector_segment_uncommitted(
@@ -1524,12 +1572,12 @@ impl SearchVectorSegment for VectorSegmentArc {
                     query_embedding.4,
                     &vector_similarity,
                     &field_filter_set,
-                    &facet_filter,
-                    &mut facets,
+                    &mut rejects_facet,
                     &mut top_k,
                     work.map(|work| (work, row_cost)),
                     ann_work,
                     selected,
+                    buffered_vectors,
                 )?;
         }
 
@@ -1537,7 +1585,7 @@ impl SearchVectorSegment for VectorSegmentArc {
         let mut buffer = if shard_ref.vector_levels > 0 { Some(VectorBlock::new(&shard_ref.vector_file)?) } else { None };
         for level_id in 0..shard_ref.vector_levels {
             let buffer = buffer.as_mut().expect("published vector levels have a read window");
-            let level = buffer.read_level(&shard_ref.vector_file, offset, vector_size, shard_ref.indexed_vector_count, work)?;
+            let level = buffer.read_level(&shard_ref.vector_file, offset, vector_size, indexed_vectors, work)?;
             let clusters = &level.clusters;
             let (n_probe, cluster_similarity_threshold) = match ann_mode {
                 AnnMode::All => (clusters.len(), None),
@@ -1674,8 +1722,8 @@ impl SearchVectorSegment for VectorSegmentArc {
                         );
 
                         let doc_id = (level_id << 16) | (record.header.doc_id as usize);
-                        if !selected.map_or_else(|| !shard_ref.is_deleted(doc_id), |contains| contains(doc_id))
-                            || is_facet_filter(&mut facets, &shard_ref.facets, &facet_filter, doc_id)?
+                        if !selected.map_or_else(|| !shard_ref.is_deleted(doc_id), |rows| (rows.contains)(doc_id))
+                            || rejects_facet(doc_id)?
                         {
                             continue;
                         }

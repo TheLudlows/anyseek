@@ -40,7 +40,7 @@ impl Candidate {
         corpus: &lexical::runtime_query::PinnedCorpus,
         source: impl FnOnce(&str) -> state_values::RecordSource,
     ) -> Result<PinnedCandidate, RecordError> {
-        if corpus.identity_at(self.hit.doc_id).as_deref() != Some(&self.identity) {
+        if !corpus.matches_candidate(self.hit.doc_id, &self.identity) {
             return Err(RecordError::Busy);
         }
         let source = source(&self.identity.id);

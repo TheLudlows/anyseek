@@ -27,6 +27,7 @@ pub(in crate::record) struct PinnedCorpus {
 struct PinnedMetadata {
     selections: Vec<LiveSelection>,
     facets: Vec<Option<PinnedFacets>>,
+    vectors: Option<Vec<crate::vector::VectorPrefix>>,
     _memory: crate::resources::MemoryReservation,
 }
 
@@ -69,6 +70,8 @@ impl PinnedCorpus {
         cut: Cut,
         pin_metadata: Option<(&[FacetFilter], &QueryWork)>,
         wal_tail: Option<WalTail>,
+        lexical: bool,
+        current_vectors: bool,
     ) -> Result<Self, RecordError> {
         let root = index.read().await;
         let bytes = size_of::<Arc<Snapshot>>() * root.segments.len();
@@ -79,8 +82,10 @@ impl PinnedCorpus {
         let first = usize::from(wal_tail.is_some());
         let segments = &root.segments[first..];
         let mut snapshots = Vec::with_capacity(root.segments.len());
-        for segment in segments {
-            snapshots.push(segment.lexical.snapshot().await?);
+        if lexical || wal_tail.is_some() {
+            for segment in segments {
+                snapshots.push(segment.lexical.snapshot().await?);
+            }
         }
         let metadata = if let Some((filters, work)) = pin_metadata {
             let scope = crate::resources::Scope::current();
@@ -101,8 +106,9 @@ impl PinnedCorpus {
                 }
                 Ok(active)
             }).collect::<Result<Vec<_>, RecordError>>()?;
-            work.charge(snapshots.len())?;
-            let mut selections = capture_aligned(segments, &snapshots, &active, Some(work))?
+            work.charge(segments.len())?;
+            let snapshots_for_membership = (!snapshots.is_empty()).then_some(snapshots.as_slice());
+            let mut selections = capture_aligned(segments, snapshots_for_membership, &active, Some(work))?
                 .ok_or(RecordError::Busy)?;
             let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -121,7 +127,10 @@ impl PinnedCorpus {
                 selections.insert(0, LiveSelection::Ordinals(Arc::default()));
                 facets.insert(0, None);
             }
-            Some(PinnedMetadata { selections, facets, _memory: memory })
+            let vectors = current_vectors.then(|| {
+                shards.iter().map(|shard| crate::vector::VectorPrefix::capture(shard)).collect()
+            });
+            Some(PinnedMetadata { selections, facets, vectors, _memory: memory })
         } else {
             None
         };
@@ -134,6 +143,22 @@ impl PinnedCorpus {
 
     pub(in crate::record) fn uses_wal_tail(&self) -> bool {
         self.wal_tail.is_some()
+    }
+
+    pub(in crate::record) fn pins_current_vectors(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|metadata| metadata.vectors.is_some())
+    }
+
+    pub(in crate::record) fn matches_candidate(&self, address: usize, identity: &Identity) -> bool {
+        if !self.snapshots.is_empty() {
+            return self.identity_at(address).as_deref() == Some(identity);
+        }
+        // Vector-only recall has no dependency on the lexical consumer. The
+        // handle resolves the identity at the immutable physical ordinal.
+        self.metadata.as_ref().is_some_and(|metadata| {
+            let segments = metadata.selections.len();
+            metadata.selections[address % segments].contains(&(address / segments))
+        })
     }
 
     pub(in crate::record) async fn materialize_wal_tail(&mut self, work: &QueryWork) -> Result<(), RecordError> {
@@ -187,20 +212,19 @@ impl PinnedCorpus {
             .map(Cow::Borrowed)
     }
 
-    /// Search frozen segments in the requested mode and score committed tail rows
-    /// exhaustively against the same membership used by the lexical WAL overlay.
-    pub(in crate::record) async fn search_wal_vector(
+    /// Search the captured vector layout. When a WAL overlay replaces the
+    /// mutable segment, score its committed vectors exhaustively.
+    pub(in crate::record) async fn search_vector(
         &self,
         mut query: Embedding,
         ann_mode: crate::vector_similarity::AnnMode,
         limit: usize,
-        filters: Vec<FacetFilter>,
         work: &QueryWork,
     ) -> Result<ResultObject, RecordError> {
-        use crate::vector::{Inference, Precision, Quantization};
+        use crate::vector::{Inference, Precision, Quantization, SelectedVectorRows};
         use crate::vector_similarity::{QuerySimd, similarity_embedding, similarity_embedding_simd};
 
-        let tail = self.wal_tail.as_ref().expect("committed vector tail");
+        let tail = self.wal_tail.as_ref();
         let metadata = self.metadata.as_ref().expect("pinned vector membership");
         let root = self.index.read().await;
         let inference = &root.meta.inference;
@@ -210,22 +234,30 @@ impl PinnedCorpus {
         crate::vector::validate_embedding(inference, &query).map_err(RecordError::Rejected)?;
         let n = root.segments.len();
         let units = 1 + dimensions.div_ceil(64);
-        work.charge(units.saturating_mul(n + 1))?;
+        let ann = ann_mode != crate::vector_similarity::AnnMode::All;
+        if tail.is_some() {
+            work.charge(units.saturating_mul(n + 1))?;
+        } else if ann {
+            work.charge(2 * dimensions.div_ceil(64) + n.saturating_mul(units))?;
+        }
         let _memory = crate::record::build_budget::admit_memory(
-            (n * (limit * 256 + dimensions * size_of::<f32>()) + tail.rows.len() * 128) as u64,
+            (n * (limit * 256 + dimensions * size_of::<f32>())
+                + tail.map_or(0, |tail| tail.rows.len() * 128)) as u64,
             crate::resources::Scope::current().as_ref(),
         )?;
         crate::vector::normalize_external_cosine(&mut query, inference, *similarity, root.is_simd);
-        let jobs = root.segments.iter().enumerate().skip(1).map(|(slot, segment)| {
+        let jobs = root.segments.iter().enumerate().skip(usize::from(tail.is_some())).map(|(slot, segment)| {
             let query = query.clone();
-            let filters = filters.clone();
             let ann_mode = ann_mode.clone();
             let selected = &metadata.selections[slot];
+            let facets = metadata.facets[slot].as_ref().expect("captured vector facets");
+            let prefix = metadata.vectors.as_ref().map(|vectors| vectors[slot]);
             async move {
                 let contains = |ordinal| selected.contains(&ordinal);
                 let mut scored = segment.vector.search_vector_segment(
-                    Some((query, 1.0, 0.0, 0, 0)), limit, false, None,
-                    ann_mode, vec![], filters, Some(work), Some(&contains),
+                    Some((query, 1.0, 0.0, 0, 0)), limit, tail.is_none(), None,
+                    ann_mode, vec![], vec![], Some(work),
+                    Some(SelectedVectorRows { contains: &contains, facets, prefix }),
                 ).await?;
                 for hit in &mut scored.results {
                     hit.doc_id = hit.doc_id * n + slot;
@@ -233,14 +265,28 @@ impl PinnedCorpus {
                 Ok::<_, RecordError>(scored.results)
             }
         });
-        let mut hits = Vec::new();
-        for channel in futures::future::try_join_all(jobs).await? {
-            for hit in channel {
-                work.charge(1)?;
-                let key = self.snapshots[hit.doc_id % n].identities.0.get(hit.doc_id / n)
-                    .ok_or_else(|| storage("vector candidate outside selected segment"))?;
-                hits.push((hit, key.id.as_str()));
+        let channels = futures::future::try_join_all(jobs).await?;
+        let Some(tail) = tail else {
+            let mut results = channels.into_iter().flatten().collect::<Vec<_>>();
+            work.charge(results.len())?;
+            let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+            let compare = |a: &SearchHit, b: &SearchHit| {
+                crate::min_heap::rank_with_segments(&shards, b.score, b.doc_id, a.score, a.doc_id)
+            };
+            if ann {
+                crate::search::sort_with_work(&mut results, work, compare)?;
+            } else {
+                results.sort_by(compare);
             }
+            results.truncate(limit);
+            return Ok(ResultObject { result_count: results.len(), results, ..Default::default() });
+        };
+        let mut hits = Vec::new();
+        for hit in channels.into_iter().flatten() {
+            work.charge(1)?;
+            let key = self.snapshots[hit.doc_id % n].identities.0.get(hit.doc_id / n)
+                .ok_or_else(|| storage("vector candidate outside selected segment"))?;
+            hits.push((hit, key.id.as_str()));
         }
         let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
         for (ordinal, row) in tail.rows.iter().enumerate() {
@@ -504,7 +550,7 @@ async fn search_corpus(
         work.charge(snapshots.len())?;
         // An exact-cut consumer may use a published pair or an aligned bounded
         // tail, but cannot scan the whole corpus to rejoin mismatched identities.
-        Some(capture_aligned(&root.segments, snapshots, &active_shards, Some(work))?
+        Some(capture_aligned(&root.segments, Some(snapshots), &active_shards, Some(work))?
             .ok_or(RecordError::Busy)?)
     } else {
         None
@@ -520,7 +566,7 @@ async fn search_corpus(
 
     let selections = match strict {
         Some(selections) => Some(selections),
-        None => capture_aligned(&root.segments, snapshots, &active_shards, None)?,
+        None => capture_aligned(&root.segments, Some(snapshots), &active_shards, None)?,
     };
     let aligned = selections.is_some();
     let mut vectors = BTreeMap::new();
@@ -804,31 +850,36 @@ struct VectorRow {
 // mutable prefix, where either consumer may have published further.
 fn capture_aligned(
     segments: &[RetrievalSegment],
-    snapshots: &[Arc<Snapshot>],
+    snapshots: Option<&[Arc<Snapshot>]>,
     active_shards: &[&crate::active::ActiveStatistics],
     work: Option<&QueryWork>,
 ) -> Result<Option<Vec<LiveSelection>>, RecordError> {
     let mut remaining = runtime::MUTABLE_TAIL_UPDATES;
-    let mut selections = Vec::with_capacity(snapshots.len());
-    for ((segment, snapshot), active) in segments.iter().zip(snapshots).zip(active_shards) {
-        if work.is_some() && snapshot.identities.len() != active.keys.len() {
+    let mut selections = Vec::with_capacity(segments.len());
+    for (slot, (segment, active)) in segments.iter().zip(active_shards).enumerate() {
+        let snapshot = snapshots.map(|snapshots| &snapshots[slot]);
+        if work.is_some() && snapshot.is_some_and(|snapshot| snapshot.identities.len() != active.keys.len()) {
             return Ok(None);
         }
-        if let Some(live) = segment.visibility.capture(snapshot, active.keys.len()) {
+        let live = match snapshot {
+            Some(snapshot) => segment.visibility.capture(snapshot, active.keys.len()),
+            None => segment.visibility.capture_vectors(active.keys.len()),
+        };
+        if let Some(live) = live {
             selections.push(LiveSelection::Published(live));
             continue;
         }
-        let rows = snapshot.identities.len().max(active.keys.len());
+        let rows = snapshot.map_or(active.keys.len(), |snapshot| snapshot.identities.len().max(active.keys.len()));
         let Some(next) = remaining.checked_sub(rows) else { return Ok(None); };
         remaining = next;
         if let Some(work) = work {
             // Pair physical identities, then select live metadata ordinals.
             work.charge(rows * 2)?;
         }
-        if !visibility::aligned_prefix(snapshot, active) {
+        if snapshot.is_some_and(|snapshot| !visibility::aligned_prefix(snapshot, active)) {
             return Ok(None);
         }
-        let common = snapshot.identities.len().min(active.keys.len());
+        let common = snapshot.map_or(active.keys.len(), |snapshot| snapshot.identities.len().min(active.keys.len()));
         let mut keys = BTreeSet::new();
         let mut selected = BTreeSet::new();
         for (ordinal, key) in active.keys.iter().enumerate().filter(|(ordinal, _)| active.is_live(*ordinal)) {
