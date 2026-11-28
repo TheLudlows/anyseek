@@ -164,8 +164,12 @@ fn mixed_row(nonce: &str, id: &str, expiry: Option<u64>) -> Value {
 }
 
 async fn write_mixed(app: &Router, rows: Vec<Value>) {
+    write_mixed_to(app, BATCH, rows).await;
+}
+
+async fn write_mixed_to(app: &Router, path: &str, rows: Vec<Value>) {
     let (status, body) =
-        namespace_api(app, "POST", BATCH, "tenant", Some(json!({"writes":rows}))).await;
+        namespace_api(app, "POST", path, "tenant", Some(json!({"writes":rows}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     for result in body["results"].as_array().unwrap() {
         assert_eq!(result["code"], "applied", "{body}");
@@ -712,6 +716,19 @@ async fn wait_marker(marker: &FsPath) {
     .unwrap();
 }
 
+async fn wait_index_cut(partition: &RecordPartition, cut: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = partition.committed_progress().await;
+            assert!(progress.index_error.is_none());
+            if (progress.committed_seq, progress.lexical_seq, progress.vector_seq) == (Some(cut), cut, cut) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+}
+
 async fn read_time_text(app: &Router, sdk: Option<&local::LocalEngine>, request: Value) -> Value {
     if let Some(sdk) = sdk {
         let output = sdk
@@ -907,23 +924,6 @@ async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
     let directory = root.join(entry.directory());
     let pause = directory.join(".test-event-time-vector-worker-pause");
     let entered = directory.join(".test-event-time-vector-worker-pause-entered");
-    let caught_up = |cut| {
-        let partition = &partition;
-        async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let progress = partition.committed_progress().await;
-                    assert!(progress.index_error.is_none());
-                    if (progress.committed_seq, progress.lexical_seq, progress.vector_seq)
-                        == (Some(cut), cut, cut)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }).await.unwrap();
-        }
-    };
     let read = |ann: bool| {
         let app = app.clone();
         let sdk = sdk.clone();
@@ -948,7 +948,7 @@ async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
     };
 
     for (ann, cut, replacement) in [(false, 2, Some("needle revised")), (true, 3, None)] {
-        caught_up(cut).await;
+        wait_index_cut(&partition, cut).await;
         let control = read(ann).await;
         assert_eq!(control["visible_seq"], cut);
         let original = control["hits"].as_array().unwrap().iter()
@@ -968,7 +968,7 @@ async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
             update["temporal"] = Value::Null;
         }
         write_mixed(&app, vec![update]).await;
-        caught_up(cut + 1).await;
+        wait_index_cut(&partition, cut + 1).await;
         std::fs::remove_file(&pause).unwrap();
         std::fs::remove_file(&entered).unwrap();
         let captured = pending.await.unwrap();
@@ -989,6 +989,104 @@ async fn event_time_caught_up_vector_queries_keep_the_selected_cut() {
     }
     drop(partition);
     drop(sdk);
+    drop(app);
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    for (id, vector) in [
+        ("scalar-cosine", json!({"dimensions":3,"quantization":"ScalarQuantizationI8"})),
+        ("scalar-dot", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Dot"})),
+        ("scalar-distance", json!({"dimensions":3,"quantization":"ScalarQuantizationI8","metric":"Euclidean"})),
+        ("turbo", json!({"dimensions":3,"quantization":"TurboQuantI8"})),
+        ("raw-i8", json!({"dimensions":3,"precision":"I8"})),
+    ] {
+        create_ann_fixture_collection(&service, id, vector).await;
+        let path = format!("/api/v1/index/{id}/batch");
+        let row = |key: &str, vector: Value| {
+            let mut row = mixed_row(key, key, None);
+            row["document"]["vector"] = vector;
+            row
+        };
+        write_mixed_to(&app, &path, vec![row("a", json!([4, 0, 1])), row("b", json!([0, 4, 0]))]).await;
+        assert_eq!(build(&app, master_headers(), id).await,
+            (StatusCode::OK, json!({"indexed_seq":2})));
+        write_mixed_to(&app, &path, vec![row("tail", json!([3, 1, 0]))]).await;
+
+        let partition = service.record("tenant", id).await.unwrap();
+        wait_index_cut(&partition, 3).await;
+        let ordinary = json!({"query_vector":[3,1,1],"all":true,"length":4,"fields":["body"]});
+        let (status, oracle) = request_mixed(&app, id, "tenant", ordinary.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {oracle}");
+        assert_eq!(oracle["visible_seq"], 3);
+        let mut request = ordinary;
+        request["recall"] = json!({"time":{"from_ms":18,"to_ms":22}});
+        if id == "scalar-cosine" {
+            request["query"] = json!("tail");
+        }
+        let (status, control) = request_mixed(&app, id, "tenant", request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id} {control}");
+        assert_eq!(control["visible_seq"], 3);
+        let ordinary_hits = oracle["hits"].as_array().unwrap();
+        let hits = control["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(ordinary_hits.len(), hits.len());
+        for (rank, ordinary_hit) in ordinary_hits.iter().enumerate() {
+            let hit = hits.iter().find(|hit| hit["record"]["record_id"] == ordinary_hit["record"]["record_id"]).unwrap();
+            let channel = hit["channels"].as_array().unwrap().iter().find(|c| c["channel"] == "vector").unwrap();
+            assert_eq!(channel["rank"], rank, "{id} {channel}");
+            assert_eq!(channel["raw_score"], ordinary_hit["score"], "{id} {channel}");
+        }
+
+        let entry = service.catalog.collection_entry("tenant", id).await.unwrap();
+        let directory = root.join(entry.directory());
+        let pause = directory.join(".test-event-time-vector-worker-pause");
+        let entered = directory.join(".test-event-time-vector-worker-pause-entered");
+        std::fs::write(&pause, b"pause").unwrap();
+        let pending = tokio::spawn({
+            let app = app.clone();
+            let request = request.clone();
+            async move { request_mixed(&app, id, "tenant", request).await }
+        });
+        wait_marker(&entered).await;
+
+        let lag_gate = directory.join(".test-vector-consumer-pause");
+        std::fs::write(&lag_gate, b"pause").unwrap();
+        let mut update = row("tail", json!([-1, 4, -3]));
+        update["operation_id"] = json!(OperationId::new("edit-tail".into()));
+        update["expected"] = json!({"Match":1});
+        update["document"]["body"] = json!("revised");
+        let (status, ingested) = namespace_api(
+            &app, "POST", &format!("/api/v1/index/{id}/ingest"), "tenant",
+            Some(json!({"records":[update]})),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{id} {ingested}");
+        assert_eq!(ingested["results"][0]["receipt"]["seq"], 4);
+        wait_marker(&directory.join(".test-vector-consumer-started")).await;
+        let (status, busy) = request_mixed(&app, id, "tenant", request.clone()).await;
+        assert_eq!((status, busy["code"].as_str()), (StatusCode::TOO_MANY_REQUESTS, Some("busy")), "{id} {busy}");
+
+        std::fs::remove_file(&lag_gate).unwrap();
+        wait_index_cut(&partition, 4).await;
+        std::fs::remove_file(&pause).unwrap();
+        let (status, captured) = pending.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{id} {captured}");
+        assert_eq!(captured["visible_seq"], 3);
+        assert_eq!(captured["hits"], control["hits"], "{id} {captured}");
+
+        let (status, current) = request_mixed(&app, id, "tenant", request).await;
+        assert_eq!(status, StatusCode::OK, "{id} {current}");
+        assert_eq!(current["visible_seq"], 4);
+        let tail = current["hits"].as_array().unwrap().iter()
+            .find(|hit| hit["record"]["record_id"] == "tail").unwrap();
+        assert_eq!(tail["record"]["version"], 2);
+        assert_eq!(tail["record"]["document"]["body"], "revised");
+    }
     drop(app);
     service.shutdown().wait().await.unwrap();
 }

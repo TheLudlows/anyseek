@@ -9,7 +9,7 @@ use crate::{
     min_heap::Result as SearchHit,
     search::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
-        ResultType, RrfOptions, SearchMode, SortOrder, rrf_contribution,
+        ResultType, RrfOptions, SearchMode, SortOrder, prepare_query_vector, rrf_contribution,
     },
     vector::{Embedding, SearchVectorSegment},
 };
@@ -27,8 +27,13 @@ pub(in crate::record) struct PinnedCorpus {
 struct PinnedMetadata {
     selections: Vec<LiveSelection>,
     facets: Vec<Option<PinnedFacets>>,
-    vectors: Option<Vec<crate::vector::VectorPrefix>>,
+    vectors: Option<PinnedVectors>,
     _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedVectors {
+    prefixes: Vec<crate::vector::VectorPrefix>,
+    query_bounds: (f32, f32),
 }
 
 /// The authoritative, already-applied WAL tail for a certified index base.
@@ -127,8 +132,9 @@ impl PinnedCorpus {
                 selections.insert(0, LiveSelection::Ordinals(Arc::default()));
                 facets.insert(0, None);
             }
-            let vectors = current_vectors.then(|| {
-                shards.iter().map(|shard| crate::vector::VectorPrefix::capture(shard)).collect()
+            let vectors = current_vectors.then(|| PinnedVectors {
+                prefixes: shards.iter().map(|shard| crate::vector::VectorPrefix::capture(shard)).collect(),
+                query_bounds: (shards[0].min_vector_value, shards[0].max_vector_value),
             });
             Some(PinnedMetadata { selections, facets, vectors, _memory: memory })
         } else {
@@ -216,7 +222,7 @@ impl PinnedCorpus {
     /// mutable segment, score its committed vectors exhaustively.
     pub(in crate::record) async fn search_vector(
         &self,
-        mut query: Embedding,
+        query: Embedding,
         ann_mode: crate::vector_similarity::AnnMode,
         limit: usize,
         work: &QueryWork,
@@ -228,13 +234,16 @@ impl PinnedCorpus {
         let metadata = self.metadata.as_ref().expect("pinned vector membership");
         let root = self.index.read().await;
         let inference = &root.meta.inference;
-        let Inference::External { dimensions, precision: Precision::F32, quantization: Quantization::None, similarity } = inference else {
+        let Inference::External { dimensions, precision, quantization, similarity } = inference else {
             return Err(RecordError::Busy);
         };
+        let ann = ann_mode != crate::vector_similarity::AnnMode::All;
+        if (tail.is_some() || ann) && (*precision != Precision::F32 || *quantization != Quantization::None) {
+            return Err(RecordError::Busy);
+        }
         crate::vector::validate_embedding(inference, &query).map_err(RecordError::Rejected)?;
         let n = root.segments.len();
         let units = 1 + dimensions.div_ceil(64);
-        let ann = ann_mode != crate::vector_similarity::AnnMode::All;
         if tail.is_some() {
             work.charge(units.saturating_mul(n + 1))?;
         } else if ann {
@@ -245,17 +254,20 @@ impl PinnedCorpus {
                 + tail.map_or(0, |tail| tail.rows.len() * 128)) as u64,
             crate::resources::Scope::current().as_ref(),
         )?;
-        crate::vector::normalize_external_cosine(&mut query, inference, *similarity, root.is_simd);
+        // An affine encoder uses the same bounds that were visible at capture.
+        let query = prepare_query_vector(
+            &root, query, metadata.vectors.as_ref().map(|vectors| vectors.query_bounds),
+        );
         let jobs = root.segments.iter().enumerate().skip(usize::from(tail.is_some())).map(|(slot, segment)| {
             let query = query.clone();
             let ann_mode = ann_mode.clone();
             let selected = &metadata.selections[slot];
             let facets = metadata.facets[slot].as_ref().expect("captured vector facets");
-            let prefix = metadata.vectors.as_ref().map(|vectors| vectors[slot]);
+            let prefix = metadata.vectors.as_ref().map(|vectors| vectors.prefixes[slot]);
             async move {
                 let contains = |ordinal| selected.contains(&ordinal);
                 let mut scored = segment.vector.search_vector_segment(
-                    Some((query, 1.0, 0.0, 0, 0)), limit, tail.is_none(), None,
+                    Some(query), limit, tail.is_none(), None,
                     ann_mode, vec![], vec![], Some(work),
                     Some(SelectedVectorRows { contains: &contains, facets, prefix }),
                 ).await?;
@@ -288,7 +300,8 @@ impl PinnedCorpus {
                 .ok_or_else(|| storage("vector candidate outside selected segment"))?;
             hits.push((hit, key.id.as_str()));
         }
-        let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
+        let query = &query.0;
+        let query_simd = QuerySimd::for_dispatch(query, root.is_simd);
         for (ordinal, row) in tail.rows.iter().enumerate() {
             work.charge(1)?;
             if !tail.accepts(ordinal, self.cut.evaluation_time_ms, work)? {
@@ -304,7 +317,7 @@ impl PinnedCorpus {
                 let score = if root.is_simd {
                     unsafe { similarity_embedding_simd(&query_simd, &embedding, None, *similarity, Quantization::None, true) }
                 } else {
-                    similarity_embedding(&query, &embedding, None, *similarity, Quantization::None, true)
+                    similarity_embedding(query, &embedding, None, *similarity, Quantization::None, true)
                 };
                 if !score.is_nan() && score >= f32::MIN && best.is_none_or(|previous| score > previous) {
                     best = Some(score);

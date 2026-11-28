@@ -591,6 +591,49 @@ pub(crate) struct ResultSortIndex {
     pub order: SortOrder,
 }
 
+pub(crate) fn prepare_query_vector(
+    index: &crate::component::VectorIndex,
+    mut query: Embedding,
+    bounds: Option<(f32, f32)>,
+) -> (Embedding, f32, f32, i16, i32) {
+    crate::vector::normalize_external_cosine(
+        &mut query, &index.meta.inference, index.vector_similarity, index.is_simd,
+    );
+    let Embedding::F32(values) = &query else {
+        return (query, 0.0, 0.0, 0, 0);
+    };
+    let encoded = match (index.quantization, index.vector_similarity, index.is_simd) {
+        (Quantization::None, _, _) => return (query, 0.0, 0.0, 0, 0),
+        (Quantization::ScalarQuantizationI8, VectorSimilarity::Cosine, true) => {
+            return (unsafe { quantize_f32_to_i8_simd(values) }, 1.0, 0.0, 0, 0);
+        }
+        (Quantization::ScalarQuantizationI8, VectorSimilarity::Cosine, false) => {
+            return (quantize_f32_to_i8(values), 1.0, 0.0, 0, 0);
+        }
+        (Quantization::ScalarQuantizationI8, VectorSimilarity::Dot, true) => {
+            QuantizedVector::new_scale_simd(values)
+        }
+        (Quantization::ScalarQuantizationI8, VectorSimilarity::Dot, false) => {
+            QuantizedVector::new_scale(values)
+        }
+        (Quantization::ScalarQuantizationI8, VectorSimilarity::Euclidean, simd) => {
+            match (bounds.filter(|&(_, max)| max != f32::MIN), simd) {
+                (Some((mut min, mut max)), true) => {
+                    QuantizedVector::new_scale_norm_affine_simd(&mut min, &mut max, values)
+                }
+                (Some((mut min, mut max)), false) => {
+                    QuantizedVector::new_scale_norm_affine(&mut min, &mut max, values)
+                }
+                (None, true) => QuantizedVector::new_scale_norm_simd(values),
+                (None, false) => QuantizedVector::new_scale_norm(values),
+            }
+        }
+        (Quantization::TurboQuantI8, _, true) => index.turbo_quant.quantize_f32_i8_simd(values),
+        (Quantization::TurboQuantI8, _, false) => index.turbo_quant.quantize_f32_i8(values),
+    };
+    (Embedding::I8(encoded.data), encoded.scale, encoded.norm, encoded.zero_point, encoded.sum_q)
+}
+
 pub(crate) async fn search_with_counts(
     index: &VectorIndexArc,
     query_string: String,
@@ -655,150 +698,23 @@ pub(crate) async fn search_with_counts(
             let units = values.len().div_ceil(64);
             work.charge(2 * units + index_ref.segments.len().saturating_mul(1 + units))?;
         }
-        let query_vector = if index_ref.is_vector_indexing
-        {
-            Some(if let Some(mut qv) = query_vector {
-                crate::vector::normalize_external_cosine(&mut qv, &index_ref.meta.inference,
-                    index_ref.vector_similarity, index_ref.is_simd);
-
-                if (index_ref.quantization == Quantization::ScalarQuantizationI8
-                    || index_ref.quantization == Quantization::TurboQuantI8)
-                    && let Embedding::F32(ref fvecs) = qv
-                {
-                    match (
-                        index_ref.vector_similarity,
-                        index_ref.quantization,
-                        index_ref.is_simd,
-                    ) {
-                        (VectorSimilarity::Cosine, Quantization::ScalarQuantizationI8, true) => {
-                            (unsafe { quantize_f32_to_i8_simd(fvecs) }, 1.0, 0.0, 0, 0)
-                        }
-                        (VectorSimilarity::Cosine, Quantization::ScalarQuantizationI8, false) => {
-                            (quantize_f32_to_i8(fvecs), 1.0, 0.0, 0, 0)
-                        }
-
-                        (VectorSimilarity::Dot, Quantization::ScalarQuantizationI8, true) => {
-                            let quantized_vector = QuantizedVector::new_scale_simd(fvecs);
-                            (
-                                Embedding::I8(quantized_vector.data),
-                                quantized_vector.scale,
-                                quantized_vector.norm,
-                                0,
-                                0,
-                            )
-                        }
-                        (VectorSimilarity::Dot, Quantization::ScalarQuantizationI8, false) => {
-                            let quantized_vector = QuantizedVector::new_scale(fvecs);
-                            (
-                                Embedding::I8(quantized_vector.data),
-                                quantized_vector.scale,
-                                quantized_vector.norm,
-                                0,
-                                0,
-                            )
-                        }
-                        (VectorSimilarity::Euclidean, Quantization::ScalarQuantizationI8, true) => {
-                            let non_affine =
-                                index_ref.segments[0].vector.read().await.max_vector_value == f32::MIN;
-                            if non_affine {
-                                let quantized_vector = QuantizedVector::new_scale_norm_simd(fvecs);
-                                (
-                                    Embedding::I8(quantized_vector.data),
-                                    quantized_vector.scale,
-                                    quantized_vector.norm,
-                                    0,
-                                    0,
-                                )
-                            } else {
-                                let mut min_vector_value =
-                                    index_ref.segments[0].vector.read().await.min_vector_value;
-                                let mut max_vector_value =
-                                    index_ref.segments[0].vector.read().await.max_vector_value;
-                                let quantized_vector = QuantizedVector::new_scale_norm_affine_simd(
-                                    &mut min_vector_value,
-                                    &mut max_vector_value,
-                                    fvecs,
-                                );
-                                (
-                                    Embedding::I8(quantized_vector.data),
-                                    quantized_vector.scale,
-                                    quantized_vector.norm,
-                                    quantized_vector.zero_point,
-                                    quantized_vector.sum_q,
-                                )
-                            }
-                        }
-
-                        (_, Quantization::TurboQuantI8, true) => {
-                            let quantized_vector =
-                                index_ref.turbo_quant.quantize_f32_i8_simd(fvecs);
-
-                            (
-                                Embedding::I8(quantized_vector.data),
-                                quantized_vector.scale,
-                                quantized_vector.norm,
-                                quantized_vector.zero_point,
-                                quantized_vector.sum_q,
-                            )
-                        }
-                        (
-                            VectorSimilarity::Euclidean,
-                            Quantization::ScalarQuantizationI8,
-                            false,
-                        ) => {
-                            let non_affine =
-                                index_ref.segments[0].vector.read().await.max_vector_value == f32::MIN;
-                            if non_affine {
-                                let quantized_vector = QuantizedVector::new_scale_norm(fvecs);
-                                (
-                                    Embedding::I8(quantized_vector.data),
-                                    quantized_vector.scale,
-                                    quantized_vector.norm,
-                                    0,
-                                    0,
-                                )
-                            } else {
-                                let mut min_vector_value =
-                                    index_ref.segments[0].vector.read().await.min_vector_value;
-                                let mut max_vector_value =
-                                    index_ref.segments[0].vector.read().await.max_vector_value;
-                                let quantized_vector = QuantizedVector::new_scale_norm_affine(
-                                    &mut min_vector_value,
-                                    &mut max_vector_value,
-                                    fvecs,
-                                );
-                                (
-                                    Embedding::I8(quantized_vector.data),
-                                    quantized_vector.scale,
-                                    quantized_vector.norm,
-                                    quantized_vector.zero_point,
-                                    quantized_vector.sum_q,
-                                )
-                            }
-                        }
-
-                        (_, Quantization::TurboQuantI8, false) => {
-                            let quantized_vector = index_ref.turbo_quant.quantize_f32_i8(fvecs);
-                            (
-                                Embedding::I8(quantized_vector.data),
-                                quantized_vector.scale,
-                                quantized_vector.norm,
-                                quantized_vector.zero_point,
-                                quantized_vector.sum_q,
-                            )
-                        }
-                        (_, Quantization::None, _) => (qv, 0.0, 0.0, 0, 0),
-                    }
-                } else {
-                    (qv, 0.0, 0.0, 0, 0)
-                }
-            } else {
+        let query_vector = if index_ref.is_vector_indexing {
+            let Some(query) = query_vector else {
                 return Err(RecordError::Rejected("query_vector is required for Vector/Hybrid search".into()));
-            })
+            };
+            let bounds = if matches!(query, Embedding::F32(_))
+                && index_ref.quantization == Quantization::ScalarQuantizationI8
+                && index_ref.vector_similarity == VectorSimilarity::Euclidean
+            {
+                let shard = index_ref.segments[0].vector.read().await;
+                Some((shard.min_vector_value, shard.max_vector_value))
+            } else {
+                None
+            };
+            Some(prepare_query_vector(&index_ref, query, bounds))
         } else {
             None
         };
-
 
         let SearchMode::Vector { similarity_threshold, ann_mode } = search_mode else { unreachable!() };
         let segment_count = index_ref.segments.len();
