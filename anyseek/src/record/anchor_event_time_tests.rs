@@ -1711,6 +1711,21 @@ async fn mixed_query_delivers_pinned_view_across_cache_compaction() {
     wait_file(&root.join(".test-lexical-consumer-started")).await;
     wait_file(&root.join(".test-vector-consumer-started")).await;
 
+    let reject_install = root.join(".test-cache-merge-fail-before-install");
+    std::fs::write(&reject_install, b"hold").unwrap();
+    assert!(matches!(
+        p.start_cache_merge_job(DEADLINE).unwrap().finish().await,
+        Err(RecordError::Storage(_))
+    ));
+    std::fs::remove_file(reject_install).unwrap();
+    {
+        let inner = p.inner.lock().await;
+        assert_eq!(inner.anchor.as_ref().unwrap().identity(), certificate);
+        assert_eq!(inner.index.component_count().await, 4);
+        let live_paths = inner.index.storage_paths().await;
+        assert!(paths.iter().all(|path| live_paths.contains(path)));
+    }
+
     let merged = p.start_cache_merge_job(DEADLINE).unwrap().finish().await.unwrap();
     assert_eq!(merged, head);
     {
