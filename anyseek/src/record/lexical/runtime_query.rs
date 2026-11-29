@@ -5,7 +5,7 @@ use std::{borrow::Cow, cmp::Ordering};
 use crate::{
     component::{FacetReader, RetrievalSegment},
     index::VectorIndexArc,
-    metadata_filter::PinnedFacets,
+    metadata_filter::{FacetMatches, PinnedFacets},
     min_heap::Result as SearchHit,
     search::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
@@ -284,6 +284,7 @@ impl PinnedCorpus {
                     Some(query), limit, tail.is_none(), None,
                     ann_mode, vec![], vec![], Some(work),
                     Some(SelectedVectorRows { contains: &contains, facets, prefix }),
+                    None,
                 ).await?;
                 for hit in &mut scored.results {
                     hit.doc_id = hit.doc_id * n + slot;
@@ -432,6 +433,7 @@ async fn search_corpus(
                 sort,
                 &mut Vec::new(),
                 None,
+                None,
             )
             .await;
     }
@@ -444,6 +446,7 @@ async fn search_corpus(
     let hybrid = !matches!(mode, SearchMode::Lexical);
     let mut vector_result = ResultObject::default();
     let mut vector_counts = Vec::new();
+    let mut vector_matches = Vec::new();
     // Weights control rank contribution, not channel counts or validation.
     if hybrid {
         let vector_mode = match &mode {
@@ -471,6 +474,7 @@ async fn search_corpus(
                 vec![],
                 &mut vector_counts,
                 None,
+                (!filters.is_empty()).then_some(&mut vector_matches),
             )
             .await?;
     }
@@ -621,13 +625,14 @@ async fn search_corpus(
         for (slot, (shard, active)) in shards.iter().zip(active_shards).enumerate() {
             let compiled = crate::metadata_filter::compile_filters(shard, &filters)
                 .map_err(RecordError::Rejected)?;
-            let mut facets = FacetReader::new(shard);
+            let mut matches = vector_matches.get_mut(slot).and_then(Option::as_mut);
+            let mut facets = FacetReader::batched(shard, matches.is_some());
             for (local, key) in active.keys.iter().enumerate().filter(|(local, _)| active.is_live(*local)) {
                 let (version, revision) = active.revisions[local];
                 let identity = Identity { id: key.clone(), version, revision };
                 let row = VectorRow {
                     address: local * shards.len() + slot,
-                    passes_filter: !crate::metadata_filter::is_facet_filter(&mut facets, &shard.facets, &compiled, local)?,
+                    passes_filter: !FacetMatches::rejects(matches.as_deref_mut(), &mut facets, &shard.facets, &compiled, local)?,
                 };
                 if vectors.insert(identity, row).is_some() {
                     return Err(storage("duplicate live vector revision identity"));
@@ -720,7 +725,9 @@ async fn search_corpus(
     let mut facets = if compiled.is_empty() || detached {
         Vec::new()
     } else {
-        shards.iter().map(|shard| FacetReader::new(shard)).collect()
+        shards.iter().enumerate().map(|(slot, shard)| {
+            FacetReader::batched(shard, vector_matches.get(slot).is_some_and(Option::is_some))
+        }).collect()
     };
     let mut pinned_readers = pinned_metadata.map(|metadata| {
         metadata.facets.iter().map(|facets| facets.as_ref().map(PinnedFacets::reader)).collect::<Vec<_>>()
@@ -743,7 +750,8 @@ async fn search_corpus(
             filtered.addresses.contains(&(ordinal * n + slot))
         } else {
             compiled.is_empty()
-                || !crate::metadata_filter::is_facet_filter(&mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)?
+                || !FacetMatches::rejects(vector_matches.get_mut(slot).and_then(Option::as_mut),
+                    &mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)?
         })
     };
     let address = |slot: usize, ordinal: usize, identity: &Identity| {

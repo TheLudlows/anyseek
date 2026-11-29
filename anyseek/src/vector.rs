@@ -10,7 +10,7 @@ use crate::{
     index::{Clustering, Document, FieldType, IS_SYSTEM_LE, VectorSegment, VectorSegmentArc},
     min_heap,
     search::{ResultObject, FacetFilter, QueryWork},
-    metadata_filter::{compile_filters, is_facet_filter},
+    metadata_filter::{FacetMatches, compile_filters},
     utils::decode_bytes_from_base64_string,
     vector_similarity::{
         AnnMode, QuantizedVector, QuerySimd, normalize_f32, normalize_f32_simd, quantize_f32_to_i8,
@@ -1332,6 +1332,7 @@ pub(crate) trait SearchVectorSegment {
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
         selected: Option<SelectedVectorRows<'_>>,
+        shared_matches: Option<&mut Option<FacetMatches>>,
     ) -> Result<ResultObject, RecordError>;
 }
 
@@ -1484,6 +1485,7 @@ impl SearchVectorSegment for VectorSegmentArc {
         facet_filter: Vec<FacetFilter>,
         work: Option<&QueryWork>,
         selected: Option<SelectedVectorRows<'_>>,
+        shared_matches: Option<&mut Option<FacetMatches>>,
     ) -> Result<ResultObject, RecordError> {
         let mut result_object: ResultObject = Default::default();
 
@@ -1558,10 +1560,16 @@ impl SearchVectorSegment for VectorSegmentArc {
         };
         let mut top_k = TopK::new(length, similarity_threshold, vector_similarity, similarity_normalization);
         top_k.keys = shard_ref.active.as_ref().map(|active| active.keys.as_slice());
-        let mut facets = selected.map_or_else(|| FacetReader::new(&shard_ref), |rows| rows.facets.reader());
+        let mut matches = shared_matches.and_then(|matches| {
+            *matches = FacetMatches::new(shard_ref.indexed_doc_count);
+            matches.as_mut()
+        });
+        let mut facets = selected.map_or_else(
+            || FacetReader::batched(&shard_ref, matches.is_some()), |rows| rows.facets.reader(),
+        );
         let mut rejects_facet = |ordinal| match selected {
             Some(rows) => rows.facets.accepts(&mut facets, ordinal).map(|accepted| !accepted),
-            None => is_facet_filter(&mut facets, &shard_ref.facets, &facet_filter, ordinal),
+            None => FacetMatches::rejects(matches.as_deref_mut(), &mut facets, &shard_ref.facets, &facet_filter, ordinal),
         };
 
         if include_uncommitted && shard_ref.uncommitted && buffered_vectors > 0

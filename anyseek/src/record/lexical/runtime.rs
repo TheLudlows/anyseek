@@ -1313,6 +1313,7 @@ impl Runtime {
                     vec![],
                     &mut Vec::new(),
                     None,
+                    None,
                 )
                 .await;
             assert!(matches!(old, Err(RecordError::Rejected(_))), "private vector component rejects lexical execution");

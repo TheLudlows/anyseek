@@ -19,17 +19,21 @@ const DESCRIPTOR: &str = "component.json";
 const VECTOR: &str = "vectors.bin";
 const FACETS: &str = "metadata.bin";
 const FACET_BLOCK_BYTES: usize = 4096;
+const FACET_BATCH_BYTES: usize = 16 * 1024;
+const FACET_BATCH_SLOTS: usize = 32;
 pub(crate) type VectorIndexArc = Arc<RwLock<VectorIndex>>;
 pub(crate) type VectorSegmentArc = Arc<RwLock<VectorSegment>>;
 
-/// Query-local metadata reads bounded to published rows. An isolated
-/// lookup stays narrow. A second lookup in the same block enables reuse.
+/// Query-local metadata reads bounded to published rows. Ordinary lookups stay
+/// narrow until a block is visited twice. Filtered Hybrid can retain more blocks
+/// because the vector lane does not visit rows in metadata order.
 pub(crate) struct FacetReader<'a> {
     file: &'a File,
     rows: usize,
     stride: usize,
     previous_block: Option<usize>,
     cached: Option<FacetBlock>,
+    batches: Option<FacetBatches>,
 }
 
 /// Metadata rows are appended. This handle keeps the file and its previously
@@ -53,26 +57,67 @@ struct FacetBlock {
     _memory: MemoryReservation,
 }
 
+struct FacetBatches {
+    slots: Vec<Option<FacetBlock>>,
+    _memory: MemoryReservation,
+}
+
 impl<'a> FacetReader<'a> {
     pub(crate) fn new(segment: &'a VectorSegment) -> Self {
         Self::with_prefix(&segment.facets_file, segment.indexed_doc_count, segment.facets_size_sum)
     }
 
+    pub(crate) fn batched(segment: &'a VectorSegment, batch: bool) -> Self {
+        let mut reader = Self::new(segment);
+        if batch && let Ok(length) = metadata_length(reader.rows, reader.stride) && length > 0 {
+            let slots = length.div_ceil(FACET_BATCH_BYTES).min(FACET_BATCH_SLOTS);
+            let bytes = slots * size_of::<Option<FacetBlock>>();
+            if let Ok(memory) = admit_memory(bytes as u64, Scope::current().as_ref()) {
+                let slots = std::iter::repeat_with(|| None).take(slots).collect();
+                reader.batches = Some(FacetBatches { slots, _memory: memory });
+            }
+        }
+        reader
+    }
+
     fn with_prefix(file: &'a File, rows: usize, stride: usize) -> Self {
-        Self { file, rows, stride, previous_block: None, cached: None }
+        Self { file, rows, stride, previous_block: None, cached: None, batches: None }
     }
 
     pub(crate) fn read(&mut self, ordinal: usize, offset: usize, field_type: &FieldType) -> Result<[u8; 9], RecordError> {
         let file = self.file;
         let length = metadata_length(self.rows, self.stride)?;
         read_facet_with(ordinal, self.stride, length, offset, field_type, |range, dst| {
+            if let Some(batches) = &mut self.batches {
+                let batch = range.start / FACET_BATCH_BYTES;
+                let start = batch * FACET_BATCH_BYTES;
+                if range.end - start <= FACET_BATCH_BYTES {
+                    let slot_count = batches.slots.len();
+                    let slot = &mut batches.slots[batch % slot_count];
+                    match slot {
+                        Some(block) if block.start == start => return block.read(file, length, start, range, dst),
+                        None => {
+                            let capacity = (length - start).min(FACET_BATCH_BYTES);
+                            if let Ok(memory) = admit_memory(capacity as u64, Scope::current().as_ref()) {
+                                let mut block = FacetBlock::new(capacity, memory);
+                                block.read(file, length, start, range, dst)?;
+                                *slot = Some(block);
+                                return Ok(());
+                            }
+                            self.batches = None;
+                        }
+                        // Keep resident blocks for the whole pass. Replacing them on
+                        // collisions amplifies reads when ANN jumps between ordinals.
+                        Some(_) => {}
+                    }
+                }
+            }
             let start = range.start / FACET_BLOCK_BYTES * FACET_BLOCK_BYTES;
             let end = range.end - start;
             if end > FACET_BLOCK_BYTES {
                 return file.read_exact_at(range.start as u64, dst).map_err(read_error);
             }
-            let cached = self.cached.as_ref()
-                .is_some_and(|block| block.start == start && end <= block.valid);
+            let cached = self.cached.as_ref().is_some_and(|block| block.contains(start, end));
             if !cached {
                 if self.previous_block.replace(start) != Some(start) {
                     return file.read_exact_at(range.start as u64, dst).map_err(read_error);
@@ -80,19 +125,34 @@ impl<'a> FacetReader<'a> {
                 let capacity = length.min(FACET_BLOCK_BYTES);
                 if self.cached.is_none() {
                     let memory = admit_memory(capacity as u64, Scope::current().as_ref())?;
-                    self.cached = Some(FacetBlock { bytes: vec![0; capacity], start, valid: 0, _memory: memory });
+                    self.cached = Some(FacetBlock::new(capacity, memory));
                 }
-                let block = self.cached.as_mut().expect("admitted metadata block");
-                let count = (length - start).min(capacity);
-                block.valid = 0;
-                file.read_exact_at(start as u64, &mut block.bytes[..count]).map_err(read_error)?;
-                block.start = start;
-                block.valid = count;
             }
-            let block = self.cached.as_ref().expect("loaded metadata block");
-            dst.copy_from_slice(&block.bytes[range.start - start..end]);
-            Ok(())
+            self.cached.as_mut().expect("admitted metadata block").read(file, length, start, range, dst)
         })
+    }
+}
+
+impl FacetBlock {
+    fn new(capacity: usize, memory: MemoryReservation) -> Self {
+        Self { bytes: vec![0; capacity], start: 0, valid: 0, _memory: memory }
+    }
+
+    fn contains(&self, start: usize, end: usize) -> bool {
+        self.start == start && end <= self.valid
+    }
+
+    fn read(&mut self, file: &File, length: usize, start: usize, range: Range<usize>, dst: &mut [u8]) -> Result<(), RecordError> {
+        let end = range.end - start;
+        if !self.contains(start, end) {
+            let count = (length - start).min(self.bytes.len());
+            self.valid = 0;
+            file.read_exact_at(start as u64, &mut self.bytes[..count]).map_err(read_error)?;
+            self.start = start;
+            self.valid = count;
+        }
+        dst.copy_from_slice(&self.bytes[range.start - start..end]);
+        Ok(())
     }
 }
 

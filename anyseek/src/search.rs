@@ -1,6 +1,6 @@
 //! Query configuration and Record's private vector-component execution.
 use crate::record::RecordError;
-use crate::{index::VectorIndexArc, min_heap::Result,
+use crate::{index::VectorIndexArc, metadata_filter::FacetMatches, min_heap::Result,
     vector::{Embedding, Quantization, SearchVectorSegment},
     vector_similarity::{AnnMode, QuantizedVector, VectorSimilarity,
         quantize_f32_to_i8, quantize_f32_to_i8_simd}};
@@ -648,6 +648,7 @@ pub(crate) async fn search_with_counts(
     result_sort: Vec<ResultSort>,
     component_counts: &mut Vec<usize>,
     work: Option<Arc<QueryWork>>,
+    component_matches: Option<&mut Vec<Option<FacetMatches>>>,
 ) -> std::result::Result<ResultObject, RecordError> {
     if work.as_ref().is_some_and(|supplied| {
         QUERY_READS.try_with(|active| !Arc::ptr_eq(active, supplied)).unwrap_or(false)
@@ -726,6 +727,7 @@ pub(crate) async fn search_with_counts(
         } else {
             None
         };
+        let share_matches = work.is_none() && component_matches.is_some() && !facet_filter.is_empty();
         let jobs = index_ref.segments.iter().enumerate().map(|(slot, shard)| {
             let shard = shard.vector.clone();
             let query = query_vector.clone();
@@ -735,10 +737,12 @@ pub(crate) async fn search_with_counts(
             let work = work.clone();
             async move {
                 #[cfg(test)] crate::record::query_test_gate().await;
+                let mut matches = None;
                 let mut result = shard.search_vector_segment(query, offset + length, include_uncommitted,
-                    similarity_threshold, ann, fields, filters, work.as_deref(), None).await?;
+                    similarity_threshold, ann, fields, filters, work.as_deref(), None,
+                    share_matches.then_some(&mut matches)).await?;
                 for hit in &mut result.results { hit.doc_id = hit.doc_id * segment_count + slot; }
-                Ok(result)
+                Ok((result, matches))
             }
         });
         let channels = if work.is_some() {
@@ -762,12 +766,16 @@ pub(crate) async fn search_with_counts(
         let mut result = ResultObject { original_query: query_string.clone(), query: query_string,
             ..Default::default() };
         if let Some(work) = &work {
-            let visits = channels.iter().try_fold(0usize, |total, channel| total.checked_add(channel.results.len()))
+            let visits = channels.iter().try_fold(0usize, |total, (channel, _)| total.checked_add(channel.results.len()))
                 .ok_or_else(|| RecordError::Rejected("vector merge work overflow".into()))?;
             work.charge(visits)?;
         }
         let mut counts = Vec::with_capacity(channels.len());
-        for mut channel in channels {
+        let mut component_matches = component_matches;
+        for (mut channel, matches) in channels {
+            if let Some(selections) = component_matches.as_deref_mut() {
+                selections.push(matches);
+            }
             counts.push(channel.result_count_total);
             result.result_count_total += channel.result_count_total;
             result.observed_vector_count += channel.observed_vector_count;

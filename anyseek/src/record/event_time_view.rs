@@ -898,6 +898,7 @@ impl RecordPartition {
                                 vec![],
                                 &mut Vec::new(),
                                 Some(work),
+                                None,
                             )
                             .await
                         }
