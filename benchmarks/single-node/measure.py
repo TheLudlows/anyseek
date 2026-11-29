@@ -31,11 +31,13 @@ BODY_BYTES = (128, 128, 256, 512)
 SUCCESS = (200,)
 OBSERVED = (200, 400, 404, 409, 413, 429, 500, 503, 507)
 MIN_FREE_BYTES = 512 * 1024**2
+LOAD_BUSY_DEADLINE_S = 30
 
 
 class Server(LocalServer):
     tenant = "bench229"
     log_filter = ("anyseek::record::anchor=info,anyseek::record::indexer=info,"
+                  "anyseek::record::maintenance=info,"
                   "anyseek::catalog::service_snapshot=debug,anyseek_229_fence=info")
 
     def close(self):
@@ -79,7 +81,7 @@ def mount(path):
     ))["filesystems"][0]
     source = row["source"].split("[", 1)[0]
     disks = []
-    if source.startswith("/dev/"):
+    if source.startswith("/dev/") and Path(source).is_block_device():
         devices = subprocess.check_output(
             ["lsblk", "-s", "-n", "-p", "-o", "NAME,TYPE,TRAN", source], text=True
         )
@@ -94,6 +96,12 @@ def mount(path):
     ]
     row["device_id"] = path.stat().st_dev
     return row
+
+
+class LoadBoundary(RuntimeError):
+    def __init__(self, kind, collection, confirmed, requested):
+        super().__init__(f"{collection} load stopped after {confirmed}/{requested}")
+        self.kind = kind
 
 
 class Evidence:
@@ -141,6 +149,7 @@ class Evidence:
             "busy_items": busy_items, "item_codes": {code: codes.count(code) for code in set(codes)},
         }
         if detail or not success:
+            row["error_code"] = error_code
             row["response"] = response
         self.event(**row)
         return response, row
@@ -268,39 +277,85 @@ def wait_cut(evidence, server, phase, collection, seq, timeout=180):
     raise TimeoutError(f"index catch-up did not reach {collection}/{seq}: {progress}")
 
 
-def load(evidence, server, collection, count, epoch, run):
+def ingest_load_batch(evidence, server, collection, records, retry_busy, load_deadline):
+    body = {"records": records}
+    positions = {row["record_id"]: position for position, row in enumerate(records)}
+    committed = {}
+    deadline = time.monotonic() + LOAD_BUSY_DEADLINE_S
+    if load_deadline is not None:
+        deadline = min(deadline, load_deadline)
+    while True:
+        response, attempt = evidence.call(server, "load", f"{collection}_ingest", "POST",
+                                          path_for(collection) + "/ingest", body)
+        previous = -1
+        for item in response.get("results", []):
+            if item["code"] != "committed" or not item.get("receipt"):
+                continue
+            receipt = item["receipt"]
+            identity = receipt["record_id"]
+            position = positions.get(identity, -1)
+            if (position <= previous or item["operation_id"] != records[position]["operation_id"]
+                    or committed.setdefault(identity, receipt) != receipt):
+                raise RuntimeError("async committed receipt identity, order or replay changed")
+            previous = position
+        retryable = (
+            (attempt["status"] == 429 and attempt.get("error_code") == "busy"
+             and set(attempt["item_codes"]) <= {"committed", "not_attempted"})
+            or (attempt["status"] == 200 and attempt["busy_items"] > 0
+                and set(attempt["item_codes"]) <= {"committed", "busy", "not_attempted"})
+        )
+        if not (retry_busy and retryable and time.monotonic() < deadline):
+            return response, attempt, [committed[row["record_id"]] for row in records
+                                       if row["record_id"] in committed]
+        time.sleep(.02)
+
+
+def load(evidence, server, collection, count, epoch, run, *, retry_busy=False, budget_s=None):
     path = path_for(collection)
     corpus = hashlib.sha256()
     progress = {"requested": count, "confirmed": 0,
                 "config": new_collection(evidence, server, collection, epoch)}
     run[collection] = progress
     started = time.perf_counter()
+    deadline = time.monotonic() + budget_s if budget_s is not None else None
     for begin in range(0, count, INGEST_BATCH):
+        if deadline is not None and time.monotonic() >= deadline:
+            progress["boundary"] = {"begin": begin, "kind": "load_time_budget", "budget_s": budget_s}
+            break
         if begin % (INGEST_BATCH * 16) == 0 and shutil.disk_usage(evidence.out).free < MIN_FREE_BYTES:
             raise RuntimeError("fixture filesystem reserve reached before API request")
         records = [{"record_id": f"r{i:09d}", "operation_id": oid(epoch, f"load-{i}"),
                     "expected": "Absent", "document": document(i)}
                    for i in range(begin, min(begin + INGEST_BATCH, count))]
         body = {"records": records}
-        response, attempt = evidence.call(server, "load", f"{collection}_ingest", "POST",
-                                          path + "/ingest", body)
-        items = response.get("results", [])
-        confirmed = [item["receipt"] for item in items if item["code"] == "committed" and item.get("receipt")]
+        response, attempt, confirmed = ingest_load_batch(evidence, server, collection, records, retry_busy, deadline)
         progress["confirmed"] += len(confirmed)
+        if confirmed:
+            cutoff = confirmed[-1]["seq"]
+            matched = {row["record_id"] for row in confirmed}
+            corpus.update((digest([r["document"] for r in records if r["record_id"] in matched]) + "\n").encode())
         if len(confirmed) != len(records) or not attempt["success"]:
-            progress["boundary"] = {"begin": begin, "request_sha256": digest(body),
-                                    "status": attempt["status"], "response": response}
-            raise RuntimeError(f"{collection} load stopped after {progress['confirmed']}/{count}")
-        if [r["record_id"] for r in confirmed] != [r["record_id"] for r in records]:
-            raise RuntimeError("async committed receipts changed record identities")
-        corpus.update((digest([r["document"] for r in records]) + "\n").encode())
+            timed_out = deadline is not None and time.monotonic() >= deadline
+            kind = "load_time_budget" if timed_out and attempt["busy"] else "http_rejection"
+            progress["boundary"] = {"begin": begin, "kind": kind, "request_sha256": digest(body),
+                                    "status": attempt["status"], "error_code": attempt.get("error_code"),
+                                    "response": response}
+            if kind == "load_time_budget":
+                progress["boundary"]["budget_s"] = budget_s
+            break
+        if retry_busy and (progress["confirmed"] % 4096 == 0 or progress["confirmed"] == count):
+            print(f"{collection} confirmed {progress['confirmed']}/{count}", flush=True)
         if (begin // INGEST_BATCH + 1) % 8 == 0 or begin + len(records) == count:
-            cut = confirmed[-1]["seq"]
-            sample = wait_cut(evidence, server, "load", collection, cut)
-            progress.setdefault("catch_up", []).append(sample)
+            progress.setdefault("catch_up", []).append(wait_cut(evidence, server, "load", collection, cutoff))
     progress["wall_s"] = time.perf_counter() - started
-    progress["confirmed_records_per_s"] = count / progress["wall_s"]
+    progress["confirmed_records_per_s"] = progress["confirmed"] / progress["wall_s"]
     progress["corpus_batch_hash_chain_sha256"] = corpus.hexdigest()
+    if "boundary" in progress:
+        if progress["confirmed"] and progress["boundary"]["kind"] == "load_time_budget":
+            catch_up = progress.setdefault("catch_up", [])
+            if not catch_up or catch_up[-1]["cut"] != cutoff:
+                catch_up.append(wait_cut(evidence, server, "load", collection, cutoff))
+        raise LoadBoundary(progress["boundary"]["kind"], collection, progress["confirmed"], count)
     info = api(evidence, server, "load", "collection_info", "GET", path, detail=True)
     if info["statistics"]["active_records"] != count:
         raise RuntimeError(f"wrong active record count for {collection}: {info}")
@@ -417,17 +472,19 @@ def measure(args, cpu_ids, backup_root, evidence, report, epoch):
     binary, out = args.binary, evidence.out
     loaded = report["load"]
     iterations = 4 if args.mode == "smoke" else 128
-    target = args.scale if args.mode == "dedicated" else 512
+    target = args.scale or args.comparison_count or 512
+    retry_busy = args.mode == "shared-host"
     counts = {"hot": target, "peer": min(4096, target), "cold": 64}
     with service(binary, out / "live", out, "load_and_measure", cpu_ids, evidence, report, kill=True) as (server, phase):
         phase[0] = "load"
-        load(evidence, server, "hot", counts["hot"], epoch, loaded)
+        load(evidence, server, "hot", counts["hot"], epoch, loaded, retry_busy=retry_busy,
+             budget_s=args.load_budget_seconds)
         phase[0] = "hot_only"
         read(evidence, server, "warmup", "hot", target, 0, 4)
         read(evidence, server, "hot_only", "hot", target, 0, iterations)
         phase[0] = "load"
         for name in ("peer", "cold"):
-            load(evidence, server, name, counts[name], epoch, loaded)
+            load(evidence, server, name, counts[name], epoch, loaded, retry_busy=retry_busy)
         phase[0] = "write_only"
         activity(evidence, server, epoch, iterations, "write_only")
         phase[0] = "mixed"
@@ -441,14 +498,20 @@ def measure(args, cpu_ids, backup_root, evidence, report, epoch):
 
 def maintenance_evidence(out, evidence):
     log = out / "load_and_measure.log"
+    events = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     matches = re.findall(
         r"record_maintenance phase=state_image seq=(\d+) reason=(\S+) "
         r"incremental=(\w+) compact=(\w+) payload_compaction=(\w+)",
-        log.read_text(encoding="utf-8", errors="replace") if log.exists() else "",
+        events,
     )
     check_rows = [row for (phase, name), rows in evidence.samples.items()
                   if phase == "mixed" and name.endswith("_checkpoint") for row in rows]
     return {
+        "worker_completions": [
+            {"seq": int(seq), "outcome": outcome}
+            for outcome, seq in re.findall(r"record_maintenance event=worker_finished outcome=(\w+) seq=(\d+)",
+                                           events)
+        ],
         "state_image_events": [
             {"seq": int(seq), "reason": reason, "incremental": incremental == "true",
              "compact": compact == "true", "payload_compaction": payload == "true"}
@@ -472,9 +535,12 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--revision", required=True, help="full Git SHA of the built executable")
     parser.add_argument("--out", type=Path, required=True, help="new results and database directory")
-    parser.add_argument("--backup-root", type=Path, help="new directory on independent backup media")
-    parser.add_argument("--mode", choices=("smoke", "dedicated"), default="smoke")
-    parser.add_argument("--scale", type=int, choices=SCALES)
+    parser.add_argument("--backup-root", type=Path, help="new backup directory")
+    parser.add_argument("--mode", choices=("smoke", "shared-host", "dedicated"), default="smoke")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--scale", type=int, choices=SCALES)
+    size.add_argument("--comparison-count", type=int, help="fixed-size shared-host workload below the target scales")
+    parser.add_argument("--load-budget-seconds", type=int, help="shared-host target scale wall-time budget")
     parser.add_argument("--cpus", default=",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))
     parser.add_argument("--exclusive-nvme", action="store_true", help="attest that test devices and CPU are reserved")
     parser.add_argument("--point-fence-probe", action="store_true", help="run the four small-store point-read controls")
@@ -484,12 +550,22 @@ def main():
         parser.error("--revision must be a full lowercase commit SHA")
     if args.mode == "dedicated" and not (args.scale and args.exclusive_nvme and args.backup_root):
         parser.error("dedicated mode requires --scale, --exclusive-nvme and --backup-root")
+    if args.mode == "shared-host" and (not (args.scale or args.comparison_count) or not args.backup_root
+                                       or args.exclusive_nvme):
+        parser.error("shared-host mode requires a scale or comparison count and a backup root")
+    if args.comparison_count is not None and (args.mode != "shared-host" or not 0 < args.comparison_count < min(SCALES)):
+        parser.error("comparison count must be positive and below the smallest shared-host scale")
+    if args.load_budget_seconds is not None and (args.mode != "shared-host" or not args.scale
+                                                 or args.load_budget_seconds <= 0):
+        parser.error("load budget must be positive and use a shared-host target scale")
     if args.mode == "smoke" and (args.scale or args.exclusive_nvme):
         parser.error("smoke mode has a fixed 512-record primary collection")
     if args.point_fence_probe and (args.mode != "smoke" or args.backup_root or args.probe_rounds < 1):
         parser.error("the point-fence probe needs smoke mode, no --backup-root, and positive --probe-rounds")
     args.binary, out = args.binary.resolve(strict=True), args.out.resolve()
     backup = args.backup_root.resolve() if args.backup_root else out / "backup-media"
+    if args.mode == "shared-host" and (backup.is_relative_to(out) or out.is_relative_to(backup)):
+        parser.error("data and backup roots must be separate directories")
     cpus = [int(cpu_id) for cpu_id in args.cpus.split(",")]
     if len(set(cpus)) != 2 or not set(cpus) <= os.sched_getaffinity(0):
         parser.error("--cpus must name two distinct CPUs available to the runner")
@@ -514,20 +590,28 @@ def main():
 
         return run_probe(args, out, cpus, media, epoch)
     report = {
-        "status": "running", "mode": args.mode, "scale": args.scale or 512,
+        "status": "running", "mode": args.mode, "scale": args.scale or args.comparison_count or 512,
+        "comparison_count": args.comparison_count, "load_budget_seconds": args.load_budget_seconds,
         "revision": args.revision, "baseline_revision": BASELINE,
         "binary_sha256": file_digest(args.binary),
-        "harness_sha256": {file: file_digest(Path(__file__).with_name(file))
-                           for file in ("measure.py", "recovery.py")},
+        "harness_sha256": {
+            file.name: file_digest(file)
+            for file in (
+                Path(__file__), Path(__file__).with_name("recovery.py"),
+                Path(__file__).resolve().parents[1] / "shared_record_http.py",
+            )
+        },
         "platform": platform.platform(), "machine_profile": optional_text("/proc/cpuinfo").split("\n\n")[0],
         "machine_model": optional_text("/sys/class/dmi/id/product_name"),
         "memory_total": optional_text("/proc/meminfo").splitlines()[0],
         "cgroup": {name: optional_text(f"/sys/fs/cgroup/{name}") for name in ("cpu.max", "memory.max")},
         "cpus": cpus, "threads": {"tokio": 2, "rayon": 2},
         "media": media, "backup_media": backup_media, "independent_backup_media_verified": independent,
+        "recovery_failure_domain": "separate_device" if independent else "separate_directory",
         "exclusive_operator_attestation": args.exclusive_nvme, "epoch": epoch,
         "workload": {"seed": SEED, "body_bytes_cycle": BODY_BYTES, "dimensions": DIMENSIONS,
                      "top_k": TOP_K, "ingest_batch": INGEST_BATCH, "load_catchup_every_batches": 8,
+                     "load_explicit_busy_retry_deadline_s": LOAD_BUSY_DEADLINE_S if args.mode == "shared-host" else None,
                      "mixed_read_lanes": {"hot": 6, "peer": 2},
                      "mixed_writers": 1, "mixed_checkpoint_clients": 1},
         "load": {},
@@ -541,8 +625,13 @@ def main():
         try:
             measure(args, cpus, backup, evidence, report, epoch)
             report["status"] = "complete"
+        except LoadBoundary as error:
+            report["status"] = "load_time_budget" if error.kind == "load_time_budget" else "boundary"
+            report["error"] = str(error)
+            if error.kind != "load_time_budget":
+                raise
         except BaseException as error:
-            report["status"] = "boundary" if any(x.get("boundary") for x in report["load"].values()) else "failed"
+            report["status"] = "failed"
             report["error"] = f"{type(error).__name__}: {error}"
             raise
         finally:

@@ -1,0 +1,1353 @@
+{
+  "build": "Rust 1.98.0, --locked --release, default features, native CPU",
+  "engines": {
+    "baseline": {
+      "binary_sha256": "22c05493f13948b25a57d9f1fe57dc604c64dd1959b9e1e15ea40be499054fbd",
+      "revision": "74d48d92db27d4fa155ce38004ac079f3bf92835"
+    },
+    "candidate": {
+      "binary_sha256": "5b36fcf8011684f5c5606de17ff5218f78e2cb5014a14a660a25f0da2c722d28",
+      "revision": "8f1956f95ef4dbd8dfa04a1f6a6e7378235e1163"
+    }
+  },
+  "equal_load": {
+    "baseline": {
+      "backup_preflight_limit_bytes": 1073741824,
+      "backup_preflight_payload_bytes": null,
+      "backup_restore": {
+        "archive_bytes": 50800747,
+        "copy_and_verify_ms": 315.94524599995566,
+        "damaged_archive": {
+          "damaged_sha256": "7f67c5d7273e0488c45e1b5430d95e411d9092b323714abd37e2b2e85e6630ad",
+          "file": "collections/bench229/cold/0000000000000005/payload-8c7228ce57446b17631803d59f653971",
+          "http_status": 503,
+          "original_sha256": "8d460b066de7f3025e4f7946931b98fb94dd6afb641a74199d1467b025884039",
+          "response": {
+            "code": "storage_error",
+            "message": "Storage(\"Storage(\\\"unsupported payload segment\\\")\")"
+          },
+          "status": "rejected"
+        },
+        "independent_restore": {
+          "archive_objects_sha256": "0560afdb9c54ccfb2181b7b18cf977a5dbdabf75db3f2a7f51dc68f4b33ced03",
+          "cut": "A",
+          "restore_and_verify_ms": 59813.0933880002,
+          "restore_control_ms": 53940.71354100015,
+          "separate_device": false,
+          "status": "verified"
+        },
+        "raw_directory": "baseline-backup-followup",
+        "replay_original_id_ms": 3.8486079997710476
+      },
+      "checkpoint_query_overlaps": {
+        "hot_checkpoint": 4096,
+        "peer_checkpoint": 0
+      },
+      "confirmed": 8192,
+      "confirmed_records_per_s": 125.01275849280452,
+      "corpus_batch_hash_chain_sha256": "ce74de2da0478dc425424118531132470a38e5950f2feeb67e0bd4541287b066",
+      "final_catch_up": {
+        "cut": 8192,
+        "progress": {
+          "committed_seq": 8192,
+          "index_error": null,
+          "lexical_seq": 8192,
+          "recovery_required": false,
+          "vector_seq": 8192
+        },
+        "wait_ms": 150.55880900013108
+      },
+      "first_admission_signal": {
+        "code": "busy",
+        "http_status": 429,
+        "last_committed_seq": 1025
+      },
+      "first_backup_http_outcome": {
+        "code": "outcome_unknown",
+        "http_ms": 30002.033045,
+        "status": 503
+      },
+      "ingest_http": {
+        "busy": 1709,
+        "busy_fraction": 0.9303211758301578,
+        "failure_fraction": 0.9303211758301578,
+        "latency_ms": {
+          "p50_ms": 37.995365,
+          "p95_ms": 173.705146,
+          "p99_ms": 219.790787
+        },
+        "other_failures": 0,
+        "requests": 1837,
+        "successful": 128,
+        "successful_requests_per_s": 1.9580030214232265,
+        "wall_s": 65.3727285399998
+      },
+      "installed_maintenance_workers": 84,
+      "load_counts": {
+        "cold": 64,
+        "hot": 8192,
+        "peer": 4096
+      },
+      "operations": {
+        "hot_only": {
+          "hybrid_filtered": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 2.758005,
+              "p95_ms": 3.841629,
+              "p99_ms": 4.924647
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 111.84964841700724,
+            "wall_s": 1.1443934050000735
+          },
+          "lexical": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 1.163205,
+              "p95_ms": 1.628258,
+              "p99_ms": 4.00594
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 111.26365319330104,
+            "wall_s": 1.1504206120000617
+          },
+          "point": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 0.460564,
+              "p95_ms": 0.681857,
+              "p99_ms": 1.132853
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 111.32326397192396,
+            "wall_s": 1.1498045909997927
+          },
+          "vector": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 3.07831,
+              "p95_ms": 4.318182,
+              "p99_ms": 5.282856
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 110.97304195873139,
+            "wall_s": 1.153433282000151
+          }
+        },
+        "mixed": {
+          "async_write": {
+            "busy": 128,
+            "busy_fraction": 1.0,
+            "failure_fraction": 1.0,
+            "latency_ms": null,
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 0,
+            "successful_requests_per_s": 0.0,
+            "wall_s": 1.8810287169999356
+          },
+          "group_replace": {
+            "busy": 128,
+            "busy_fraction": 1.0,
+            "failure_fraction": 1.0,
+            "latency_ms": null,
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 0,
+            "successful_requests_per_s": 0.0,
+            "wall_s": 6.690718362000098
+          },
+          "hot_checkpoint": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 1.0,
+            "latency_ms": null,
+            "other_failures": 1,
+            "requests": 1,
+            "successful": 0,
+            "successful_requests_per_s": 0.0,
+            "wall_s": 30.013902179999832
+          },
+          "hybrid_filtered": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 16.820212,
+              "p95_ms": 26.693551,
+              "p99_ms": 32.861058
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 1024,
+            "successful_requests_per_s": 150.37584440725277,
+            "wall_s": 6.809604321999814
+          },
+          "lexical": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 7.584505,
+              "p95_ms": 16.470923,
+              "p99_ms": 21.538803
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 1024,
+            "successful_requests_per_s": 150.21023697609698,
+            "wall_s": 6.817111940000132
+          },
+          "peer_checkpoint": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 14351.815428,
+              "p95_ms": 14351.815428,
+              "p99_ms": 14351.815428
+            },
+            "other_failures": 0,
+            "requests": 1,
+            "successful": 1,
+            "successful_requests_per_s": 0.06967731514292819,
+            "wall_s": 14.351873317000127
+          },
+          "point": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 4.140638,
+              "p95_ms": 10.910502,
+              "p99_ms": 14.612875
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 1024,
+            "successful_requests_per_s": 150.13493848233958,
+            "wall_s": 6.820530985999994
+          },
+          "vector": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 17.595206,
+              "p95_ms": 27.442079,
+              "p99_ms": 32.162398
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 1024,
+            "successful_requests_per_s": 150.18980268581774,
+            "wall_s": 6.818039451999994
+          }
+        },
+        "write_only": {
+          "async_write": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 28.075319,
+              "p95_ms": 39.045774,
+              "p99_ms": 41.058668
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 4.382756852903956,
+            "wall_s": 29.205361898000092
+          },
+          "group_replace": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 42.506117,
+              "p95_ms": 67.933139,
+              "p99_ms": 257.733326
+            },
+            "other_failures": 0,
+            "requests": 384,
+            "successful": 384,
+            "successful_requests_per_s": 12.988651757491443,
+            "wall_s": 29.56426942300004
+          },
+          "index_progress": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 0.722197,
+              "p95_ms": 1.466562,
+              "p99_ms": 2.791409
+            },
+            "other_failures": 0,
+            "requests": 288,
+            "successful": 288,
+            "successful_requests_per_s": 9.866134686803724,
+            "wall_s": 29.190763064000066
+          },
+          "record_delete": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 27.80938,
+              "p95_ms": 37.555989,
+              "p99_ms": 40.315949
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 4.382646359812466,
+            "wall_s": 29.206098209000174
+          }
+        }
+      },
+      "process_resources": {
+        "data_root": "/data/runs/baseline-shared-host-8192-r3/live",
+        "exit": "SIGKILL",
+        "launch_to_live_ms": 55.40330799999538,
+        "peak_data_allocated_bytes_sampled": 75513856,
+        "peak_tmp_allocated_bytes_sampled": 0,
+        "peak_vm_hwm_kib": 658124,
+        "samples": 216
+      },
+      "raw_directory": "baseline-shared-host-8192-r3",
+      "reopen": {
+        "launch_to_verified_ms": 22867.10422800002,
+        "page_cache_policy": "process cold; existing OS cache left intact",
+        "status": "verified",
+        "verified_at": "C"
+      },
+      "reopen_resources": {
+        "data_root": "/data/runs/baseline-shared-host-8192-r3/live",
+        "launch_to_live_ms": 22811.361187999864,
+        "peak_data_allocated_bytes_sampled": 74555392,
+        "peak_tmp_allocated_bytes_sampled": 0,
+        "peak_vm_hwm_kib": 333404,
+        "samples": 1
+      },
+      "requested": 8192,
+      "wall_s": 65.52931155800002,
+      "write_catch_up_samples": {
+        "mixed": [],
+        "write_only": [
+          3.9412159999301366,
+          22.71491200008313,
+          22.495607999871936,
+          22.008378999998968,
+          1.2320990001626342,
+          25.023148000173023,
+          21.356157999889547,
+          21.348226000100112,
+          21.665573000063887,
+          21.2812480001503,
+          21.422416999939742,
+          21.448665999969307,
+          21.545212999853902,
+          21.618355000100564,
+          21.50072199992792,
+          22.9782440001145,
+          25.993683000024248,
+          23.36034700010714,
+          23.044503000164696,
+          23.202752999850418,
+          23.249954999982947,
+          23.571874000026583,
+          23.44936100007544,
+          23.01689000000806,
+          23.059136999791008,
+          22.701390000065658,
+          22.440275000008114,
+          23.200653000003513,
+          23.2190140000057,
+          458.4473649999836,
+          23.053098999980648,
+          21.800040000016452,
+          23.33909699996184,
+          23.197655000103623,
+          23.831236999967587,
+          23.153759000024365,
+          22.942634999935763,
+          23.305630000095334,
+          23.174186999995072,
+          22.92858900000283,
+          23.151848999987124,
+          44.67058000000179,
+          23.130460999936986,
+          1.3893569998799649,
+          22.949733999894306,
+          1.9743490001928876,
+          23.50291399989146,
+          21.34113200008869,
+          21.34387300020535,
+          21.605391000093732,
+          42.11239400001432,
+          21.69430399999328,
+          21.492695999995703,
+          22.52247299998089,
+          22.58109199988212,
+          21.800762000111717,
+          21.656505999999354,
+          21.4351079998778,
+          21.554669999886755,
+          1.4985779998824,
+          1.244345000031899,
+          26.488128999972105,
+          21.81630099994436,
+          0.6922659999872849,
+          21.520731999999043,
+          21.568441999988863,
+          21.57990399996379,
+          21.547605000023395,
+          21.52536600010535,
+          0.7188609999957407,
+          21.77468299987595,
+          21.684587999970972,
+          21.508448999838947,
+          21.639899999854606,
+          21.65304200002538,
+          21.847566999895207,
+          21.483290999867677,
+          21.50723999989168,
+          21.572411000079228,
+          21.427197999855707,
+          21.6120069999306,
+          21.510236000040095,
+          21.51402700019389,
+          21.580990999837013,
+          24.308549000124913,
+          21.974273000068933,
+          464.83627399993566,
+          1.12501900002826,
+          22.53129599989734,
+          22.06353999986277,
+          1.4915320000454813,
+          22.930468999902587,
+          21.656967999888366,
+          23.070260000167764,
+          21.704928999952244,
+          23.32466600000771,
+          21.77845400001388,
+          23.38401400015755,
+          24.11883900003886,
+          26.268624000067575,
+          23.356469999953333,
+          22.39165600008164,
+          23.053844000060053,
+          0.4532630000539939,
+          21.371721999912552,
+          21.603392000088206,
+          23.20565600007285,
+          21.939456000154678,
+          24.04789599995638,
+          21.58997000015006,
+          22.980341999982556,
+          1.236763999941104,
+          44.86514999985047,
+          22.641385999804697,
+          23.010731000113083,
+          23.006948000102057,
+          22.95465800011698,
+          23.09803200000715,
+          22.905491000074107,
+          23.1468130000394,
+          22.497064999924987,
+          23.447949000001245,
+          15.209977000040453,
+          23.046067999985098,
+          23.0727839998508,
+          23.436742000058075,
+          23.00384000000122,
+          21.754064999868206
+        ]
+      }
+    },
+    "candidate": {
+      "backup_preflight_limit_bytes": 1073741824,
+      "backup_preflight_payload_bytes": 39269637,
+      "backup_restore": {
+        "archive_bytes": 50347290,
+        "copy_and_verify_ms": 332.38957200001096,
+        "damaged_archive": {
+          "damaged_sha256": "7f67c5d7273e0488c45e1b5430d95e411d9092b323714abd37e2b2e85e6630ad",
+          "file": "collections/bench229/cold/0000000000000005/payload-29dd6633ad589b434f96bc86cc0c453d",
+          "http_status": 503,
+          "original_sha256": "8d460b066de7f3025e4f7946931b98fb94dd6afb641a74199d1467b025884039",
+          "response": {
+            "code": "storage_error",
+            "message": "Storage(\"Storage(\\\"unsupported payload segment\\\")\")"
+          },
+          "status": "rejected"
+        },
+        "independent_restore": {
+          "archive_objects_sha256": "16bc3caaa99f27d7923542bcd1f86f21d620e356cf8c586c866092272bda0260",
+          "cut": "A",
+          "restore_and_verify_ms": 64247.76074100009,
+          "restore_control_ms": 59296.16393800006,
+          "separate_device": false,
+          "status": "verified"
+        },
+        "raw_directory": "candidate-backup-followup",
+        "replay_original_id_ms": 1.5470650000679598
+      },
+      "checkpoint_query_overlaps": {
+        "hot_checkpoint": 8,
+        "peer_checkpoint": 4087
+      },
+      "confirmed": 8192,
+      "confirmed_records_per_s": 97.22622572962167,
+      "corpus_batch_hash_chain_sha256": "ce74de2da0478dc425424118531132470a38e5950f2feeb67e0bd4541287b066",
+      "final_catch_up": {
+        "cut": 8192,
+        "progress": {
+          "committed_seq": 8192,
+          "index_error": null,
+          "lexical_seq": 8192,
+          "recovery_required": false,
+          "vector_seq": 8192
+        },
+        "wait_ms": 131.29242600007274
+      },
+      "first_admission_signal": {
+        "code": "busy",
+        "http_status": 429,
+        "last_committed_seq": 1025
+      },
+      "first_backup_http_outcome": {
+        "code": "outcome_unknown",
+        "http_ms": 30002.439798,
+        "status": 503
+      },
+      "ingest_http": {
+        "busy": 2003,
+        "busy_fraction": 0.9399343031440638,
+        "failure_fraction": 0.9399343031440638,
+        "latency_ms": {
+          "p50_ms": 46.040907,
+          "p95_ms": 232.179327,
+          "p99_ms": 282.530795
+        },
+        "other_failures": 0,
+        "requests": 2131,
+        "successful": 128,
+        "successful_requests_per_s": 1.5217043659433087,
+        "wall_s": 84.116207369
+      },
+      "installed_maintenance_workers": 82,
+      "load_counts": {
+        "cold": 64,
+        "hot": 8192,
+        "peer": 4096
+      },
+      "operations": {
+        "hot_only": {
+          "hybrid_filtered": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 10.6499,
+              "p95_ms": 15.145436,
+              "p99_ms": 17.605506
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 49.84708384774637,
+            "wall_s": 2.5678533250002147
+          },
+          "lexical": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 1.644718,
+              "p95_ms": 2.460629,
+              "p99_ms": 4.739398
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 49.65558059122578,
+            "wall_s": 2.5777565880000566
+          },
+          "point": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 0.501242,
+              "p95_ms": 0.634485,
+              "p99_ms": 1.162806
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 49.67891872495114,
+            "wall_s": 2.5765456110000287
+          },
+          "vector": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 4.743596,
+              "p95_ms": 8.879436,
+              "p99_ms": 10.711047
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 128,
+            "successful_requests_per_s": 49.59430100790063,
+            "wall_s": 2.5809417090001716
+          }
+        },
+        "mixed": {
+          "async_write": {
+            "busy": 96,
+            "busy_fraction": 0.75,
+            "failure_fraction": 0.75,
+            "latency_ms": {
+              "p50_ms": 45.152589,
+              "p95_ms": 82.663933,
+              "p99_ms": 157.27097
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 32,
+            "successful_requests_per_s": 2.690498084832754,
+            "wall_s": 11.893708521999997
+          },
+          "group_replace": {
+            "busy": 96,
+            "busy_fraction": 0.5,
+            "failure_fraction": 0.5,
+            "latency_ms": {
+              "p50_ms": 44.017296,
+              "p95_ms": 104.585418,
+              "p99_ms": 216.743335
+            },
+            "other_failures": 0,
+            "requests": 192,
+            "successful": 96,
+            "successful_requests_per_s": 8.07147009039211,
+            "wall_s": 11.89374412899997
+          },
+          "hot_checkpoint": {
+            "busy": 1,
+            "busy_fraction": 1.0,
+            "failure_fraction": 1.0,
+            "latency_ms": null,
+            "other_failures": 0,
+            "requests": 1,
+            "successful": 0,
+            "successful_requests_per_s": 0.0,
+            "wall_s": 0.005232137000120929
+          },
+          "hybrid_filtered": {
+            "busy": 358,
+            "busy_fraction": 0.349609375,
+            "failure_fraction": 0.349609375,
+            "latency_ms": {
+              "p50_ms": 32.538925,
+              "p95_ms": 109.640758,
+              "p99_ms": 207.589732
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 666,
+            "successful_requests_per_s": 38.85266220999244,
+            "wall_s": 17.141682503000084
+          },
+          "index_progress": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 9.148669,
+              "p95_ms": 30.578336,
+              "p99_ms": 44.833886
+            },
+            "other_failures": 0,
+            "requests": 58,
+            "successful": 58,
+            "successful_requests_per_s": 6.3526737971208025,
+            "wall_s": 9.13001388900011
+          },
+          "lexical": {
+            "busy": 61,
+            "busy_fraction": 0.0595703125,
+            "failure_fraction": 0.0595703125,
+            "latency_ms": {
+              "p50_ms": 11.294159,
+              "p95_ms": 80.70529,
+              "p99_ms": 132.59754
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 963,
+            "successful_requests_per_s": 54.85812699602359,
+            "wall_s": 17.5543725739999
+          },
+          "peer_checkpoint": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 1.0,
+            "latency_ms": null,
+            "other_failures": 1,
+            "requests": 1,
+            "successful": 0,
+            "successful_requests_per_s": 0.0,
+            "wall_s": 30.001990790000036
+          },
+          "point": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 4.35197,
+              "p95_ms": 33.070525,
+              "p99_ms": 66.162988
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 1024,
+            "successful_requests_per_s": 58.33109713040563,
+            "wall_s": 17.554958682000006
+          },
+          "record_delete": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 34.904904,
+              "p95_ms": 75.932018,
+              "p99_ms": 87.764513
+            },
+            "other_failures": 0,
+            "requests": 32,
+            "successful": 32,
+            "successful_requests_per_s": 3.4915989064250903,
+            "wall_s": 9.164855660000057
+          },
+          "vector": {
+            "busy": 214,
+            "busy_fraction": 0.208984375,
+            "failure_fraction": 0.208984375,
+            "latency_ms": {
+              "p50_ms": 23.426799,
+              "p95_ms": 106.369908,
+              "p99_ms": 219.293084
+            },
+            "other_failures": 0,
+            "requests": 1024,
+            "successful": 810,
+            "successful_requests_per_s": 46.14279683652447,
+            "wall_s": 17.554202509000106
+          }
+        },
+        "write_only": {
+          "async_write": {
+            "busy": 96,
+            "busy_fraction": 0.75,
+            "failure_fraction": 0.75,
+            "latency_ms": {
+              "p50_ms": 32.782589,
+              "p95_ms": 38.468715,
+              "p99_ms": 40.77885
+            },
+            "other_failures": 0,
+            "requests": 128,
+            "successful": 32,
+            "successful_requests_per_s": 4.771084957698324,
+            "wall_s": 6.7070698349998565
+          },
+          "group_replace": {
+            "busy": 96,
+            "busy_fraction": 0.5,
+            "failure_fraction": 0.5,
+            "latency_ms": {
+              "p50_ms": 36.487957,
+              "p95_ms": 69.31759,
+              "p99_ms": 186.205898
+            },
+            "other_failures": 0,
+            "requests": 192,
+            "successful": 96,
+            "successful_requests_per_s": 13.729637577190676,
+            "wall_s": 6.992172915000083
+          },
+          "index_progress": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 1.037982,
+              "p95_ms": 1.776965,
+              "p99_ms": 2.229798
+            },
+            "other_failures": 0,
+            "requests": 62,
+            "successful": 62,
+            "successful_requests_per_s": 9.987517777479626,
+            "wall_s": 6.207748649999985
+          },
+          "record_delete": {
+            "busy": 0,
+            "busy_fraction": 0.0,
+            "failure_fraction": 0.0,
+            "latency_ms": {
+              "p50_ms": 30.677117,
+              "p95_ms": 36.672621,
+              "p99_ms": 36.928297
+            },
+            "other_failures": 0,
+            "requests": 32,
+            "successful": 32,
+            "successful_requests_per_s": 5.144993395840672,
+            "wall_s": 6.219638692999979
+          }
+        }
+      },
+      "process_resources": {
+        "data_root": "/data/runs/candidate-shared-host-8192-r3/live",
+        "exit": "SIGKILL",
+        "launch_to_live_ms": 105.89337900000828,
+        "peak_data_allocated_bytes_sampled": 73936896,
+        "peak_tmp_allocated_bytes_sampled": 0,
+        "peak_vm_hwm_kib": 604872,
+        "samples": 209
+      },
+      "raw_directory": "candidate-shared-host-8192-r3",
+      "reopen": {
+        "launch_to_verified_ms": 22181.943024000022,
+        "page_cache_policy": "process cold; existing OS cache left intact",
+        "status": "verified",
+        "verified_at": "C"
+      },
+      "reopen_resources": {
+        "data_root": "/data/runs/candidate-shared-host-8192-r3/live",
+        "launch_to_live_ms": 52.56459200018071,
+        "peak_data_allocated_bytes_sampled": 73990144,
+        "peak_tmp_allocated_bytes_sampled": 0,
+        "peak_vm_hwm_kib": 237424,
+        "samples": 22
+      },
+      "requested": 8192,
+      "wall_s": 84.25710181099998,
+      "write_catch_up_samples": {
+        "mixed": [
+          2.5533660000292002,
+          45.06191900009071,
+          5.3379299999960494,
+          139.95242300006794,
+          99.4937939999545,
+          8.46181399992929,
+          4.5478819999971165,
+          27.033002000052875,
+          83.9500740000858,
+          11.879380999971545,
+          4.875903999845832,
+          50.99526899994089,
+          30.37530599999627,
+          7.2881999999481195,
+          7.253064999986236,
+          31.997608999972726,
+          115.95538300002772,
+          27.94179200009239,
+          59.48983199982649,
+          42.036485000153334,
+          55.275550000033036,
+          17.06853200016667,
+          26.756027999908838,
+          130.6382540001323,
+          30.500567999979467,
+          4.937017999964155,
+          38.979397000048266,
+          4.9344599999585625,
+          46.54069699995489,
+          32.96609099993475,
+          42.69876499984093,
+          24.55926399989039
+        ],
+        "write_only": [
+          21.57599800011667,
+          21.62335200000598,
+          21.798485999852346,
+          21.671173999948223,
+          21.45580000001246,
+          24.09718600006272,
+          21.426991999987877,
+          44.8301020001054,
+          22.6603090000026,
+          22.841448999997738,
+          49.044892999972944,
+          23.075742999935756,
+          23.34890199995243,
+          22.937269000067317,
+          23.639637999849583,
+          22.664892999955555,
+          22.98267800006215,
+          0.7501039999624481,
+          1.3672219999989466,
+          22.90866599992114,
+          22.28078699999969,
+          22.534897000014098,
+          22.78711700000713,
+          21.779822000098648,
+          1.6786950000096112,
+          22.919940999827304,
+          22.494980000146825,
+          23.59360800005561,
+          0.9494490000179212,
+          23.58696700002838,
+          22.864195000011023,
+          23.74463299997842
+        ]
+      }
+    }
+  },
+  "harness_line_endings": "CRLF",
+  "harness_sha256": {
+    "measure.py": "f44c04d2943710d8c878cc53cc6bc1ef89a1eb406da76961ecb119d3bd4ec292",
+    "recovery.py": "e4573f364604f38bcc9fc9b49a1b8a04e2f6194ccfa95fb9245aa45569b4f86b",
+    "shared_record_http.py": "924fd02287a7f2202e8479a10b2ad58eeee9a0977012722ec3d24e125b7b5431"
+  },
+  "host": {
+    "cache_policy": "process cold, OS cache retained",
+    "cgroup_cpu_max": "max 100000",
+    "cgroup_memory_max": "max",
+    "container_cpu_affinity": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "physical_disk": {
+      "interface": "NVMe",
+      "model": "Lexar SSD ARES 1TB",
+      "number": 0,
+      "partitions": [
+        "C",
+        "D"
+      ],
+      "size_bytes": 1024209543168
+    },
+    "physical_memory_bytes": 34127998976,
+    "processor": "Intel Core i5-14600KF",
+    "recovery_failure_domain": "separate_directory",
+    "server_cpu_affinity": [
+      0,
+      1
+    ],
+    "storage_chain": [
+      "Windows C: Docker Desktop WSL2 VHDX",
+      "WSL2 ext4 /dev/sdd",
+      "Docker volume anyseek-229-measure-data",
+      "sibling data and backup directories"
+    ],
+    "windows_machine": "Micro-Star International Co., Ltd. MS-7D99",
+    "wsl_memtotal_kib": 16259752
+  },
+  "raw_archive_sha256": "06fddec23bcd49d3e81bf44de01304e75c86473c7cfe23b56b31d1d71c62af1a",
+  "recovery_tests": {
+    "binary_sha256": {
+      "archive-tool": "ba9cca5e734cc77f1bf9adef1fbbb5b635a11e7a129d6f32c5bda1936c8c343d",
+      "fault-server": "7fd350b4c7c8840e71a701210fa8e94b9e35bda66bbda3178fdaf2a18313d263",
+      "origence-server": "7b4540db4b810e58acc01f247a5ee397b45ac28c042ec9ebfdff2c9004958fcd"
+    },
+    "engine_tree_full_acceptance": {
+      "head": "5b13ef4af0efe71dc92ddf21713485d0d7155280",
+      "jobs_passed": 11,
+      "tree": "0c522bef0348bbd3328250a63fd8549cdb689c6b",
+      "url": "https://github.com/TheLudlows/anyseek/actions/runs/46176280199"
+    },
+    "http_faults_and_shutdown": "passed",
+    "origence_archive_probe_sha256": "825735b54771d1bec2392b278d6985f521bbcc0f0be69903cec1a8a960cda4fe",
+    "origence_automatic_archive_cut": {
+      "automatic_archive": true,
+      "base_seq": 1,
+      "directory_sha256": "3de86def6401d1b493d53ccf5a170dfbae9468504f8ed76cdc201123cad1f3f9",
+      "list_read_and_withdraw_verified": true,
+      "missing_segment_and_wrong_base_rejected": true,
+      "restore_and_verify_ms": 411.62637200000063,
+      "restored_seq": 2,
+      "segments": 2,
+      "withdrawn_seq": 3
+    },
+    "origence_revision": "d34804c52560936e0c654ef40a0440fba3a23ca8",
+    "targeted_rust_cases": 6
+  },
+  "target_runs": {
+    "100000": {
+      "baseline": {
+        "confirmed": 9984,
+        "confirmed_records_per_s": 83.19387036506484,
+        "corpus_batch_hash_chain_sha256": "abd2bdd2d04545a425b8487e67308b277e2a886c76183c47e71fff270e924030",
+        "final_catch_up": {
+          "cut": 9984,
+          "progress": {
+            "committed_seq": 9984,
+            "index_error": null,
+            "lexical_seq": 9984,
+            "recovery_required": false,
+            "vector_seq": 9984
+          },
+          "wait_ms": 2.0343050000519725
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2931,
+          "busy_fraction": 0.9494655004859086,
+          "failure_fraction": 0.9494655004859086,
+          "latency_ms": {
+            "p50_ms": 58.194926,
+            "p95_ms": 75.791623,
+            "p99_ms": 345.845832
+          },
+          "other_failures": 0,
+          "requests": 3087,
+          "successful": 156,
+          "successful_requests_per_s": 1.3000203094481162,
+          "wall_s": 119.99812531099997
+        },
+        "installed_maintenance_workers": 69,
+        "process_resources": {
+          "data_root": "/data/runs/baseline-shared-host-100000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 57.19669499990232,
+          "peak_data_allocated_bytes_sampled": 25071616,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 479564,
+          "samples": 119
+        },
+        "raw_directory": "baseline-shared-host-100000-r3",
+        "requested": 100000,
+        "stopping_boundary": {
+          "begin": 9984,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "196a9a1dee92d1c3054957f7574c4345a95a5df73a535d00a91d7ff0f5bf062b",
+          "status": 429
+        },
+        "wall_s": 120.0088414710001
+      },
+      "candidate": {
+        "confirmed": 9344,
+        "confirmed_records_per_s": 77.85285445699006,
+        "corpus_batch_hash_chain_sha256": "13a8868f9609eac8c93db7d660033f07847509f58e97615dc4a723924a020834",
+        "final_catch_up": {
+          "cut": 9344,
+          "progress": {
+            "committed_seq": 9344,
+            "index_error": null,
+            "lexical_seq": 9344,
+            "recovery_required": false,
+            "vector_seq": 9344
+          },
+          "wait_ms": 0.6217060004019004
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2818,
+          "busy_fraction": 0.9507422402159245,
+          "failure_fraction": 0.9507422402159245,
+          "latency_ms": {
+            "p50_ms": 60.91652,
+            "p95_ms": 73.910726,
+            "p99_ms": 368.066311
+          },
+          "other_failures": 0,
+          "requests": 2964,
+          "successful": 146,
+          "successful_requests_per_s": 1.2165559382391065,
+          "wall_s": 120.01092215400013
+        },
+        "installed_maintenance_workers": 64,
+        "process_resources": {
+          "data_root": "/data/runs/candidate-shared-host-100000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 109.33483999997406,
+          "peak_data_allocated_bytes_sampled": 23584768,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 450864,
+          "samples": 119
+        },
+        "raw_directory": "candidate-shared-host-100000-r3",
+        "requested": 100000,
+        "stopping_boundary": {
+          "begin": 9344,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "34ee9086d9e17bdf7e7014e2b0f6cf9ae5001093ef0765fa2be2f881b146e938",
+          "status": 429
+        },
+        "wall_s": 120.02128971600018
+      }
+    },
+    "1000000": {
+      "baseline": {
+        "confirmed": 9856,
+        "confirmed_records_per_s": 82.12373557341866,
+        "corpus_batch_hash_chain_sha256": "3704b85971598dde6bb812735414ae7509816be383c76e241fef90fb3eee9ba7",
+        "final_catch_up": {
+          "cut": 9856,
+          "progress": {
+            "committed_seq": 9856,
+            "index_error": null,
+            "lexical_seq": 9856,
+            "recovery_required": false,
+            "vector_seq": 9856
+          },
+          "wait_ms": 1.5691869998590846
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2931,
+          "busy_fraction": 0.9500810372771474,
+          "failure_fraction": 0.9500810372771474,
+          "latency_ms": {
+            "p50_ms": 58.703001,
+            "p95_ms": 75.448565,
+            "p99_ms": 352.760174
+          },
+          "other_failures": 0,
+          "requests": 3085,
+          "successful": 154,
+          "successful_requests_per_s": 1.2833335703864304,
+          "wall_s": 119.99997783400022
+        },
+        "installed_maintenance_workers": 68,
+        "process_resources": {
+          "data_root": "/data/runs/baseline-shared-host-1000000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 110.91425199992955,
+          "peak_data_allocated_bytes_sampled": 24756224,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 440468,
+          "samples": 119
+        },
+        "raw_directory": "baseline-shared-host-1000000-r3",
+        "requested": 1000000,
+        "stopping_boundary": {
+          "begin": 9856,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "28705992b29322af46d21ce9ba875e7af0e442b69aab11ab1002efeca33b0a29",
+          "status": 429
+        },
+        "wall_s": 120.0140243400001
+      },
+      "candidate": {
+        "confirmed": 9984,
+        "confirmed_records_per_s": 83.17508543963588,
+        "corpus_batch_hash_chain_sha256": "abd2bdd2d04545a425b8487e67308b277e2a886c76183c47e71fff270e924030",
+        "final_catch_up": {
+          "cut": 9984,
+          "progress": {
+            "committed_seq": 9984,
+            "index_error": null,
+            "lexical_seq": 9984,
+            "recovery_required": false,
+            "vector_seq": 9984
+          },
+          "wait_ms": 0.9901109997372259
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2990,
+          "busy_fraction": 0.9504132231404959,
+          "failure_fraction": 0.9504132231404959,
+          "latency_ms": {
+            "p50_ms": 52.074175,
+            "p95_ms": 74.993697,
+            "p99_ms": 387.591779
+          },
+          "other_failures": 0,
+          "requests": 3146,
+          "successful": 156,
+          "successful_requests_per_s": 1.2997427752508968,
+          "wall_s": 120.023748522
+        },
+        "installed_maintenance_workers": 69,
+        "process_resources": {
+          "data_root": "/data/runs/candidate-shared-host-1000000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 108.53629399980491,
+          "peak_data_allocated_bytes_sampled": 25100288,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 454972,
+          "samples": 119
+        },
+        "raw_directory": "candidate-shared-host-1000000-r3",
+        "requested": 1000000,
+        "stopping_boundary": {
+          "begin": 9984,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "196a9a1dee92d1c3054957f7574c4345a95a5df73a535d00a91d7ff0f5bf062b",
+          "status": 429
+        },
+        "wall_s": 120.03594522599997
+      }
+    },
+    "3000000": {
+      "baseline": {
+        "confirmed": 9984,
+        "confirmed_records_per_s": 83.19298137559707,
+        "corpus_batch_hash_chain_sha256": "abd2bdd2d04545a425b8487e67308b277e2a886c76183c47e71fff270e924030",
+        "final_catch_up": {
+          "cut": 9984,
+          "progress": {
+            "committed_seq": 9984,
+            "index_error": null,
+            "lexical_seq": 9984,
+            "recovery_required": false,
+            "vector_seq": 9984
+          },
+          "wait_ms": 0.7012360001681373
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2930,
+          "busy_fraction": 0.949449125081011,
+          "failure_fraction": 0.949449125081011,
+          "latency_ms": {
+            "p50_ms": 60.101918,
+            "p95_ms": 76.633673,
+            "p99_ms": 350.950551
+          },
+          "other_failures": 0,
+          "requests": 3086,
+          "successful": 156,
+          "successful_requests_per_s": 1.3000090353986324,
+          "wall_s": 119.99916596899993
+        },
+        "installed_maintenance_workers": 69,
+        "process_resources": {
+          "data_root": "/data/runs/baseline-shared-host-3000000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 109.48816699965391,
+          "peak_data_allocated_bytes_sampled": 24940544,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 494880,
+          "samples": 119
+        },
+        "raw_directory": "baseline-shared-host-3000000-r3",
+        "requested": 3000000,
+        "stopping_boundary": {
+          "begin": 9984,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "196a9a1dee92d1c3054957f7574c4345a95a5df73a535d00a91d7ff0f5bf062b",
+          "status": 429
+        },
+        "wall_s": 120.01012386999992
+      },
+      "candidate": {
+        "confirmed": 9472,
+        "confirmed_records_per_s": 78.92724750847613,
+        "corpus_batch_hash_chain_sha256": "1841280ad41db4855a85e7573bc32e7901e9039efe27c261b1dc834b53c7bc98",
+        "final_catch_up": {
+          "cut": 9472,
+          "progress": {
+            "committed_seq": 9472,
+            "index_error": null,
+            "lexical_seq": 9472,
+            "recovery_required": false,
+            "vector_seq": 9472
+          },
+          "wait_ms": 0.6178399999043904
+        },
+        "first_admission_signal": {
+          "code": "busy",
+          "http_status": 429,
+          "last_committed_seq": 1025
+        },
+        "ingest_http": {
+          "busy": 2857,
+          "busy_fraction": 0.9507487520798669,
+          "failure_fraction": 0.9507487520798669,
+          "latency_ms": {
+            "p50_ms": 60.77787,
+            "p95_ms": 71.35755,
+            "p99_ms": 387.069589
+          },
+          "other_failures": 0,
+          "requests": 3005,
+          "successful": 148,
+          "successful_requests_per_s": 1.2333457482019132,
+          "wall_s": 119.99879207899994
+        },
+        "installed_maintenance_workers": 65,
+        "process_resources": {
+          "data_root": "/data/runs/candidate-shared-host-3000000-r3/live",
+          "exit": "SIGKILL",
+          "launch_to_live_ms": 111.02670599984776,
+          "peak_data_allocated_bytes_sampled": 23900160,
+          "peak_tmp_allocated_bytes_sampled": 0,
+          "peak_vm_hwm_kib": 453244,
+          "samples": 119
+        },
+        "raw_directory": "candidate-shared-host-3000000-r3",
+        "requested": 3000000,
+        "stopping_boundary": {
+          "begin": 9472,
+          "budget_s": 120,
+          "error_code": "busy",
+          "kind": "load_time_budget",
+          "request_sha256": "b54e2f7db3584e0771a82c99491c865718301ec0fdb1d46448ec9d11abe59e44",
+          "status": 429
+        },
+        "wall_s": 120.00925281199989
+      }
+    }
+  }
+}

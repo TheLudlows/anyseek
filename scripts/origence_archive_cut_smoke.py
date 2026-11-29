@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
 
 def main():
@@ -84,7 +85,8 @@ def main():
                 with Host(args.origence_binary, env, token, forbidden, []) as origence:
                     session = origence.request("/v1/session")["session_id"]
                     route = f"/v1/sessions/{session}/turns"
-                    origence.request(route, new_turn("base synthetic question", "base answer"))
+                    base_turn = new_turn("base synthetic question", "base answer")
+                    origence.request(route, base_turn)
                     group_path, tenant, _, base_reply = proxy.groups[-1]
                     headers = {"apikey": key, "X-AnySeek-Tenant": tenant}
                     collection = group_path.removesuffix("/group/replace")
@@ -179,6 +181,7 @@ def main():
             # Restore the same private partition identity into the isolated B Catalog.
             partition = saved_backend / source.relative_to(backend)
             partition.rename(root / "original-b-partition")
+            restore_start = time.perf_counter()
             if args.chain or args.automatic:
                 archive("restore-chain", base, partition, budget, cut, manifest)
             else:
@@ -187,6 +190,9 @@ def main():
                 proxy.upstream = upstream
                 replayed = expect(request(upstream, group_path, "POST", headers=headers, body=write_b), 200)
                 assert replayed == receipt_b
+                group = expect(request(upstream, collection + "/group?" + urlencode({"group_id": write_b["group_id"]}),
+                                       headers=headers), 200)
+                assert group["group_version"] == receipt_b["receipt"]["group_version"] == 1
                 for item in write_b["records"]:
                     record = expect(request(upstream, collection + "/doc/" + item["record_id"],
                                             headers=headers), 200)
@@ -196,9 +202,25 @@ def main():
                 assert actual["directory_sha256"] == expected["directory_sha256"]
                 assert actual["archived"] == expected["archived"]
                 with Host(args.origence_binary, restored_env, token, forbidden, []) as origence:
+                    listed = origence.request(route)["turns"]
+                    assert sorted(turn["turn_id"] for turn in listed) == sorted(
+                        [base_turn["turn_id"], members["turn_id"]]
+                    )
                     assert origence.request(target)["answer"] == ANSWER
+                    restore_ms = (time.perf_counter() - restore_start) * 1000
+                    before_withdrawal = len(proxy.groups)
+                    expect(request(origence.base, target, "DELETE", token), 200)
+                    expect(request(origence.base, target, token=token), 404)
+                    wait_for(lambda: any(row[3]["receipt"]["record_count"] == 0
+                                         for row in proxy.groups[before_withdrawal:]))
+                    for item in write_b["records"]:
+                        expect(request(upstream, collection + "/doc/" + item["record_id"],
+                                       headers=headers), 404)
             print(json.dumps({"base_seq": info["base_seq"], "restored_seq": cut,
-                              "withdrawn_seq": info["last_seq"], "directory_sha256": actual["directory_sha256"]}))
+                              "withdrawn_seq": info["last_seq"], "directory_sha256": actual["directory_sha256"],
+                              "automatic_archive": args.automatic, "segments": 2 if args.chain or args.automatic else 1,
+                              "missing_segment_and_wrong_base_rejected": args.chain or args.automatic,
+                              "list_read_and_withdraw_verified": True, "restore_and_verify_ms": restore_ms}))
 
 
 if __name__ == "__main__":
