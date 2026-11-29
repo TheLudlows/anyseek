@@ -16,6 +16,8 @@ results. Common execution code lives here:
   write-cost share it; workload generation, public-cursor checks and sampling
   remain in their experiment entry points. HTTP status is stored per thread.
   See [single-node acceptance](single-node/README.md) for #229.
+- [Four-channel recall](four-channel-recall/README.md) uses the Record transport
+  to measure relevance, paired route latency, and concurrent route-level resource costs.
 - `shared_http_engine.py`: the existing capacity/tokenizer engine abstraction,
   including cross-engine configuration. It has a different API and workload
   contract; it is not folded into the Record transport.

@@ -1,0 +1,155 @@
+{
+  "format": "anyseek-224-recall-v1",
+  "provenance": "Manually authored synthetic operational intents, passages, and relevance judgments. Fixed artificial vector geometry, calendar, and graph. No production or blind-label evidence.",
+  "cutoff": 10,
+  "cases": [
+    {
+      "id": "tls",
+      "term": "handshake",
+      "group": "runbook",
+      "intent": "Why did edge clients begin failing TLS immediately after rotation, and how do we recover?",
+      "docs": {
+        "guide": "For the edge handshake outage, restore the old intermediate CA in the trust bundle while clients are reloaded.",
+        "timeline": "At 09:10 failures began as the new certificate bundle reached old gateway clients. Reloads at 09:18 recovered those clients.",
+        "semantic": "Legacy edge clients still pin the retired signing chain. Keep both intermediate authorities during the transition.",
+        "linked": "Certificate rotation incident postmortem confirms the old trust bundle was deployed first and lists the rollback owner."
+      },
+      "qrels": {
+        "guide": 3,
+        "timeline": 2,
+        "semantic": 2,
+        "linked": 3
+      }
+    },
+    {
+      "id": "disk",
+      "term": "checkpoint",
+      "group": "incident",
+      "intent": "What consumed disk during the ingest outage, and where is the approved cleanup procedure?",
+      "docs": {
+        "guide": "The checkpoint reserve alarm indicates shadow output needs temporary free space. Reduce incoming writes and let the current job release it.",
+        "timeline": "Storage saturation began at 14:20 while the tenant data compaction job produced a second copy; ingest recovered after the temporary directory was reclaimed.",
+        "semantic": "A merge retains both input segments and new output until publication and old readers finish.",
+        "linked": "Incident action record approves temporary capacity and lists the operator checklist before reclaiming obsolete output."
+      },
+      "qrels": {
+        "guide": 2,
+        "timeline": 3,
+        "semantic": 1,
+        "linked": 3
+      }
+    },
+    {
+      "id": "queue",
+      "term": "backlog",
+      "group": "incident",
+      "intent": "What explains delayed search visibility after successful commits?",
+      "docs": {
+        "guide": "Check the indexing backlog with both published cursors and compare them to the durable-write cursor.",
+        "timeline": "At 17:02 write confirmations stayed healthy while both search cursors fell behind; workers caught up at 17:19.",
+        "semantic": "An acknowledgment from the asynchronous ingestion route proves persistence. Searchability follows when independent consumers publish.",
+        "linked": "The incident owner found the publication worker waiting on a saturated I/O queue and documented the recovery trigger."
+      },
+      "qrels": {
+        "guide": 2,
+        "timeline": 2,
+        "semantic": 3,
+        "linked": 3
+      }
+    },
+    {
+      "id": "cache",
+      "term": "eviction",
+      "group": "runbook",
+      "intent": "How do we confirm idle collection eviction and distinguish reopening from a query fault?",
+      "docs": {
+        "guide": "Inspect collection eviction and resident-handle counts, then compare the first request after idle to a warm second request.",
+        "timeline": "Monitoring recorded an idle collection being closed at 07:32; its first read reopened successfully without losing its committed sequence.",
+        "semantic": "A cold collection opens lazily from a persisted checkpoint. A healthy fast repeat identifies residency cost rather than missing data.",
+        "linked": "The handover note records the approved residency policy and a reproduction based on one inactive collection."
+      },
+      "qrels": {
+        "guide": 3,
+        "timeline": 2,
+        "semantic": 2,
+        "linked": 1
+      }
+    },
+    {
+      "id": "restore",
+      "term": "restore",
+      "group": "recovery",
+      "intent": "Which artifacts and checks prove a restored collection is usable at its selected committed cut?",
+      "docs": {
+        "guide": "Before accepting a restore, validate the directory manifest, read known IDs, and retry the original operations against the restored cut.",
+        "timeline": "The drill restored the new directory, checked the last included sequence, and verified that a later deletion was outside the selected window.",
+        "semantic": "A successful start alone cannot prove replay completeness. Verify versions, tombstones, and idempotent receipts against the frozen ground truth.",
+        "linked": "Recovery checklist binds backup generation, manifest hash, durable cut, and operator sign-off before promotion."
+      },
+      "qrels": {
+        "guide": 3,
+        "timeline": 2,
+        "semantic": 3,
+        "linked": 3
+      }
+    },
+    {
+      "id": "rotation",
+      "term": "credential",
+      "group": "runbook",
+      "intent": "How should the client team roll a collection credential and verify the old key was revoked?",
+      "docs": {
+        "guide": "Create a replacement credential for the same tenant grants, validate a known read, and then revoke the old key.",
+        "timeline": "At 20:00 readers switched to the new key; at 20:08 the old key correctly received authorization failures.",
+        "semantic": "Keep collection identity unchanged while updating authentication. Probe both allowed and disallowed scopes after the switch.",
+        "linked": "The approved access-change ticket lists the gateway owner, revocation evidence, and escalation deadline."
+      },
+      "qrels": {
+        "guide": 3,
+        "timeline": 2,
+        "semantic": 2,
+        "linked": 1
+      }
+    },
+    {
+      "id": "merge",
+      "term": "compaction",
+      "group": "incident",
+      "intent": "Which reader pins explain delayed disk reclamation following a successful merge?",
+      "docs": {
+        "guide": "After compaction, check for in-flight readers retaining the retired component set before expecting storage use to fall.",
+        "timeline": "The replacement layout published at 11:05; old files became reclaimable only when the last long reader completed at 11:18.",
+        "semantic": "Readers retain backing objects through result delivery. A topology swap can retire a segment without immediately removing its bytes.",
+        "linked": "Operator findings tie delayed reclamation to two long-lived snapshot readers and provide the incident evidence."
+      },
+      "qrels": {
+        "guide": 2,
+        "timeline": 3,
+        "semantic": 3,
+        "linked": 2
+      }
+    },
+    {
+      "id": "replay",
+      "term": "idempotent",
+      "group": "recovery",
+      "intent": "What can be safely retried after a response is lost between commit and delivery?",
+      "docs": {
+        "guide": "Keep the original operation identifier and semantic payload for an idempotent write retry. Reconcile its receipt before sending a replacement.",
+        "timeline": "A process restart dropped the response after a durable append; lookup returned the original sequence and no extra version appeared.",
+        "semantic": "The durable decision may precede acknowledgment. Reuse the same nonce, expected version, and document to obtain the stored receipt.",
+        "linked": "The recovery drill lists a response-loss case and its verified unchanged logical version after replay."
+      },
+      "qrels": {
+        "guide": 3,
+        "timeline": 3,
+        "semantic": 2,
+        "linked": 2
+      }
+    }
+  ],
+  "wrong_scope": [
+    "Training note for another tenant, excluded from the target cohort.",
+    "Archived drill for unrelated equipment. It provides no evidence for the requested system."
+  ]
+}
