@@ -229,6 +229,9 @@ Collection info 返回 `analysis`：版本化 format、完整配置 fingerprint�
 标为 unconfirmed。诊断不附带查询、向量、过滤值、正文或凭据。错误/取消路径可能没有
 查询诊断正文，调用方应保留缺口，不能补造进度。
 
+排查普通 Record 查询返回 429 时，可用 `RUST_LOG=anyseek::record::query=debug` 查看
+`record_query_busy` 中的请求 ID 和返回忙碌的阶段。外层准入等提前退出的请求可能没有这条日志。
+
 ## 查询与遍历
 
 文本选择 Lexical，单向量选择 Vector，文本加向量选择 Hybrid；`rrf` 提供加权融合和独立候选预算。空对象 `{}` 浏览活动记录，包括纯向量 collection；`length:0` 可仅统计词法/浏览结果。`count:false` 返回 `count_total:null`。默认返回 10 条，支持 offset、stored 字段投影、过滤和排序。查询字段投影只输出 schema 中 `store:true` 的字段；按 ID 读取和 iterator 可读取完整权威原始数据，并可显式投影。

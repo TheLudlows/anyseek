@@ -16,15 +16,13 @@ async fn prepare(p: &RecordPartition) -> (MergeSources, VectorIndexArc) {
         (inner.index.capture_merge(16384).await.unwrap().unwrap(), inner.state.try_clone().unwrap(),
             inner.config.clone(), inner.journal.root().to_owned())
     };
-    let target = root.join(format!("cache-{:032x}", rand::random::<u128>()));
-    let (candidate, _) = build_at_selected(&root, &target, &settings, &state, Some(&sources.keys)).await.unwrap();
-    candidate.read().await.segments[0].lexical.seal().await.unwrap();
+    let snapshot = cache_merge::Snapshot::capture(&state, &settings, &sources).unwrap();
+    let candidate = cache_merge::build_candidate(&root, &settings, &snapshot).await.unwrap();
     (sources, candidate)
 }
 async fn install(p: &RecordPartition, sources: &MergeSources, candidate: VectorIndexArc) {
     let mut inner = p.inner.lock().await;
-    let Inner { index, ordinals, locations, .. } = &mut *inner;
-    assert!(index.install_merge(sources, candidate, ordinals, locations, 100_000).await.unwrap());
+    assert!(inner.install_cache_merge(sources, candidate, 100_000).await.unwrap());
 }
 async fn entered(root: &Path, gate: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -61,6 +59,33 @@ async fn merge_install_discards_concurrent_updates_and_deletes() {
     let found = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
     assert_eq!(found.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["c", "d"]));
     assert_eq!(p.search("beta".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.len(), 1);
+}
+
+#[tokio::test]
+async fn readback_observes_physical_statistics_after_same_sequence_merge() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("records");
+    let p = seeded(&root).await;
+    update_delete(&p).await;
+    let (sources, candidate) = prepare(&p).await;
+    let before = p.statistics().await.unwrap();
+    let gate = ".test-blocking-readback-pause";
+    std::fs::write(root.join(gate), b"pause").unwrap();
+    let owner = p.clone();
+    let query = tokio::spawn(async move {
+        owner.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await
+    });
+    entered(&root, gate).await;
+    install(&p, &sources, candidate).await;
+    let after = p.statistics().await.unwrap();
+    assert_eq!(before.visible_seq, after.visible_seq);
+    assert!(after.physical_versions < before.physical_versions);
+    std::fs::remove_file(root.join(gate)).unwrap();
+    let result = query.await.unwrap().unwrap();
+    assert_eq!(result.visible_seq, after.visible_seq);
+    assert_eq!(result.statistics.physical_versions, after.physical_versions);
+    assert_eq!(result.hits.iter().map(|h| h.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+               BTreeSet::from(["c", "d"]));
 }
 
 #[tokio::test]

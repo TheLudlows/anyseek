@@ -652,7 +652,7 @@ impl RecordPartition {
         let mut inner=self.inner.lock().await;
         self.schedule_maintenance(&mut inner);
     }
-    fn schedule_maintenance(&self,inner:&mut Inner) {
+    pub(super) fn schedule_maintenance(&self,inner:&mut Inner) {
         crate::resources::lifecycle::automatic(|| self.schedule_maintenance_admitted(inner));
     }
     fn schedule_maintenance_admitted(&self,inner:&mut Inner) {

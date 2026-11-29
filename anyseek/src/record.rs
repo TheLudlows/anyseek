@@ -868,24 +868,12 @@ async fn build(
     Ok((view::RetrievalView::single(index, &ordinals),ordinals))
 }
 async fn build_at(path:&Path,cache:&Path,config:&RecordConfig,state:&State)->Result<(VectorIndexArc,Vec<String>),RecordError>{
-    build_at_selected(path,cache,config,state,None).await
-}
-async fn build_at_selected(path:&Path,cache:&Path,config:&RecordConfig,state:&State,selected:Option<&std::collections::BTreeSet<String>>)->Result<(VectorIndexArc,Vec<String>),RecordError>{
     let records = crate::resources::file_transaction(|| -> Result<_, RecordError> {
-    let mut records = Vec::new();
-    match selected {
-        Some(keys) => {
-            for id in keys {
-                if let Some(row) = state.records.find(id)?.filter(state_values::CurrentRow::live) {
-                    records.push(row.load(id)?);
-                }
-            }
-        }
-        None => state.records.scan(None, |id, row| {
+        let mut records = Vec::new();
+        state.records.scan(None, |id, row| {
             if row.live() { records.push(row.load(id)?); }
             Ok(true)
-        })?,
-    }
+        })?;
         Ok(records)
     }).await.map_err(|_| RecordError::Busy)??;
     build_records_at(path,cache,config,state.seq,records.iter().map(|record| &**record).collect()).await
@@ -925,21 +913,29 @@ async fn build_records_at(path:&Path,cache:&Path,config:&RecordConfig,sequence:u
         }
     }
 
-    let native = index.read().await.segments[0].lexical.clone();
-    for record in &records {
-        native.append(lexical::Identity { id:record.record_id.clone(),version:record.version,revision:sequence },record.document.as_ref().unwrap(),false).await?;
-        index.read().await.segments[0].vector
-            .write()
-            .await
-            .active
-            .as_mut()
-            .unwrap()
-            .append_identity(record.record_id.clone(), record.version, sequence,
-                crate::active::fingerprint(&temporal::indexed(record.document.as_ref().unwrap(), &record.temporal, record.ingested_at_ms)).map_err(storage)?);
-        index
-            .index_documents(vec![temporal::indexed(record.document.as_ref().unwrap(), &record.temporal, record.ingested_at_ms)])
-            .await
-            .map_err(storage)?;
+    let segment = index.read().await.segments[0].clone();
+    let native = &segment.lexical;
+    for batch in records.chunks(32) {
+        for record in batch {
+            native.append(lexical::Identity { id:record.record_id.clone(),version:record.version,revision:sequence },record.document.as_ref().unwrap(),false).await?;
+        }
+        // Both writers are private. Preserve their ordinal order, returning the
+        // vector I/O loan before any lexical worker can wait on its own permit.
+        let append_vectors = async {
+            let mut shard = segment.vector.write().await;
+            for record in batch {
+                let indexed = temporal::indexed(record.document.as_ref().unwrap(), &record.temporal, record.ingested_at_ms);
+                shard.active.as_mut().unwrap().append_identity(record.record_id.clone(), record.version, sequence,
+                    crate::active::fingerprint(&indexed).map_err(storage)?);
+                shard.append(indexed).await.map_err(storage)?;
+            }
+            Ok::<_, RecordError>(())
+        };
+        if let Some(scope) = crate::resources::Scope::current().filter(|scope| !scope.has_file_io_loan()) {
+            scope.journal_io().await.map_err(|_| RecordError::Busy)?.run_async(append_vectors).await?;
+        } else {
+            append_vectors.await?;
+        }
     }
     let finish_started=Instant::now();
     log::info!("record_build stage=inputs_appended records={}",records.len());
@@ -1080,8 +1076,7 @@ impl RecordPartition {
     /// Normal commits may leave an already validated complete read view usable.
     pub fn output_permit(&self) -> Result<DataOutputPermit, RecordError> {
         let state = self.output.read().map_err(|_| RecordError::RecoveryRequired)?;
-        if state.fenced { return Err(RecordError::RecoveryRequired); }
-        Ok(DataOutputPermit::new(self.output.clone(), state.revision))
+        Ok(DataOutputPermit::new(self.output.clone(), state.healthy_revision()?))
     }
     /// Create a Record partition whose accepted writes are committed to S3 + SQLite
     /// before local journal/index publication. The local journal remains a rebuildable
@@ -1653,16 +1648,21 @@ impl RecordPartition {
     }
     /// Retrieve independent cache observations, then revalidate current records.
     pub async fn query(&self, query: RecordQuery) -> Result<RecordSearch, RecordError> {
-        self.query_output(query, None).await
+        self.query_output(query, None, None).await
     }
-    pub(crate) async fn query_output(&self, query: RecordQuery, fields: Option<Vec<String>>) -> Result<RecordSearch, RecordError> {
-        let permit=self.admission.clone().try_acquire_owned().map_err(|_|RecordError::Busy)?;
+    pub(crate) async fn query_output(
+        &self, query: RecordQuery, fields: Option<Vec<String>>, request_id: Option<&str>,
+    ) -> Result<RecordSearch, RecordError> {
+        let permit = self.admission.clone().try_acquire_owned().map_err(|_| {
+            query::observe_busy(request_id, "partition_admission", RecordError::Busy)
+        })?;
+        let request_id = request_id
+            .filter(|_| log::log_enabled!(target: "anyseek::record::query", log::Level::Debug))
+            .map(str::to_owned);
         let partition=self.clone();
         crate::resources::spawn(async move {
             let _permit=permit;
-            let result=partition.query_independent(query, fields.as_deref()).await;
-            partition.kick_maintenance().await;
-            result
+            partition.query_independent(query, fields.as_deref(), request_id.as_deref()).await
         }).await.map_err(storage)?
     }
     /// Iterate active records by stable identity. Changing the logical position

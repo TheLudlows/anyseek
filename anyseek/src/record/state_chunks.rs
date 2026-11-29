@@ -512,17 +512,8 @@ impl Descriptor {
         let mut actual=PieceDigest::new();
         self.visit_pieces(root,pool,authority,false,None,|wire,_,bytes|{actual.value(&wire,bytes)?;Ok(0)})?;
         if actual.finish()!=expected.finish() { return Err(invalid("state piece order or content mismatch")); }
-        let mut count = 0;
-        self.record_rows()?.visit(root, &state.lineage, state.seq, &self.config, pool, |id, record| {
-            let expected = state.records.load(&id)?.ok_or_else(|| invalid("unexpected disk record"))?;
-            if checkpoint_codec::json_digest(&record)? != checkpoint_codec::json_digest(&expected)? {
-                return Err(invalid("disk record differs from its expected checkpoint"));
-            }
-            count += 1;
-            Ok(())
-        })?;
-        if count != state.records.len() { return Err(invalid("disk record missing from checkpoint")); }
-        Ok(())
+        self.record_rows()?.open(root, &state.lineage, state.seq, &self.config, pool, None, None)?
+            .verify_records(&state.records)
     }
     pub(super) fn record_rows(&self) -> Result<&state_rows::Descriptor, RecordError> {
         self.records.as_ref().ok_or_else(|| invalid("missing authenticated disk records"))

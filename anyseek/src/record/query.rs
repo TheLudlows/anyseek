@@ -77,9 +77,10 @@ impl PinnedCandidate {
     }
 
     fn read(&self, fields: Option<&[String]>, evaluation: u64) -> Result<Option<QueryRecord>, RecordError> {
-        self.qualified(evaluation)?.map(|row| {
-            let record = row.load(&self.candidate.identity.id)?;
-            QueryRecord::copy(&record, fields)
+        self.qualified(evaluation)?.map(|row| match row {
+            state_values::CurrentRow::Recent(record) => QueryRecord::copy(&record, fields),
+            state_values::CurrentRow::Sealed(row) => state_rows::decode(&self.candidate.identity.id, row,
+                |record| QueryRecord::copy(&record, fields)),
         }).transpose()
     }
 
@@ -95,7 +96,22 @@ impl PinnedCandidate {
     }
 }
 
-fn check_publication(inner: &mut Inner, group_revision: u64, indexes_failed: bool) -> Result<(), RecordError> {
+pub(super) fn observe_busy(request_id: Option<&str>, phase: &'static str, error: RecordError) -> RecordError {
+    if matches!(error, RecordError::Busy) && let Some(request_id) = request_id {
+        log::debug!("record_query_busy request_id={request_id} phase={phase}");
+    }
+    error
+}
+
+fn trace_readback(request_id: Option<&str>, path: &str, reason: &str) {
+    if let Some(request_id) = request_id {
+        log::debug!("record_query_readback request_id={request_id} path={path} reason={reason}");
+    }
+}
+
+fn check_publication(
+    inner: &mut Inner, group_revision: u64, indexes_failed: bool, request_id: Option<&str>, phase: &'static str,
+) -> Result<(), RecordError> {
     inner.observe_time()?;
     if !inner.healthy || indexes_failed {
         return Err(RecordError::RecoveryRequired);
@@ -103,10 +119,97 @@ fn check_publication(inner: &mut Inner, group_revision: u64, indexes_failed: boo
     // A group replacement cannot be observed as a subset of the old and new
     // membership. Independent updates can instead discard a changed candidate.
     if inner.state.group_publication_revision() != group_revision {
-        return Err(RecordError::Busy);
+        return Err(observe_busy(request_id, phase, RecordError::Busy));
     }
     Ok(())
 }
+// Pinned rows already passed identity, revision and fingerprint validation. A stable
+// publication and drained consumers prove those validations still apply after I/O.
+enum ReadbackCut {
+    Pinned { generation: u64, statistics: RecordStatistics },
+    Unavailable(&'static str),
+}
+
+enum Readback<'a> {
+    Locked(tokio::sync::MutexGuard<'a, Inner>),
+    Validated(RecordStatistics),
+}
+
+impl ReadbackCut {
+    fn capture(inner: &Inner, cursors: &index_consumers::Cursors) -> Result<Self, RecordError> {
+        use std::sync::atomic::Ordering::Acquire;
+        let cut = inner.state.seq;
+        if inner.state.records.live_ttl_count() != 0 { return Ok(Self::Unavailable("ttl")); }
+        if cursors.lexical.load(Acquire) != cut || cursors.vector.load(Acquire) != cut {
+            return Ok(Self::Unavailable("index_lag"));
+        }
+        let output = inner.output.read().map_err(|_| RecordError::RecoveryRequired)?;
+        if output.fenced || output.point_pending.is_some() || output.query_generation == u64::MAX {
+            return Ok(Self::Unavailable("pin_unavailable"));
+        }
+        Ok(Self::Pinned { generation: output.query_generation, statistics: inner.statistics()? })
+    }
+
+    async fn validate<'a>(
+        self, partition: &'a RecordPartition, group_revision: u64, output_revision: u64, request_id: Option<&str>,
+    ) -> Result<Readback<'a>, RecordError> {
+        // Wait at most once. Each receiver belongs to one group writer, so a stream
+        // of replacements cannot keep this request following new writers.
+        let mut waited = false;
+        let reason = loop {
+            let mut completion = {
+                let output = partition.output.read().map_err(|_| RecordError::RecoveryRequired)?;
+                if output.fenced {
+                    break if matches!(output.point_pending, Some(output::PendingPoint::Independent)) {
+                        "independent_pending"
+                    } else {
+                        "fenced"
+                    };
+                }
+                if output.revision != output_revision { break "output_revision"; }
+                match &output.point_pending {
+                    Some(output::PendingPoint::Group(completion)) if !waited => completion.clone(),
+                    Some(output::PendingPoint::Group(_)) => break "next_group",
+                    Some(output::PendingPoint::Independent) => break "independent_pending",
+                    None => {
+                        let point = output.point.as_ref().ok_or(RecordError::RecoveryRequired)?;
+                        if partition.indexes.error().is_some() { return Err(RecordError::RecoveryRequired); }
+                        if point.group_revision != group_revision {
+                            point.evaluation()?;
+                            trace_readback(request_id, "group_changed", if waited { "pending_group" } else { "published" });
+                            return Err(observe_busy(request_id, "group_after_readback", RecordError::Busy));
+                        }
+                        match self {
+                            Self::Pinned { generation, mut statistics } if generation == output.query_generation => {
+                                statistics.evaluation_time_ms = point.evaluation()?;
+                                trace_readback(request_id, "unchanged", if waited { "pending_group" } else { "published" });
+                                return Ok(Readback::Validated(statistics));
+                            }
+                            Self::Pinned { .. } => break "generation_changed",
+                            Self::Unavailable(reason) => break reason,
+                        }
+                    }
+                }
+            };
+            // Closing the channel only wakes the reader. Recheck the selected
+            // group, health, clock and generation under the output guard.
+            let _ = completion.changed().await;
+            waited = true;
+        };
+
+        let mut inner = partition.inner.lock().await;
+        let check = check_publication(&mut inner, group_revision, partition.indexes.error().is_some(), request_id, "group_after_readback");
+        let path = match &check {
+            Ok(()) => "locked_revalidate",
+            Err(RecordError::Busy) => "locked_group_changed",
+            Err(_) => "locked_error",
+        };
+        trace_readback(request_id, path, if waited { "pending_group" } else { reason });
+        check?;
+        Ok(Readback::Locked(inner))
+    }
+}
+
 impl Handle {
     pub async fn capture(index: &VectorIndexArc, length: usize) -> Result<Self, RecordError> {
         let root = index.read().await;
@@ -197,21 +300,26 @@ impl RecordPartition {
         &self,
         mut query: RecordQuery,
         output_fields: Option<&[String]>,
+        request_id: Option<&str>,
     ) -> Result<RecordSearch, RecordError> {
-        let (handle, evaluation, has_ttl, barrier, root, group_publication_revision) = {
+        let (handle, evaluation, has_ttl, output_revision, root, group_publication_revision) = {
             let mut inner = self.inner.lock().await;
+            // Retry deferred maintenance during capture so a validated result
+            // can leave the query worker without queuing for Inner again.
+            self.schedule_maintenance(&mut inner);
             inner.observe_time()?;
             if !inner.healthy || self.indexes.error().is_some()
             {
                 return Err(RecordError::RecoveryRequired);
             }
             validate(&query, &inner.config)?;
-            let handle = inner.index.capture_query(query.length).await?;
+            let handle = inner.index.capture_query(query.length).await
+                .map_err(|error| observe_busy(request_id, "capture", error))?;
             (
                 handle,
                 inner.evaluation_time_ms,
                 inner.state.records.live_ttl_count()>0,
-                self.output_permit()?,
+                self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()?,
                 inner.journal.root().to_owned(),
                 inner.state.group_publication_revision(),
             )
@@ -278,28 +386,30 @@ impl RecordPartition {
                 }
             })
         }).await.map_err(storage)??;
-        let mut result = result?;
+        let mut result = result.map_err(|error| observe_busy(request_id, "scoring", error))?;
         let candidates = handle
             .candidates(std::mem::take(&mut result.results))
             .await?;
         #[cfg(test)]
         pause(&root, ".test-query-candidates-pause").await?;
         let mut inner = self.inner.lock().await;
-        check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some())?;
+        check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some(), request_id, "group_after_scoring")?;
         let (cut, read_time) = (inner.state.seq, inner.evaluation_time_ms);
         let mut pinned = Vec::with_capacity(candidates.len());
         for (rank, candidate) in candidates.into_iter().enumerate() {
-            if let Some(candidate) = candidate.pin(rank, &inner).await? {
+            if let Some(candidate) = candidate.pin(rank, &inner).await
+                .map_err(|error| observe_busy(request_id, "candidate_pin", error))? {
                 pinned.push(candidate);
             }
         }
-        let records = if pinned.is_empty() {
-            Vec::new()
+        let (records, publication) = if pinned.is_empty() {
+            (Vec::new(), Readback::Locked(inner))
         } else {
             let fields = output_fields.map(<[String]>::to_vec);
             let owner = self.clone();
             #[cfg(test)]
             let read_root = root.clone();
+            let witness = ReadbackCut::capture(&inner, &self.indexes)?;
             drop(inner);
             let records = crate::resources::spawn_blocking(move || {
                 let _owner = owner;
@@ -313,15 +423,15 @@ impl RecordPartition {
                 }
                 Ok::<_, RecordError>(records)
             }).await.map_err(storage)?;
-            inner = self.inner.lock().await;
-            check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some())?;
-            records?
+            let publication = witness.validate(self, group_publication_revision, output_revision, request_id).await?;
+            (records.map_err(|error| observe_busy(request_id, "readback", error))?, publication)
         };
         let mut hits = Vec::with_capacity(records.len());
         for (PinnedCandidate { rank, candidate, source }, record) in records {
-            if !temporal::visible(&record, inner.evaluation_time_ms)
-                || (inner.state.seq != cut && !source.still_selected(&inner.state.records, &candidate.identity.id)?)
-                || !candidate.is_current(&inner).await?
+            if let Readback::Locked(inner) = &publication
+                && (!temporal::visible(&record, inner.evaluation_time_ms)
+                    || (inner.state.seq != cut && !source.still_selected(&inner.state.records, &candidate.identity.id)?)
+                    || !candidate.is_current(inner).await?)
             {
                 continue;
             }
@@ -349,14 +459,22 @@ impl RecordPartition {
                 score: candidate.hit.score,
             });
         }
-        barrier.deliver(|| ())?;
+        let statistics = match publication {
+            Readback::Validated(statistics) => statistics,
+            Readback::Locked(inner) => {
+                if self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()? != output_revision {
+                    return Err(RecordError::RecoveryRequired);
+                }
+                inner.statistics()?
+            }
+        };
         Ok(RecordSearch {
-            evaluation_time_ms: inner.evaluation_time_ms,
+            evaluation_time_ms: statistics.evaluation_time_ms,
             count_total: result.result_count_total,
             query_terms: result.query_terms,
-            visible_seq: inner.state.seq,
+            visible_seq: statistics.visible_seq,
             hits,
-            statistics: inner.statistics()?,
+            statistics,
         })
     }
 }
@@ -413,20 +531,72 @@ mod tests {
         .await
         .unwrap();
     }
+    fn replacement(nonce: &str, version: u64, ids: &[&str], body: &str) -> GroupReplace {
+        GroupReplace {
+            operation_id: OperationId::new(nonce.into()),
+            group_id: "group".into(),
+            expected_group_version: version,
+            records: ids.iter().map(|id| GroupRecord {
+                record_id: (*id).into(),
+                document: write("unused", id, body, ExpectedVersion::Any).document.unwrap(),
+                temporal: None,
+            }).collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn readback_waits_for_group_outcome_without_joining_partition_queue() {
+        use std::time::Duration;
+        for fail in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("records");
+            let p = RecordPartition::create(&root, config()).await.unwrap();
+            p.replace_group(replacement("old", 0, &["a"], "old")).await.unwrap();
+            let (cut, group, revision) = {
+                let inner = p.inner.lock().await;
+                (ReadbackCut::capture(&inner, &p.indexes).unwrap(),
+                 inner.state.group_publication_revision(), p.output.read().unwrap().revision)
+            };
+            let gate = root.join(".test-lexical-consumer-pause");
+            std::fs::write(&gate, b"pause").unwrap();
+            if fail { std::fs::write(root.join(".test-lexical-consumer-fail"), b"fail").unwrap(); }
+            let owner = p.clone();
+            let writer = tokio::spawn(async move {
+                owner.replace_group(replacement("new", 1, &["b"], "new")).await
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !root.join(".test-lexical-consumer-started").exists() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+
+            // Queue another owner ahead of the reader while the real group is unpublished.
+            let other = p.inner.lock();
+            tokio::pin!(other);
+            assert!(futures::poll!(&mut other).is_pending());
+            let validation = cut.validate(&p, group, revision, None);
+            tokio::pin!(validation);
+            assert!(futures::poll!(&mut validation).is_pending());
+            std::fs::remove_file(gate).unwrap();
+            let guard = tokio::time::timeout(Duration::from_secs(5), other).await.unwrap();
+            if fail {
+                drop(guard);
+                let result = tokio::time::timeout(Duration::from_secs(5), validation).await.unwrap();
+                assert!(matches!(result, Err(RecordError::RecoveryRequired)));
+                assert!(writer.await.unwrap().is_err());
+            } else {
+                let result = tokio::time::timeout(Duration::from_secs(5), validation).await
+                    .expect("completed group must be visible while the partition guard is held");
+                assert!(matches!(result, Err(RecordError::Busy)));
+                drop(guard);
+                writer.await.unwrap().unwrap();
+            }
+            p.finish_service_shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn group_replacement_rejects_overlapping_queries_but_keeps_complete_results() {
-        fn replacement(nonce: &str, version: u64, ids: &[&str], body: &str) -> GroupReplace {
-            GroupReplace {
-                operation_id: OperationId::new(nonce.into()),
-                group_id: "group".into(),
-                expected_group_version: version,
-                records: ids.iter().map(|id| GroupRecord {
-                    record_id: (*id).into(),
-                    document: write("unused", id, body, ExpectedVersion::Any).document.unwrap(),
-                    temporal: None,
-                }).collect(),
-            }
-        }
         fn ids(result: &RecordSearch) -> BTreeSet<String> {
             result.hits.iter().map(|hit| hit.record.record_id.clone()).collect()
         }
@@ -559,7 +729,7 @@ mod tests {
         let query = || RecordQuery { temporal:None, text:"alpha".into(), vector:None,
             mode:SearchMode::Lexical, query_type:QueryType::Union, offset:0, length:10,
             result_type:ResultType::TopkCount, fields:vec![], filters:vec![], sort:vec![] };
-        let projected = scope.clone().run(p.query_output(query(), Some(vec!["body".into()]))).await.unwrap();
+        let projected = scope.clone().run(p.query_output(query(), Some(vec!["body".into()]), None)).await.unwrap();
         assert_eq!(projected.count_total, 1);
         assert_eq!(projected.hits[0].record.document.as_ref().unwrap().len(), 1);
         assert_eq!(projected.hits[0].record.document.as_ref().unwrap()["body"], "alpha");
@@ -801,6 +971,39 @@ mod tests {
         assert_eq!(result.hits.len(), 2);
     }
     #[tokio::test]
+    async fn unchanged_readback_finishes_while_partition_guard_is_held() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("records");
+        let p = RecordPartition::create(&root, config()).await.unwrap();
+        p.write(write("a", "a", "alpha", ExpectedVersion::Absent)).await.unwrap();
+        p.compact_journal().await.unwrap();
+        let gate = ".test-blocking-readback-pause";
+        std::fs::write(root.join(gate), b"pause").unwrap();
+        let owner = p.clone();
+        let query = tokio::spawn(async move {
+            owner.query(RecordQuery {
+                temporal: None, text: "alpha".into(), vector: None, mode: SearchMode::Lexical,
+                query_type: QueryType::Union, offset: 0, length: 10, result_type: ResultType::TopkCount,
+                fields: vec![], filters: vec![], sort: vec![],
+            }).await
+        });
+        entered(&root, gate).await;
+        let guard = p.inner.lock().await;
+        let mut expected = guard.statistics().unwrap();
+        std::fs::remove_file(root.join(gate)).unwrap();
+        let found = tokio::time::timeout(std::time::Duration::from_secs(3), query)
+            .await.expect("query could not return a validated result while Inner was held").unwrap().unwrap();
+        assert!(found.evaluation_time_ms >= expected.evaluation_time_ms);
+        expected.evaluation_time_ms = found.evaluation_time_ms;
+        assert_eq!(found.statistics, expected);
+        assert_eq!(found.visible_seq, 1);
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].record.record_id, "a");
+        drop(guard);
+        p.finish_service_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
@@ -886,7 +1089,7 @@ async fn blocking_scoring_keeps_single_thread_timer_and_small_task_responsive() 
             text: "alpha".into(), vector: None, query_type: QueryType::Intersection,
             mode: SearchMode::Lexical, offset: 0, length: 10, result_type: ResultType::TopkCount,
             fields: vec![], filters: vec![], sort: vec![], temporal: None,
-        }, None).await
+        }, None, None).await
     }) };
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !root.join(".test-blocking-scoring-pause-entered").exists() { tokio::task::yield_now().await; }

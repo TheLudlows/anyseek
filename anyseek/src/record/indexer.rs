@@ -284,14 +284,18 @@ impl RecordPartition {
                     (source, snapshot)
                 };
                 let source=if mode==JobMode::Compact {source}else{None};
+                let encoded = {
+                    let _phase = maintenance::Phase::new("state_measure_and_digest", snapshot.seq);
+                    checkpoint_codec::StateEncoding::capture(&snapshot).await?
+                };
                 let reference = match mode {
                     JobMode::Compact => {
                         let source=source.as_ref().ok_or(RecordError::RecoveryRequired)?;
-                        anchor::Reference::prepare_captured(&root,&config,&snapshot,prior,source.anchor(),source.frames(),native.as_ref()).await?
+                        anchor::Reference::prepare_captured(&root,&config,&encoded,prior,source.anchor(),source.frames(),native.as_ref()).await?
                     }
-                    JobMode::EventTime(limits) => anchor::Reference::prepare_event_time(&root,&config,&snapshot,prior,limits).await?,
-                    JobMode::Entity => anchor::Reference::prepare_entity(&root,&config,&snapshot,prior).await?,
-                    _ => anchor::Reference::prepare(&root,&config,&snapshot,prior,None,None,true,None).await?,
+                    JobMode::EventTime(limits) => anchor::Reference::prepare_event_time(&root,&config,&encoded,prior,limits).await?,
+                    JobMode::Entity => anchor::Reference::prepare_entity(&root,&config,&encoded,prior).await?,
+                    _ => anchor::Reference::prepare_rebuild(&root,&config,&encoded,prior).await?,
                 };
                 drop(source);
                 drop(native);
@@ -299,10 +303,10 @@ impl RecordPartition {
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-prepared").exists() {
                     return Err(storage("injected candidate rejection before certificate"));
                 }
-                // The pinned cut already owns complete history. Verify the
-                // authenticated package against it and transfer that same owner
-                // into the candidate instead of decoding a duplicate State.
-                let loaded = reference.load_captured(&root, config.clone(), snapshot, remote.is_none()).await?;
+                // Preparation and authentication use the same immutable cut.
+                // The borrow keeps its encoding valid through both phases.
+                let loaded = reference.load_verified_encoded(&root, &config, &encoded, remote.is_none()).await?
+                    .into_loaded(config.clone(), snapshot);
                 #[cfg(test)]
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-loaded").exists() {
                     return Err(storage("injected loaded candidate rejection before certificate"));
@@ -364,7 +368,17 @@ impl RecordPartition {
                         for bytes in raw {context.replay_private(serde_json::from_slice(&bytes).map_err(storage)?).await?;}
                         if replayed {context.index.flush_replayed_native().await?;}
                         intent.apply(&mut expected,&config)?;
-                        state_proof::verify(&config,&expected,&candidate.state)?;
+                        #[cfg(test)]
+                        anchor::pause_file_io_for_test(&root,"candidate-proof").await?;
+                        if started.elapsed() >= timeout { return Err(RecordError::Busy); }
+                        // The proof can scan sealed records and receipts. Keep its file
+                        // reads under one background permit before taking the writer lock.
+                        let scope = crate::resources::io_scope(crate::resources::Lane::Background);
+                        let proof_io = scope.journal_io().await.map_err(|_| RecordError::Busy)?;
+                        if started.elapsed() >= timeout { return Err(RecordError::Busy); }
+                        proof_io.run_blocking(|| {
+                            state_proof::verify(&config, &expected, &candidate.state)
+                        })?;
                     }
                     history::validate_state(&candidate.state)?;
                     consumed=entry_count;
@@ -686,7 +700,7 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn private_anchor_file_phases_wait_for_live_background_io() {
-      for stage in ["image","proof","load"] {
+      for stage in ["image","proof","load","candidate-proof"] {
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");
         let scope=Arc::new(crate::resources::Governor::default())
             .admit("private-image-io".into(),crate::resources::Lane::Background,0).unwrap();

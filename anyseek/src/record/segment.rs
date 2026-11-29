@@ -170,8 +170,13 @@ pub(super) fn files(root:&Path,budget:u64)->Result<Inventory,RecordError> {
     Ok(Inventory(Arc::new(InventoryOwner{values:result,_lease:lease})))
 }
 pub(super) fn write_json(path:&Path,value:&impl Serialize)->Result<(),RecordError>{
-    let mut file=crate::storage::build_budget::OpenOptions::new().write(true).create_new(true).open(path).map_err(storage)?;
-    serde_json::to_writer(&mut file,value).map_err(storage)?;file.flush().map_err(storage)?;file.sync_all().map_err(storage)
+    const BUFFER_BYTES: usize = 8192;
+    let _memory = crate::storage::build_budget::reserve_memory(BUFFER_BYTES as u64).map_err(memory_error)?;
+    let file = crate::storage::build_budget::OpenOptions::new().write(true).create_new(true).open(path).map_err(storage)?;
+    let mut writer = std::io::BufWriter::with_capacity(BUFFER_BYTES, file);
+    serde_json::to_writer(&mut writer, value).map_err(storage)?;
+    writer.flush().map_err(storage)?;
+    writer.get_ref().sync_all().map_err(storage)
 }
 pub(super) fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>,RecordError>{
     let file=std::fs::File::open(path).map_err(storage)?;

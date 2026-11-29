@@ -203,6 +203,16 @@ impl JournalIo {
     pub(crate) fn run<T>(self, work: impl FnOnce() -> T) -> T {
         JOURNAL_IO.sync_scope(self.scope.clone(), work)
     }
+    /// A checkpoint may scan an entire sealed collection synchronously.
+    /// Let a multithreaded runtime continue polling foreground requests while
+    /// this worker retains the file permit and the borrowed checkpoint state.
+    pub(crate) fn run_blocking<T>(self, work: impl FnOnce() -> T) -> T {
+        if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            tokio::task::block_in_place(|| self.run(work))
+        } else {
+            self.run(work)
+        }
+    }
     /// Keep ownership through a serial file-only async transaction. Do not
     /// enter native/S3 operations that independently acquire the same permit.
     /// Children spawned by the transaction deliberately do not inherit its loan.

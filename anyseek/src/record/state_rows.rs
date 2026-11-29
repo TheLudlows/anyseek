@@ -285,6 +285,29 @@ impl Descriptor {
 }
 
 impl Base {
+    pub(super) fn verify_records(&self, records: &state_values::Records) -> Result<(), RecordError> {
+        if self.count != records.len() as u64 { return Err(storage("disk record count mismatch")); }
+        let mut sealed = self.checkpoint.sealed_cursor(None).map_err(read_error)?;
+        let mut seen = 0u64;
+        records.scan(None, |id, expected| {
+            let (disk_id, row) = sealed.next().map_err(read_error)?
+                .ok_or_else(|| storage("disk record missing from checkpoint"))?;
+            if disk_id.as_str() != id { return Err(storage("disk record identity mismatch")); }
+            decode(id, row, |record| {
+                if checkpoint_codec::json_digest(&record)? != checkpoint_codec::json_digest(&expected.load(id)?)? {
+                    return Err(storage("disk record differs from its expected checkpoint"));
+                }
+                Ok(())
+            })?;
+            seen += 1;
+            Ok(true)
+        })?;
+        if seen != self.count || sealed.next().map_err(read_error)?.is_some() {
+            return Err(storage("disk record count mismatch"));
+        }
+        Ok(())
+    }
+
     pub(super) fn visit(
         &self,
         mut accept: impl FnMut(&str, Located<'_>) -> Result<(), RecordError>,
