@@ -37,6 +37,32 @@ fn input(config:&RecordConfig) -> Input {
     Input::vector(config, lexical::Identity {id:"row".into(),version:1,revision:1},0,
         &serde_json::from_value(serde_json::json!({"vector":[2.0,0.0],"number":42})).unwrap()).unwrap()
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn hybrid_metadata_blocks_keep_resident_data_under_random_reads() {
+    let (_root, index, config, engine, _scope) = fixture().await;
+    engine.append(input(&config), &Arc::new(Cursors::default())).await.unwrap();
+    let component = index.read().await.segments[0].vector.clone();
+    let mut shard = component.write().await;
+    // The file already has zero-filled capacity. Expose a sparse prefix spanning
+    // more than the cache so the two addresses compete for the same cache slot.
+    let far = (512_usize * 1024).div_ceil(shard.facets_size_sum);
+    shard.indexed_doc_count = far + 1;
+    let field = &shard.facets[shard.facets_map["number"]];
+    let mut reader = crate::component::FacetReader::batched(&shard, true);
+    let work = Arc::new(crate::search::QueryWork::new(
+        1024, 3, 24 * 1024, tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+    ));
+    work.with_reads(|| {
+        for _ in 0..32 {
+            let present = reader.read(0, field.offset, &field.field_type).unwrap();
+            assert_eq!(crate::utils::read_i64(&present, 0), 42);
+            assert_eq!(present[8], 1);
+            assert_eq!(reader.read(far, field.offset, &field.field_type).unwrap(), [0; 9]);
+        }
+    });
+}
+
 #[tokio::test(flavor="current_thread")]
 async fn vector_io_waits_before_identity_and_metadata_growth() {
     let (_root,index,config,engine,scope) = fixture().await;
@@ -134,7 +160,7 @@ async fn truncated_component_reads_fail_without_returning_partial_hits() {
     drop(root);
     let score = |filters| component.search_vector_segment(
         Some((crate::vector::Embedding::F32(vec![1.0, 0.0]), 0.0, 0.0, 0, 0)),
-        2, true, None, AnnMode::All, Vec::new(), filters, None, None,
+        2, true, None, AnnMode::All, Vec::new(), filters, None, None, None,
     );
     let filter: crate::search::FacetFilter = serde_json::from_value(serde_json::json!({
         "Int": {"field":"number", "filter":{"start":42, "end":43}}

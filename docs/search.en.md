@@ -89,6 +89,8 @@ HTTP accepts `rrf` only when a nonempty textual query also supplies query_vector
 }
 ```
 
+Ordinary Hybrid queries with facet filters use bounded, query-local metadata block reads. The lexical lane reuses filter decisions from rows the vector lane visited and evaluates any remaining lexical candidates against their current component view. Each lane still applies its own candidate selection and ranking rules.
+
 Vector dimensions must match the collection. The example illustrates format and is not a measured recommendation. Rust validates default and custom settings through the same `SearchMode::Hybrid { similarity_threshold, ann_mode, rrf }`.
 
 A hit's fused score is the sum of `weight / (constant + rank)` across participating lanes, with rank **starting at 0**. Each lane orders by descending raw score and ascending stable Record ID. An absent lane contributes zero, and final ties also sort by ascending stable ID. The zero-based constant=5 is equivalent to one-based constant=4. To compare to the common one-based constant=60, use 61 here. The UI displays ranks starting at 1 without changing the computation.

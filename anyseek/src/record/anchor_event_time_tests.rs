@@ -414,6 +414,7 @@ async fn metered_ann_binds_read_budget_and_refuses_count_only() {
                         vec![],
                         &mut counts,
                         work,
+                        None,
                     )
                     .await;
                     (result, counts)
@@ -2056,6 +2057,7 @@ async fn event_time_vector_meters_filter_width_and_fusion_before_delivery() {
             vec![],
             &mut Vec::new(),
             Some(work.clone()),
+            None,
         )
         .await
         .unwrap();

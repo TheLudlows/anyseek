@@ -410,6 +410,22 @@ async fn filtered_quantization_metrics_and_cluster_limits() {
                     }
                 }
             }
+            if metric == VectorSimilarity::Cosine && precision == Precision::F32 && quantization == Quantization::None {
+                // Metadata decisions from ANN cover only the rows it visited.
+                // A matching row with no vector must still enter through lexical recall.
+                let mut lexical_only = doc(24);
+                lexical_only.remove("vector");
+                records::insert(&index, vec![lexical_only]).await.unwrap();
+                let result = query(&index, "Hybrid", predicate, 30, json!({"Nprobe":1})).await;
+                let mut actual = labels(&result).await;
+                actual.sort_unstable();
+                assert_eq!(actual, (16..=24).collect::<Vec<_>>());
+                let hit = result.hits.iter().find(|hit| {
+                    hit.record.document.as_ref().unwrap()["label"] == 24
+                }).unwrap();
+                assert_eq!(hit.channels.len(), 1);
+                assert_eq!(hit.channels[0].channel, "lexical");
+            }
             records::clear(&index).await;
             let mut replacement = doc(1);
             replacement.insert(

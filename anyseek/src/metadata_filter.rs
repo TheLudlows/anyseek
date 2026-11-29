@@ -254,6 +254,46 @@ pub(crate) fn is_facet_filter(
     Ok(false)
 }
 
+/// Request-local decisions for one component's append-only metadata prefix.
+/// An unseen row or a row appended between the two passes is evaluated against
+/// the caller's current guarded view. Membership and ranking remain independent.
+pub(crate) struct FacetMatches {
+    states: Vec<u8>,
+    _memory: crate::resources::MemoryReservation,
+}
+
+impl FacetMatches {
+    pub(crate) fn new(rows: usize) -> Option<Self> {
+        // Two bits per row, bounded even for components with many levels.
+        let bytes = rows.div_ceil(4).min(64 * 1024);
+        let memory = crate::record::build_budget::admit_memory(
+            bytes as u64, crate::resources::Scope::current().as_ref(),
+        ).ok()?;
+        Some(Self { states: vec![0; bytes], _memory: memory })
+    }
+
+    pub(crate) fn rejects(
+        matches: Option<&mut Self>,
+        reader: &mut FacetReader<'_>,
+        fields: &[FacetField],
+        filters: &[FilterSparse],
+        ordinal: usize,
+    ) -> Result<bool, RecordError> {
+        let Some(byte) = matches.and_then(|matches| matches.states.get_mut(ordinal / 4)) else {
+            return is_facet_filter(reader, fields, filters, ordinal);
+        };
+        let shift = ordinal % 4 * 2;
+        match (*byte >> shift) & 3 {
+            0 => {
+                let rejected = is_facet_filter(reader, fields, filters, ordinal)?;
+                *byte |= (1 + u8::from(rejected)) << shift;
+                Ok(rejected)
+            }
+            state => Ok(state == 2),
+        }
+    }
+}
+
 /// Resolve string predicates while the dictionaries belong to the selected
 /// cut. Scoring only needs the resulting IDs and the same metadata row prefix.
 pub(crate) struct PinnedFacets {

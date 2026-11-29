@@ -89,6 +89,8 @@ HTTP 仅允许在非空文本查询同时携带 query_vector 时设置 `rrf`：
 }
 ```
 
+带 facet 过滤的普通混排查询在单次请求内使用有界的元数据块读取。全文通道复用向量通道已访问行的过滤结果，其余全文候选按当前组件视图判断。两路各自应用候选筛选和排名规则。
+
 向量维度必须匹配集合；示例用于说明格式，不是经过测量的推荐参数。内部 Rust 使用统一的 `SearchMode::Hybrid { similarity_threshold, ann_mode, rrf }` 校验默认与自定义设置。
 
 每条结果的融合分是各参与通道 `weight / (constant + rank)` 之和，rank **从 0 开始**。每路按原始分数降序、稳定 Record ID 升序排名，缺席通道贡献为零，最终同分也按稳定 ID 升序。此处 constant=5 等价于一基 rank 的 constant=4；若比较常见的一基 constant=60，应在此使用 61。UI 将名次从 1 展示，不改变计算。
