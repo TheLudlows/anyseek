@@ -863,12 +863,12 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 while !pause.with_extension("started").exists(){tokio::task::yield_now().await;}
             }).await.unwrap();
-            let held=scope.journal_io().await.unwrap();
+            let held = crate::resources::saturate_io_for_test(&scope).await;
             std::fs::remove_file(pause).unwrap();
             let backup=p.create_s3_backup("wait-io",100,1024*1024);
             tokio::pin!(backup);
             assert!(tokio::time::timeout(std::time::Duration::from_millis(30),&mut backup).await.is_err(),
-                "backup waits for its materializer instead of competing for the occupied I/O slot");
+                "backup must wait for its materializer while the shared I/O pool is full");
             drop(held);
             let (json,seq,_)=tokio::time::timeout(std::time::Duration::from_secs(10),&mut backup).await.unwrap().unwrap();
             assert_eq!(seq,receipt.seq);
