@@ -1,4 +1,4 @@
-"""Snapshot, SIGKILL/reopen and future PITR cut fixtures for the single-node workload."""
+"""Snapshot, SIGKILL/reopen and cut fixtures for the single-node workload."""
 import re
 import shutil
 import time
@@ -16,6 +16,7 @@ from measure import (
     output_json,
     path_for,
     replace_group,
+    require,
     service,
 )
 
@@ -24,10 +25,22 @@ PATH = path_for(COLLECTION)
 SNAPSHOT_LIMIT = 1024**3
 ARCHIVE_ID = re.compile(r"[0-9a-f]{64}")
 PREFLIGHT = re.compile(r"service snapshot preflight payload_bytes=(\d+) limit_bytes=(\d+)")
+CONTROL_RETRY_SECONDS = 300
 
 
 def utc():
     return datetime.now(UTC).isoformat()
+
+
+def service_control(evidence, server, phase, operation, path, body):
+    started = time.perf_counter()
+    while True:
+        reply, row = evidence.call(server, phase, operation, "POST", path, body, detail=True)
+        elapsed = time.perf_counter() - started
+        retryable = (row["status"], row["error_code"]) in {(429, "busy"), (503, "outcome_unknown")}
+        if not retryable or elapsed >= CONTROL_RETRY_SECONDS:
+            return reply, row, elapsed * 1000
+        time.sleep(.1)
 
 
 def copy_verified(source, destination):
@@ -85,6 +98,14 @@ def ordinary_receipt(evidence, server, phase, command, expected):
         raise RuntimeError(f"receipt changed: {reply}")
 
 
+def verify_loaded_points(evidence, server, phase):
+    for collection in ("hot", "cold"):
+        value = api(evidence, server, phase, f"verify_{collection}_point", "GET",
+                    path_for(collection) + "/doc/r000000000", detail=True)
+        if value["document"] != document(0) or value["version"] != 1:
+            raise RuntimeError(f"{collection} collection was not recovered")
+
+
 def verify(evidence, server, phase, fixture, cut):
     a = fixture["commands"]["A"]
     b = fixture["commands"]["B"]
@@ -133,8 +154,8 @@ def make_backup(evidence, server, backup_root, epoch, report):
                           "c_witness_receipt_absent": True, "b_retry_returns_original": True},
     }
     backup_request = {"operation_id": oid(epoch, "service-backup-A")}
-    reply, row = evidence.call(server, phase, "service_backup_A", "POST",
-                               f"{API}/service-backups", backup_request, detail=True)
+    reply, row, elapsed = service_control(evidence, server, phase, "service_backup_A",
+                                          f"{API}/service-backups", backup_request)
     log_lines = (evidence.out / "load_and_measure.log").read_text(encoding="utf-8", errors="replace")
     estimates = PREFLIGHT.findall(log_lines)
     estimate, limit = (map(int, estimates[-1]) if estimates else (None, SNAPSHOT_LIMIT))
@@ -142,7 +163,7 @@ def make_backup(evidence, server, backup_root, epoch, report):
         "status": "published" if row["success"] else "refused_or_indeterminate",
         "preflight_payload_bytes": estimate, "preflight_limit_bytes": limit,
         "preflight_bytes_source": "server debug log" if estimates else "not exposed by this binary",
-        "http_status": row["status"], "response": reply, "duration_ms": row["http_ms"],
+        "http_status": row["status"], "response": reply, "duration_ms": elapsed,
         "backup_request": backup_request,
     }
     if row["success"]:
@@ -163,19 +184,17 @@ def make_backup(evidence, server, backup_root, epoch, report):
     fixture["receipts"]["C_witness"] = result["results"][0]["receipt"]
     fixture["timestamps_utc"]["C_observed"] = utc()
     verify(evidence, server, "live_C", fixture, "C")
-    fixture["restore_status"] = "prepared_only"
-    fixture["archive_window"] = None
-    fixture["restore_to_seq_api"] = None
-    fixture["pending"] = ["archive continuity and explicit cut selection", "Origence B paired manifest"]
+    fixture["restore_status"] = "checked_separately"
+    fixture["archive_cut_runner"] = "scripts/origence_archive_cut_smoke.py --automatic"
     output_json(evidence.out / "pitr-fixture.json", fixture)
     return fixture
 
 
-def probe_corrupt_archive(args, evidence, report, cpus, archive, backup_root, epoch, fixture):
+def probe_corrupt_archive(binary, evidence, report, cpus, archive, backup_root, epoch, fixture):
     parent = evidence.out / "damaged-restore"
     parent.mkdir()
     control = parent / "control"
-    with service(args.binary, control, evidence.out, "damaged_archive", cpus, evidence, report) as (server, _):
+    with service(binary, control, evidence.out, "damaged_archive", cpus, evidence, report) as (server, _):
         copied = control / archive
         copy_verified(backup_root / archive, copied)
         payload = next(iter(sorted(copied.rglob("payload-*"))))
@@ -187,13 +206,13 @@ def probe_corrupt_archive(args, evidence, report, cpus, archive, backup_root, ep
                 raise RuntimeError("archive witness has no payload bytes")
             stream.seek(0)
             stream.write(bytes([original[0] ^ 1]))
-        reply, attempt = evidence.call(
-            server, "damaged_archive", "restore_corrupt_copy", "POST", f"{API}/service-restores",
+        reply, attempt, _ = service_control(
+            evidence, server, "damaged_archive", "restore_corrupt_copy", f"{API}/service-restores",
             {"operation_id": oid(epoch, "restore-corrupt-A"), "backup_id": fixture["backup_id"]},
-            detail=True,
         )
-        if attempt["success"] or list(parent.glob("restored-service-*")):
-            raise RuntimeError(f"damaged archive activated a restore: {reply}")
+        if (attempt["status"] != 503 or reply.get("code") not in {"storage_error", "recovery_required"}
+                or list(parent.glob("restored-service-*"))):
+            raise RuntimeError(f"damaged archive did not fail closed: {reply}")
         if file_digest(backup_root / archive / relative) != expected:
             raise RuntimeError("golden archive was unexpectedly changed")
         report["damaged_archive"] = {
@@ -207,21 +226,18 @@ def recover(args, evidence, report, cpus, live, backup_root, epoch, fixture):
     with service(args.binary, live, evidence.out, "same_version_reopen", cpus, evidence, report) as (server, _):
         verify(evidence, server, "reopen_C", fixture, "C")
         # Avoid substituting a healthy catalog listener for validated data readiness.
-        value = api(evidence, server, "reopen_C", "verify_hot_point", "GET",
-                    path_for("hot") + "/doc/r000000000", detail=True)
-        if value["document"] != document(0) or value["version"] != 1:
-            raise RuntimeError("hot collection was not recovered")
-        cold = api(evidence, server, "reopen_C", "untouched_collection_first_point", "GET",
-                   path_for("cold") + "/doc/r000000000", detail=True)
-        if cold["document"] != document(0) or cold["version"] != 1:
-            raise RuntimeError("untouched collection was not recovered")
+        verify_loaded_points(evidence, server, "reopen_C")
         report["same_version_reopen"] = {"status": "verified", "verified_at": "C", "launch_to_verified_ms": (
             time.perf_counter() - started) * 1000,
             "page_cache_policy": "process cold; existing OS cache left intact"}
     report["pitr"] = {
-        "status": "pending_archive_and_cut_API", "fixture": "pitr-fixture.json",
+        "status": "separate_archive_cut_run", "fixture": "pitr-fixture.json",
         "positive_control_B_verified_before_C": True,
     }
+    restore_backup(args.binary, evidence, report, cpus, backup_root, epoch, fixture)
+
+
+def restore_backup(binary, evidence, report, cpus, backup_root, epoch, fixture):
     if "backup_id" not in fixture:
         report["independent_backup_restore"] = {"status": "skipped_no_published_backup"}
         return
@@ -230,18 +246,22 @@ def recover(args, evidence, report, cpus, live, backup_root, epoch, fixture):
     parent = evidence.out / "independent-restore"
     parent.mkdir()
     started = time.perf_counter()
-    with service(args.binary, parent / "control", evidence.out, "restore_control", cpus, evidence, report) as (control, _):
+    with service(binary, parent / "control", evidence.out, "restore_control", cpus, evidence, report) as (control, _):
         copy_verified(backup_root / archive, parent / "control" / archive)
-        restore = api(evidence, control, "independent_restore", "restore_A", "POST", f"{API}/service-restores",
-                      {"operation_id": oid(epoch, "restore-A"), "backup_id": fixture["backup_id"]}, detail=True)
+        request = {"operation_id": oid(epoch, "restore-A"), "backup_id": fixture["backup_id"]}
+        restore, row, restore_ms = service_control(evidence, control, "independent_restore", "restore_A",
+                                                   f"{API}/service-restores", request)
+        require(restore, row)
     restored = Path(restore["target_root"]).resolve()
     if restore["started"] or restored.parent != parent or not restored.is_dir():
         raise RuntimeError("restore did not return a new non-serving root")
-    with service(args.binary, restored, evidence.out, "restored_A", cpus, evidence, report) as (server, _):
+    with service(binary, restored, evidence.out, "restored_A", cpus, evidence, report) as (server, _):
         verify(evidence, server, "restored_A", fixture, "A")
+        verify_loaded_points(evidence, server, "restored_A")
         report["independent_backup_restore"] = {
             "status": "verified", "cut": "A", "archive_objects_sha256": digest(restore["snapshot"]["objects"]),
             "restore_and_verify_ms": (time.perf_counter() - started) * 1000,
+            "restore_control_ms": restore_ms,
             "separate_device": report["independent_backup_media_verified"],
         }
-    probe_corrupt_archive(args, evidence, report, cpus, archive, backup_root, epoch, fixture)
+    probe_corrupt_archive(binary, evidence, report, cpus, archive, backup_root, epoch, fixture)
