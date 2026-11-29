@@ -300,7 +300,7 @@ mod tests {
                     text:"no_such_term".into(),vector:None,mode:crate::search::SearchMode::Lexical,
                     query_type:crate::search::QueryType::Intersection,offset:0,length:100,
                     result_type:crate::search::ResultType::TopkCount,fields:vec![],filters:vec![],sort:vec![],temporal:None,
-                },None).await
+                },None,None).await
             });
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 while !root.join(".test-query-candidates-pause-entered").exists(){tokio::time::sleep(std::time::Duration::from_millis(1)).await;}

@@ -613,7 +613,7 @@ impl RecordPartition {
                 .write()
                 .map_err(|_| RecordError::RecoveryRequired)?;
             output.fenced = true;
-            output.point_pending = true;
+            output.point_pending = Some(output::PendingPoint::Independent);
         }
         scope.persistence_attempted = result
             .results

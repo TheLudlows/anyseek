@@ -32,7 +32,8 @@ impl RecordPartition {
         // Keep the guard through error handling; only the unselected object upload
         // releases it, while the owned task retains the writer and admission leases.
         let mut guard=Some(self.inner.lock().await);
-        let result=std::panic::AssertUnwindSafe(self.replace_group_locked(&mut guard,request)).catch_unwind().await
+        let (completion, pending) = tokio::sync::watch::channel(());
+        let result=std::panic::AssertUnwindSafe(self.replace_group_locked(&mut guard,request,pending)).catch_unwind().await
             .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group publication unwound".into())));
         if guard.is_none() {guard=Some(self.inner.lock().await);}
         let inner=guard.as_mut().unwrap();
@@ -42,9 +43,10 @@ impl RecordPartition {
         } else if inner.healthy {
             inner.publish_point_view(None)?;
         }
+        drop(completion);
         result
     }
-    async fn replace_group_locked<'a>(&'a self,guard:&mut Option<tokio::sync::MutexGuard<'a,Inner>>,request:GroupReplace)->Result<GroupReceipt,RecordError>{
+    async fn replace_group_locked<'a>(&'a self,guard:&mut Option<tokio::sync::MutexGuard<'a,Inner>>,request:GroupReplace,pending:tokio::sync::watch::Receiver<()>)->Result<GroupReceipt,RecordError>{
         let inner=guard.as_mut().unwrap();
         if !inner.healthy{return Err(RecordError::RecoveryRequired);}
         inner.observe_time()?;
@@ -100,7 +102,7 @@ impl RecordPartition {
             if deadline.is_some_and(|t|t<=inner.evaluation_time_ms){return Err(RecordError::Busy);}
             let clock=inner.clock.clone();
             let min_time_ms=inner.evaluation_time_ms.max(inner.state.time_watermark_ms);
-            inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.point_pending = true;
+            inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.point_pending = Some(output::PendingPoint::Group(pending.clone()));
             uploaded.publish_checked(inner.remote.as_mut().ok_or(RecordError::RecoveryRequired)?,move || {
                 let now=temporal::checked_time(clock.as_ref(),min_time_ms)?;
                 if deadline.is_some_and(|t|t<=now){return Err(RecordError::Busy);}
@@ -108,7 +110,7 @@ impl RecordPartition {
             }).await?;
         }
         let inner=guard.as_mut().unwrap();
-        inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.point_pending = true;
+        inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.point_pending = Some(output::PendingPoint::Group(pending));
         inner.append_operation(&payload,seq).await?;
         #[cfg(test)] if std::env::var("ANYSEEK_GROUP_CRASH_ROOT").ok().as_deref()==inner.journal.root().to_str(){std::process::exit(72);}
         #[cfg(test)] if inner.fail_after_durable {return Err(RecordError::DurablePending(seq));}

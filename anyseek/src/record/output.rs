@@ -2,12 +2,33 @@
 use super::RecordError;
 use std::sync::{Arc, RwLock, Weak};
 
+pub(super) enum PendingPoint {
+    Independent,
+    // The owned group writer drops the only sender after publishing or fencing.
+    Group(tokio::sync::watch::Receiver<()>),
+}
+
 #[derive(Default)]
 pub(super) struct OutputState {
     pub revision: u64,
     pub fenced: bool,
+    // Record decisions and derived topology installs both invalidate pinned query statistics.
+    pub(super) query_generation: u64,
     pub(super) point: Option<super::point::PointView>,
-    pub(super) point_pending: bool,
+    pub(super) point_pending: Option<PendingPoint>,
+}
+impl OutputState {
+    pub(super) fn invalidate_readback(&mut self) {
+        self.query_generation = self.query_generation.saturating_add(1);
+    }
+    pub(super) fn begin_rotation(&mut self) -> bool {
+        self.invalidate_readback();
+        std::mem::replace(&mut self.fenced, true)
+    }
+
+    pub(super) fn healthy_revision(&self) -> Result<u64, RecordError> {
+        if self.fenced { Err(RecordError::RecoveryRequired) } else { Ok(self.revision) }
+    }
 }
 /// A bounded response may use an old complete read view, but may not cross a
 /// failed authority publication boundary. Combine with authorization at handoff.
@@ -145,7 +166,7 @@ impl DataOutputPermit {
             .map(|(state, _, _)| state.read().map_err(|_| RecordError::RecoveryRequired))
             .collect::<Result<Vec<_>, _>>()?;
         for (guard, (_, revision, point)) in guards.iter().zip(&self.states) {
-            if guard.fenced || (*point && guard.point_pending) || guard.revision != *revision {
+            if guard.fenced || (*point && guard.point_pending.is_some()) || guard.revision != *revision {
                 return Err(RecordError::RecoveryRequired);
             }
         }

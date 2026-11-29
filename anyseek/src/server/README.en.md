@@ -215,6 +215,10 @@ Every HTTP response carries the server-generated `x-anyseek-request-id`. The ser
 
 Server elapsed time covers query preparation, execution, and progress sampling, excluding outer admission and complete response delivery. Measure caller round-trip time separately. The response_prepared debug log correlates status and timing with the ID. body_delivery is always unconfirmed. Diagnostics omit queries, vectors, filter values, text, and credentials. Error and cancellation paths may have no query diagnostics body. Callers must preserve the gap without inventing progress.
 
+For ordinary Record queries returning 429, `RUST_LOG=anyseek::record::query=debug` enables
+`record_query_busy` with the request ID and the phase that reported busy. Requests rejected
+earlier, including by outer admission, may lack this entry.
+
 ## Queries and iteration
 
 Text selects Lexical, a vector selects Vector, and both select Hybrid. `rrf` supports weighted fusion and independent candidate budgets. An empty object `{}` browses active records, including vector-only collections. `length:0` can return just counts for lexical queries or browsing. `count:false` returns `count_total:null`. The default result length is 10. Offset, stored-field projection, filters, and sorting are supported. Search projections include only fields with `store:true` in the schema. Reads by ID and iterator can return the full authoritative original data and can project explicitly.

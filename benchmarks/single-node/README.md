@@ -125,6 +125,120 @@ jq -s 'group_by([.collection, .operation]) | map(
               else $latency[(($latency | length) * 0.99 | ceil) - 1] end)})'
 ```
 
+## Fixed-rate mixed load with index rebuild
+
+On Linux, use the #229 restored service root containing tenant `bench229` and
+8,192 hot, 4,096 peer, and 64 cold Records. Supply each Release binary and its
+source revision. Keep the source root stopped. Every run starts from a disposable
+copy, and paired rounds alternate engine order. Use an unused output path.
+
+```sh
+python3 benchmarks/single-node/mixed_rebuild.py \
+  --snapshot "$restored_root" --output "$out" \
+  --engine baseline "$baseline_revision" "$baseline_binary" \
+  --engine candidate "$candidate_revision" "$candidate_binary" \
+  --server-cpus 0 1 --diagnostics
+```
+
+The 30-second schedule sends 64 hot reads and four peer queries per second,
+with four each of atomic group replacements, asynchronous writes, and deletes
+per second. It sends one explicit peer PATCH to rebuild the index. The summary
+records binary, snapshot, and schedule hashes, p99 across all attempts and
+successful attempts, HTTP 429, both index watermarks, native rebuild overlap,
+and the HTTP checkpoint result. The raw rows pair server request IDs with
+diagnostic log entries. Use the same diagnostic setting across compared runs.
+Use `--no-rebuild` to omit the peer PATCH. Independently, `--group-write-mode batch`
+creates the same two documents at the same scheduled time through the batch API.
+For a rebuild after warmup with only the progress poll running, set
+`--hot 0 --peer 0 --writes 0`. Use the same accepted `--epoch` across runs to
+keep operation IDs identical, and compare the schedule hashes.
+
+On the shared host, the diagnostic build (`7ec64437` binary SHA-256 prefix)
+returned the following hot hybrid HTTP 429 counts out of 1,097 attempts in each
+round. The batch control submits the same documents and changes the publication semantics.
+
+| Hot write | Peer rebuild off, rounds 1 / 2 | Peer rebuild on, rounds 1 / 2 |
+| --- | ---: | ---: |
+| Atomic group | 68 / 80 | 201 / 220 |
+| Ordinary batch | 17 / 10 | 109 / 79 |
+
+With both atomic groups and a peer rebuild, the group publication check accounted
+for 181 / 205 rejections and foreground collection admission for 20 / 15. All
+batch-control rejections came from collection admission. On this build the peer
+rebuild alone returned HTTP 200 in 22.58 / 23.09 s after warmup and exceeded the
+30 s deadline in both mixed group rounds.
+
+With atomic groups and the peer rebuild enabled, four paired rounds alternated
+engine order. The table pools individual requests across all four rounds.
+
+| Metric | Main `725ab2e8` | Candidate (binary `2700e59f`) |
+| --- | ---: | ---: |
+| Peer checkpoints returning 200 | 0 / 4 | 4 / 4 (26.06–27.41 s) |
+| Hot hybrid HTTP 429 / attempts | 1,216 / 4,388 | 1,190 / 4,388 |
+| Hot hybrid p99, all / successful | 328.16 / 345.32 ms | 290.22 / 309.83 ms |
+| Peer hybrid p99, all 480 queries successful | 124.84 ms | 121.21 ms |
+| Acknowledged async writes reaching both indexes | 468 / 468 | 470 / 470 |
+
+Candidate hot hybrid rejections increased in two pairs and decreased in two.
+Of its 1,190 rejections, 766 observed a group change after readback, 344 after
+scoring, and 80 came from collection admission. Each candidate checkpoint
+installed the rebuilt peer index at sequence 4,096. The [measurement archive](results/mixed-rebuild-evidence.tar.gz)
+contains the per-request rows, server logs, percentiles for each round, build
+patches, and a manifest with SHA-256 hashes.
+
+Two additional diagnostic rounds timed the 200 / 166 hot hybrid requests that
+observed a group change after readback. Their median time reading, verifying,
+and projecting hits was 30.92 / 29.52 ms. The subsequent wait to reacquire the
+partition lock took 22.18 / 17.67 ms at the median. These elapsed times include
+scheduling. The timing patch and its logs are in the archive under `timed-v6`
+and `query-timing.patch`.
+
+Two further pairs compared that candidate against a release with a shorter
+readback check. Each engine received the same 2,194 hot hybrid requests. The
+engine order was v6, v7, v7, v6. Percentiles below pool individual requests.
+
+| Metric | v6 (`2700e59f`) | v7 (`557840e0`) |
+| --- | ---: | ---: |
+| Hot hybrid HTTP 429 | 483 (22.0%) | 397 (18.1%) |
+| Hot hybrid p99, all / successful | 474.69 / 479.70 ms | 300.84 / 411.04 ms |
+| Peer hybrid p99, all 240 successful | 109.57 ms | 104.52 ms |
+| Peer rebuilds installed at sequence 4,096 | 2/2 (27.19–27.58 s) | 2/2 (26.72–28.47 s) |
+| Acknowledged async writes reaching both indexes | 233/233 | 237/237 |
+
+Of 2,071 hot hybrid requests reaching readback validation on v7, 1,027
+returned their pinned hits after checking the publication under a shared read
+lock. Eight detected a completed group replacement there and returned HTTP
+429. The other 1,036 took the partition lock for full validation. Across all
+397 hot hybrid rejections, 274 detected a group change after readback, 89
+after scoring, and 34 came from collection admission. Successful-request p99
+improved in the first pair and rose from 341.53 to 492.50 ms in the second.
+The [readback comparison archive](results/mixed-readback-evidence.tar.gz)
+includes request timings, path counts, engine patches, and binary hashes.
+
+Four further pairs compared v7 with v8 (`fb4a8ff8`). When readback encounters
+an atomic group publication in progress, v8 waits for that writer to finish
+and checks the published group and health again. Each engine received the
+same 4,388 hot hybrid requests. Engine order alternated between pairs.
+
+| Metric | v7 | v8 |
+| --- | ---: | ---: |
+| Hot hybrid readbacks taking the partition lock / readbacks validated | 2,113 / 4,084 | 1,529 / 4,097 |
+| Hot hybrid HTTP 429 | 892 | 881 |
+| Hot hybrid p99, all / successful | 327.71 / 356.98 ms | 328.51 / 356.17 ms |
+| Peer rebuilds installed at sequence 4,096 | 3/4 | 4/4 |
+| Acknowledged async writes reaching both indexes | 471/471 | 469/469 |
+
+On v8, 568 hot hybrid requests waited for a pending group and then returned
+429 without acquiring the partition lock. Another 19 saw the new group
+immediately. Of the 1,529 readbacks taking the lock, three found a group
+change and 1,526 proceeded to per-hit validation. These 1,526 included 1,125
+that encountered an independent write in progress, 288 with a changed
+publication generation and 113 whose indexes lagged at pin time. The counts
+describe the validation path taken. Pooled HTTP p99 changed by less than
+1 ms for both all requests and successful requests. The
+[group publication comparison archive](results/mixed-group-wait-evidence.tar.gz)
+includes request traces, per-round path and reason counts, and engine hashes.
+
 ## Recovery and faults
 
 ### Point reads during publication

@@ -88,6 +88,10 @@ class LocalServer:
     def last_status(self, value):
         self.local.status = value
 
+    @property
+    def last_request_id(self):
+        return getattr(self.local, 'request_id', None)
+
     def __init__(self, binary, data, log, cpus, allocation_file=None):
         self.child_usage_before = usage.getrusage(usage.RUSAGE_CHILDREN)
         self.local = threading.local()
@@ -159,6 +163,7 @@ class LocalServer:
         if response.status not in allowed:
             raise RuntimeError((method, path, response.status, raw[:2000]))
         self.last_status = response.status
+        self.local.request_id = response.getheader('x-anyseek-request-id')
         return json.loads(raw), elapsed
 
     def query(self, query):

@@ -158,7 +158,13 @@ pub(super) struct Loaded {
     pub config:RecordConfig,pub state:State,pub index:VectorIndexArc,
     pub ordinals:Vec<String>,pub locations:BTreeMap<String,usize>,pub payloads:Closure,
 }
-struct VerifiedView { index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure, rebased: Option<State> }
+pub(super) struct VerifiedView { index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure, rebased: Option<State> }
+impl VerifiedView {
+    pub(super) fn into_loaded(self, config: RecordConfig, state: State) -> Loaded {
+        Loaded { config, state: self.rebased.unwrap_or(state), index: self.index,
+            ordinals: self.ordinals, locations: self.locations, payloads: self.payloads }
+    }
+}
 fn valid(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
 fn directory(root:&Path,id:&str)->Result<PathBuf,RecordError>{
     if !valid(id){return Err(storage("invalid anchor identity"));}
@@ -177,12 +183,15 @@ fn budget(config:&RecordConfig)->Result<Budget,RecordError>{
 fn closure_limit(authority:u64)->Result<u64,RecordError>{authority.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024)).ok_or_else(||storage("anchor closure budget overflow"))}
 use segment::sync_tree;
 impl Frozen {
-    async fn prepare(root:&Path,config:&RecordConfig,state:&State,selected:Option<&std::collections::BTreeSet<String>>)->Result<(Self,crate::active::ActiveStatistics),RecordError>{
+    async fn prepare(root:&Path,config:&RecordConfig,state:&State,batch:Option<&[state_memory::Shared<Record>]>)->Result<(Self,crate::active::ActiveStatistics),RecordError>{
         let id=format!("{:032x}",rand::random::<u128>());
         // Stable identity from creation: no live mapped directory is renamed.
         // Until the Record certificate selects it, this remains a private orphan.
         let prepared=root.join(format!("segment-{id}"));
-        let (index,_)=build_at_selected(root,&prepared,config,state,selected).await?;
+        let (index,_) = match batch {
+            Some(rows) => build_records_at(root,&prepared,config,state.seq,rows.iter().map(|row| &**row).collect()).await?,
+            None => build_at(root,&prepared,config,state).await?,
+        };
         #[cfg(test)]
         if root.join(".test-native-rebuild-pause").exists() {
             std::fs::write(root.join(".test-native-rebuild-started"),b"built-private-native").map_err(storage)?;
@@ -201,25 +210,23 @@ impl Frozen {
         Ok((reference,active))
     }
     async fn prepare_chunks(root:&Path,config:&RecordConfig,state:&State,selected:Option<&std::collections::BTreeSet<String>>,segments:&mut Vec<Self>,statistics:&mut Vec<crate::active::ActiveStatistics>)->Result<(),RecordError>{
-        // At most one bounded identity batch is materialized; the full State is
-        // borrowed. Each package releases its writer before the next is built.
-        let mut max_id = 0;
-        crate::resources::file_transaction(|| state.records.scan(None, |id, _| { max_id = max_id.max(id.len()); Ok(true) })).await.map_err(|_| RecordError::Busy)??;
-        let bytes=(capacity::PACKAGE_RECORDS as u64).checked_mul(max_id as u64+256)
-            .ok_or_else(||storage("package identity estimate overflow"))?;
-        let _keys=crate::storage::build_budget::reserve_memory(bytes).map_err(storage)?;
-        let mut after: Option<String> = None;
+        // Decode from the ordered cursor while its page is resident. Each row
+        // owns its memory admission, and only one package is retained at a time.
+        let slots = capacity::PACKAGE_RECORDS * (std::mem::size_of::<state_memory::Shared<Record>>() + std::mem::size_of::<&Record>());
+        let _slots = crate::storage::build_budget::reserve_memory(slots as u64).map_err(storage)?;
+        let mut after: Option<state_memory::Shared<Record>> = None;
         loop {
-            let mut keys = std::collections::BTreeSet::new();
-            crate::resources::file_transaction(|| state.records.scan(after.as_deref(), |id, row| {
-                if row.live() && selected.is_none_or(|set| set.contains(id)) { keys.insert(id.to_owned()); }
-                Ok(keys.len() < capacity::PACKAGE_RECORDS)
+            let mut rows = Vec::with_capacity(capacity::PACKAGE_RECORDS);
+            crate::resources::file_transaction(|| state.records.scan(after.as_ref().map(|row| row.record_id.as_str()), |id, row| {
+                if row.live() && selected.is_none_or(|set| set.contains(id)) { rows.push(row.load(id)?); }
+                Ok(rows.len() < capacity::PACKAGE_RECORDS)
             })).await.map_err(|_| RecordError::Busy)??;
-            if keys.is_empty() { break; }
-            let (segment, active) = Self::prepare(root, config, state, Some(&keys)).await?;
+            if rows.is_empty() { break; }
+            let (segment, active) = Self::prepare(root, config, state, Some(&rows)).await?;
             segments.push(segment);
             statistics.push(active);
-            after = keys.pop_last();
+            if rows.len() < capacity::PACKAGE_RECORDS { break; }
+            after = rows.pop();
         }
         Ok(())
     }
@@ -263,30 +270,27 @@ impl Reference {
         if result.len()>10_000 {return Err(storage("checkpoint file count exceeded"));}
         Ok(result)
     }
-    pub(super) async fn prepare(root:&Path,config:&RecordConfig,state:&State,prior:Closure,previous:Option<&Reference>,view:Option<&view::RetrievalView>,compact:bool,journal:Option<&mut PartitionJournal>)->Result<Self,RecordError>{
-        let encoded={let _phase=maintenance::Phase::new("state_measure_and_digest",state.seq);checkpoint_codec::StateEncoding::capture(state).await?};
-        Self::prepare_encoded(root,config,&encoded,prior,previous,view,compact,journal,None,None,None).await
+    pub(super) async fn prepare_rebuild(root: &Path, config: &RecordConfig,
+        encoded: &checkpoint_codec::StateEncoding<'_>, prior: Closure) -> Result<Self, RecordError> {
+        Self::prepare_encoded(root,config,encoded,prior,None,None,true,None,None,None,None).await
     }
-    pub(super) async fn prepare_captured(root:&Path,config:&RecordConfig,state:&State,prior:Closure,
+    pub(super) async fn prepare_captured(root:&Path,config:&RecordConfig,encoded: &checkpoint_codec::StateEncoding<'_>,prior:Closure,
         previous:Option<&Reference>,frames:&[Vec<u8>],native:Option<&NativeReuse>)->Result<Self,RecordError> {
-        let encoded=checkpoint_codec::StateEncoding::capture(state).await?;
-        Self::prepare_encoded(root,config,&encoded,prior,previous,None,false,None,Some(frames),native,None).await
+        Self::prepare_encoded(root,config,encoded,prior,previous,None,false,None,Some(frames),native,None).await
     }
-    pub(super) async fn prepare_event_time(root: &Path, config: &RecordConfig, state: &State,
+    pub(super) async fn prepare_event_time(root: &Path, config: &RecordConfig, encoded: &checkpoint_codec::StateEncoding<'_>,
         prior: Closure, limits: event_time::BuildLimits) -> Result<Self, RecordError> {
-        let encoded = checkpoint_codec::StateEncoding::capture(state).await?;
-        Self::prepare_encoded(root,config,&encoded,prior,None,None,true,None,None,None,
+        Self::prepare_encoded(root,config,encoded,prior,None,None,true,None,None,None,
             Some(state_rows::ProjectionBuild {
                 event_time: Some(limits),
-                entity: state.records.entity_base().is_some(),
+                entity: encoded.state().records.entity_base().is_some(),
             })).await
     }
-    pub(super) async fn prepare_entity(root: &Path, config: &RecordConfig, state: &State,
+    pub(super) async fn prepare_entity(root: &Path, config: &RecordConfig, encoded: &checkpoint_codec::StateEncoding<'_>,
         prior: Closure) -> Result<Self, RecordError> {
-        let encoded = checkpoint_codec::StateEncoding::capture(state).await?;
-        Self::prepare_encoded(root, config, &encoded, prior, None, None, true, None, None,
+        Self::prepare_encoded(root, config, encoded, prior, None, None, true, None, None,
             None, Some(state_rows::ProjectionBuild {
-                event_time: state.records.event_time_base().map(|_| event_time::BuildLimits::DEFAULT),
+                event_time: encoded.state().records.event_time_base().map(|_| event_time::BuildLimits::DEFAULT),
                 entity: true,
             })).await
     }
@@ -301,7 +305,7 @@ impl Reference {
         #[cfg(test)]
         pause_file_io_for_test(root,"image").await?;
         let image_io=crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_|RecordError::Busy)?;
-        let image=image_io.run_async(async {
+        let image=image_io.run_blocking(|| {
         std::fs::create_dir(&prepared).map_err(storage)?;
         let payload_budget = budget(config)?;
         // Reuse is an optimization, not a lifetime limit on further writes.
@@ -402,7 +406,7 @@ impl Reference {
         drop(manifest);
         drop(image_lease);
         Ok::<_,RecordError>(Ok((state_blocks,previous_capture,metadata_lease)))
-        }).await?;
+        })?;
         let (state_blocks,previous_capture,mut metadata_lease)=match image {
             Ok(metadata)=>metadata,
             Err(payloads)=>return Box::pin(Self::prepare_encoded(root,config,encoded,payloads,previous,view,compact,None,None,native,projection)).await,
@@ -437,7 +441,7 @@ impl Reference {
         // Native workers have finished. Borrow separately for the remaining
         // file-only publication; never lend this permit to native operations.
         let files_io=crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_|RecordError::Busy)?;
-        files_io.run_async(async {
+        files_io.run_blocking(|| {
         write_json(&prepared.join("statistics"),&Statistics{segments:statistics})?;
         let members=files(&prepared,closure_limit(config.max_journal_bytes)?)?;
         sync_tree(&prepared)?;
@@ -446,7 +450,7 @@ impl Reference {
         let needed=reference_shell_charge(data.segments.len(),data.state_blocks.len())?;
         let owned=metadata_lease.split_off(needed).map_err(storage)?;
         Ok(Self{metadata:Arc::new(ReferenceOwner{data,_lease:owned}),captured:Arc::default(),previous_capture})
-        }).await
+        })
     }
     /// Call only after this selected closure and the journal have authenticated,
     /// under the exclusive journal owner. Reclaim crash-left derived packages
@@ -651,13 +655,13 @@ impl Reference {
     // Authenticate the sealed package against the owned captured cut. Its State
     // stays alive throughout verification and becomes the candidate; do not
     // deserialize a second complete history from the same package.
-    pub(super) async fn load_captured(&self, root: &Path, config: RecordConfig, state: State, local: bool) -> Result<Loaded, RecordError> {
+    #[cfg(test)]
+    async fn load_captured(&self, root: &Path, config: RecordConfig, state: State, local: bool) -> Result<Loaded, RecordError> {
         let encoded = checkpoint_codec::StateEncoding::capture(&state).await?;
         let view = self.load_verified_encoded(root, &config, &encoded, local).await?;
-        Ok(Loaded { config, state: view.rebased.unwrap_or(state), index: view.index, ordinals: view.ordinals,
-            locations: view.locations, payloads: view.payloads })
+        Ok(view.into_loaded(config, state))
     }
-    async fn load_verified_encoded(&self,root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,local:bool)->Result<VerifiedView,RecordError>{
+    pub(super) async fn load_verified_encoded(&self,root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,local:bool)->Result<VerifiedView,RecordError>{
         let view=self.load_verified_view(root,config,encoded,local).await?;
         // A local proof owner shares the selected sealed roots and only the
         // authenticated suffix. Remote owners retain their existing state.
@@ -672,7 +676,7 @@ impl Reference {
         #[cfg(test)]
         pause_file_io_for_test(root,"load").await?;
         let manifest_io=crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_|RecordError::Busy)?;
-        let (path,payloads,rebased)=manifest_io.run_async(async {
+        let (path,payloads,rebased)=manifest_io.run_blocking(|| {
         let (path,manifest,pool,_manifest_lease)=self.authenticated_manifest(root,config.max_journal_bytes)?;
         if manifest.seq!=state.seq || serde_json::to_vec(manifest.state.config()).map_err(storage)?!=serde_json::to_vec(config).map_err(storage)? {
             return Err(storage("expected anchor identity mismatch"));
@@ -700,7 +704,7 @@ impl Reference {
             Some(rooted)
         } else { None };
         Ok::<_,RecordError>((path,manifest.payloads,rebased))
-        }).await?;
+        })?;
         // Native reader admission below has its own I/O permit.
         let mut view=self.load_components(root,&path,config.max_journal_bytes,config,rebased.as_ref().unwrap_or(state),payloads).await?;
         view.rebased = rebased;
@@ -718,30 +722,30 @@ impl Reference {
     async fn load_parts(root:&Path,config:&RecordConfig,state:&State,payloads:Closure,
         segments:&[segment::Package],statistics:Vec<crate::active::ActiveStatistics>)->Result<VerifiedView,RecordError>{
         if statistics.len()!=segments.len(){return Err(storage("segment statistics closure mismatch"));}
-        let mut expected = 0;
-        crate::resources::file_transaction(|| state.records.scan(None, |_, row| { expected += usize::from(row.live()); Ok(true) })).await.map_err(|_| RecordError::Busy)??;
         let n=segments.len();let mut locations=BTreeMap::new();let mut ordinals=Vec::new();let mut indexes=Vec::new();
         let address_budget=capacity::address_slots()?;
         for (slot,(segment,active)) in segments.iter().zip(statistics).enumerate(){
-            crate::resources::file_transaction(|| -> Result<(), RecordError> {
             for (id,key) in active.keys.iter().enumerate(){
                 let address=id.checked_mul(n).and_then(|v|v.checked_add(slot)).filter(|v|*v<address_budget).ok_or_else(||storage("segment address budget exceeded"))?;
                 if ordinals.len()<=address{ordinals.try_reserve(address+1-ordinals.len()).map_err(storage)?;ordinals.resize(address+1,String::new());}
                 ordinals[address]=key.clone();
-                if active.is_live(id) {
-                    if state.records.find(key)?.is_none_or(|row| !row.live()) {
-                        return Err(storage("anchor visible identity mismatch"));
-                    }
-                    if locations.insert(key.clone(),address).is_some() {
-                        return Err(storage("duplicate live segment identity"));
-                    }
+                if active.is_live(id) && locations.insert(key.clone(),address).is_some() {
+                    return Err(storage("duplicate live segment identity"));
                 }
             }
-                Ok(())
-            }).await.map_err(|_| RecordError::Busy)??;
             indexes.push(segment.load(root,&config,active).await?);
         }
-        if locations.len()!=expected{return Err(storage("anchor visible identity mismatch"));}
+        crate::resources::file_transaction(|| {
+            let mut indexed = locations.keys();
+            state.records.scan(None, |id, row| {
+                if row.live() && indexed.next().map(String::as_str) != Some(id) {
+                    return Err(storage("anchor visible identity mismatch"));
+                }
+                Ok(true)
+            })?;
+            if indexed.next().is_some() { return Err(storage("anchor visible identity mismatch")); }
+            Ok::<_, RecordError>(())
+        }).await.map_err(|_| RecordError::Busy)??;
         let index=indexes[0].clone();
         let mut shards=Vec::new();for component in &indexes{shards.push(component.read().await.segments[0].clone());}
         {let mut root=index.write().await;root.segments=shards;}
@@ -807,8 +811,7 @@ impl Inner {
         // Fence before the first potentially destructive seal. A successful
         // private handoff restores availability even if certificate preparation
         // later rejects; an uncertain/failed handoff requires authoritative reopen.
-        let fenced=self.output.read().map_err(|_|RecordError::RecoveryRequired)?.fenced;
-        self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
+        let fenced = self.output.write().map_err(|_| RecordError::RecoveryRequired)?.begin_rotation();
         self.healthy=false;
         self.index.seal_into_successor(&root,successor,&mut self.ordinals,&mut self.locations,budget,closure_limit(self.config.max_journal_bytes)?,self.state.seq).await?;
         self.healthy=true;
@@ -836,8 +839,7 @@ impl Inner {
         let (successor,_)=build_at(&root,&target,&self.config,&State::default()).await?;
         successor.read().await.segments[0].lexical.admit_writer().await?;
         let budget=view::RotationBudget{max_segments:limit,max_address_slots:capacity::address_slots()?};
-        let fenced=self.output.read().map_err(|_|RecordError::RecoveryRequired)?.fenced;
-        self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
+        let fenced = self.output.write().map_err(|_| RecordError::RecoveryRequired)?.begin_rotation();
         self.healthy=false;
         self.index.seal_cache_into_successor(successor,&mut self.ordinals,&mut self.locations,budget,self.state.seq).await?;
         self.healthy=true;
@@ -1336,6 +1338,13 @@ mod tests {
         assert_eq!(loaded.state.records.recent_count(), 0);
         assert_eq!(loaded.state.operations.recent_count(), 0);
         assert_eq!(original, checkpoint_codec::json_digest(&loaded.state).unwrap());
+        assert!(remote.state.records.same_values(&loaded.state.records).unwrap());
+        let mut changed = remote.state.records.try_clone().unwrap();
+        let mut record = (*changed.load("a").unwrap().unwrap()).clone();
+        record.document.as_mut().unwrap().insert("body".into(), serde_json::json!("omega"));
+        changed.insert("a".into(), record).unwrap();
+        assert_eq!(changed.wire_length().unwrap(), loaded.state.records.wire_length().unwrap());
+        assert!(!changed.same_values(&loaded.state.records).unwrap());
         let mut invalid = loaded.state.try_clone().unwrap();
         invalid.time_watermark_ms += 1;
         let released = Arc::downgrade(invalid.residency.as_ref().unwrap());

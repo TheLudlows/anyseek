@@ -694,6 +694,23 @@ impl Records {
                 return Ok(true);
             }
         }
+        // A freshly rooted full checkpoint is ordered and has no suffix.
+        // Read its rows sequentially instead of reopening the search path for
+        // each key. Both tables still compare authenticated, decoded values.
+        if let Some(base) = &other.base && other.recent_rows()?.is_empty() {
+            let mut sealed = base.checkpoint.sealed_cursor(None).map_err(state_rows::read_error)?;
+            let mut equal = true;
+            self.scan(None, |id, row| {
+                equal = match sealed.next().map_err(state_rows::read_error)? {
+                    Some((other_id, other_row)) if other_id.as_str() == id => {
+                        row.load(id)?.same_value(&CurrentRow::Sealed(other_row).load(id)?)?
+                    }
+                    _ => false,
+                };
+                Ok(equal)
+            })?;
+            return Ok(equal && sealed.next().map_err(state_rows::read_error)?.is_none());
+        }
         let mut equal = true;
         self.scan(None, |id, row| {
             equal = match other.load(id)? {

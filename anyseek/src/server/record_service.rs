@@ -2104,7 +2104,7 @@ async fn query_collection(
         let vector=request.query_vector.as_ref().map(|value|anyseek::vector::parse_external_embedding(value,&entry.config.index.inference)).transpose().map_err(bad)?;
         let query=RecordQuery{temporal:request.temporal.clone(),text:request.query_string.clone(),vector,mode,query_type:request.query_type(),offset:request.offset,length:request.length,result_type:request.result_type(),fields:request.field_filter,filters:request.facet_filter,sort:request.result_sort};
         let fields = stored_fields(&entry, &request.fields);
-        let result=anyseek::server::query_records(&p,query,fields).await?;
+        let result=p.query_output(query, Some(fields), Some(&request_id)).await?;
         let analysis = entry.config.analysis_contract()?;
         let progress = p.committed_progress().await;
         let diagnostics = diagnostics::QueryDiagnostics::new(request_id, diagnostic_mode, start.elapsed(), analysis.fingerprint, entry.config.embedding_space_id.as_deref(), progress);

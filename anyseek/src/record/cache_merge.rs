@@ -135,6 +135,14 @@ pub(super) async fn reclaim_recovery_caches(root:&Path,index:&view::RetrievalVie
     Ok(())
 }
 
+impl Inner {
+    pub(super) async fn install_cache_merge(&mut self, sources: &view::MergeSources, candidate: VectorIndexArc, slots: usize) -> Result<bool, RecordError> {
+        // A derived-only swap changes physical counts and ordinals at the same Record sequence.
+        self.output.write().map_err(|_| RecordError::RecoveryRequired)?.invalidate_readback();
+        self.index.install_merge(sources, candidate, &mut self.ordinals, &mut self.locations, slots).await
+    }
+}
+
 impl RecordPartition {
     pub(super) fn start_cache_merge_job(&self,timeout:Duration)->Result<IndexJob,RecordError> {
         if timeout.is_zero() || timeout>Duration::from_secs(300) {return Err(RecordError::Rejected("invalid cache merge deadline".into()));}
@@ -199,8 +207,7 @@ impl RecordPartition {
                     if !inner.healthy {return Err(RecordError::RecoveryRequired);}
                     if started.elapsed()>=timeout || inner.background.as_ref().is_none_or(|tail|tail.id!=id)
                         || serde_json::to_vec(&inner.anchor).map_err(storage)?!=base {return Err(RecordError::Busy);}
-                    let Inner{index,ordinals,locations,..}=&mut *inner;
-                    if !index.install_merge(&sources,candidate,ordinals,locations,capacity::address_slots()?).await? {
+                    if !inner.install_cache_merge(&sources, candidate, capacity::address_slots()?).await? {
                         return Err(RecordError::Busy);
                     }
                     // Never advance consumers: mutable-tail work may still lag.

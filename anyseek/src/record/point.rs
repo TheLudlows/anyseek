@@ -6,13 +6,14 @@ pub(super) struct PointView {
     records: RecordLookup,
     clock: Arc<dyn temporal::Clock>,
     observed: temporal::ObservedTime,
+    pub(super) group_revision: u64,
     floor: u64,
     cut: u64,
     owner: Arc<std::fs::File>,
 }
 
 impl PointView {
-    fn evaluation(&self) -> Result<u64, RecordError> {
+    pub(super) fn evaluation(&self) -> Result<u64, RecordError> {
         Ok(self
             .observed
             .advance(temporal::checked_time(self.clock.as_ref(), self.floor)?))
@@ -27,6 +28,7 @@ impl Inner {
             records: self.state.records.lookup(),
             clock: self.clock.clone(),
             observed: self.observed_time.clone(),
+            group_revision: self.state.group_publication_revision(),
             floor: self.state.time_watermark_ms,
             cut: self.state.seq,
             owner: self.journal.owner_guard(),
@@ -35,8 +37,9 @@ impl Inner {
             .output
             .write()
             .map_err(|_| RecordError::RecoveryRequired)?;
+        output.invalidate_readback();
         output.point = Some(view);
-        output.point_pending = false;
+        output.point_pending = None;
         if let Some(fenced) = fenced {
             output.fenced = fenced;
         }
@@ -65,7 +68,7 @@ impl RecordPartition {
                 .output
                 .read()
                 .map_err(|_| RecordError::RecoveryRequired)?;
-            if state.fenced || state.point_pending {
+            if state.fenced || state.point_pending.is_some() {
                 return Ok(None);
             }
             let view = state.point.as_ref().ok_or(RecordError::RecoveryRequired)?;
