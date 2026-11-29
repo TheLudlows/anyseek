@@ -79,6 +79,8 @@ class LocalServer:
     allocation_library = None
     tenant = None
     log_filter = 'anyseek::record::maintenance=info'
+    tokio_workers = 2
+    rayon_workers = 2
 
     @property
     def last_status(self):
@@ -97,7 +99,8 @@ class LocalServer:
         temporary = data.parent/'tmp'
         temporary.mkdir(exist_ok=True)
         env = {**os.environ, 'TMPDIR': str(temporary), 'MASTER_KEY_SECRET': SECRET,
-               'TOKIO_WORKER_THREADS': '2', 'RAYON_NUM_THREADS': '2', 'RUST_LOG': self.log_filter, 'ANYSEEK_STORAGE_BACKEND': 'local'}
+               'TOKIO_WORKER_THREADS': str(self.tokio_workers), 'RAYON_NUM_THREADS': str(self.rayon_workers),
+               'RUST_LOG': self.log_filter, 'ANYSEEK_STORAGE_BACKEND': 'local'}
         if allocation_file:
             env.update(LD_PRELOAD=str(self.allocation_library), ISSUE153_ALLOC_FILE=str(allocation_file))
         self.log = log.open('w')
