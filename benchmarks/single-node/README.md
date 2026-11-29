@@ -239,6 +239,55 @@ describe the validation path taken. Pooled HTTP p99 changed by less than
 [group publication comparison archive](results/mixed-group-wait-evidence.tar.gz)
 includes request traces, per-round path and reason counts, and engine hashes.
 
+### Query completion after readback
+
+Two diagnostic rounds replayed the schedule on a fresh synthetic backup and
+restore on a shared Linux overlay filesystem. All 15 hot hybrid readbacks
+that entered per-hit validation during an independent publication advanced
+to a newer sequence. They checked 240 hits and retained all of them. The
+other 31 per-hit validations retained all 496 checked hits while the indexes
+were catching up. These counts describe the selected hits in this workload.
+
+Across 2,106 successful hot hybrid requests, readback completion to the first
+HTTP body frame handed to the transport took 0.13 ms at p50, 1.07 ms at p95,
+and 19.47 ms at p99. Deferred maintenance scheduling took at least 10 ms in
+13 requests and reached 171.11 ms, including the wait to acquire the partition
+mutex again. The interval from maintenance completion to the start of response
+encoding, which includes the progress sample, had a p99 of 5.12 ms. Encoding,
+the handler publication check and the middleware header check had p99 values
+of 0.88, 1.98 and 0.23 ms respectively.
+
+The query now retries deferred maintenance while capturing the query under
+the partition mutex. The owned worker then returns the validated result
+directly. The regression test exercises the public query entry point while a
+separate task holds the mutex after capture.
+
+Four pairs compared regular Release builds of v8 (`577ef7c`) and v9
+(`ae70c17`) on the same restored snapshot. Each build received 4,388 hot
+hybrid attempts. The p99 values pool individual request times across rounds.
+
+| Metric | v8 | v9 |
+| --- | ---: | ---: |
+| Hot hybrid HTTP 429 | 171 | 117 |
+| Hot hybrid p99, all / successful | 123.52 / 90.45 ms | 40.42 / 32.01 ms |
+| Peer hybrid p99, all / successful | 78.28 / 78.28 ms | 89.98 / 89.98 ms |
+| Native peer rebuild and checkpoint installed at sequence 4,096 | 4/4 | 4/4 |
+| Acknowledged async writes reaching both indexes | 477/477 | 479/479 |
+
+Hot hybrid 429s were 78, 20, 29, and 44 for v8 and 40, 17, 36, and 24 for v9.
+The first pair accounted for most of the pooled latency difference. Hot hybrid
+all-attempt p99 increased in pairs three and four. The group publication check
+after scoring accounted for 104 of the 117 v9 hot hybrid 429s.
+
+The [query completion evidence](results/mixed-query-completion-evidence.tar.gz)
+contains the fixture builder, diagnostic patch, request traces and build hashes.
+Run `restore_fixture.py` with `PYTHONPATH=benchmarks/single-node` and the
+baseline binary, a new fixture directory, and the operation epoch. Use
+`snapshot_root` from `fixture.json` with the mixed workload runner above. Apply
+`readback-trace.patch` to `577ef7c` in a disposable checkout to build the
+diagnostic binary. `summarize_readback.py` joins timings to the request IDs in
+the saved replay.
+
 ## Recovery and faults
 
 ### Point reads during publication
