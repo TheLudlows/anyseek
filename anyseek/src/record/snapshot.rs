@@ -175,7 +175,7 @@ mod tests {
         state.independent_snapshot=true;
         let governor=Arc::new(crate::resources::Governor::default());
         let scope=governor.admit("snapshot".into(),crate::resources::Lane::Background,0).unwrap();
-        let held=scope.io().unwrap();
+        let held=crate::resources::saturate_io_for_test(&scope).await;
         let target=directory.path().join("snapshot");
         let work=scope.clone().run(create(&target,settings,state));
         tokio::pin!(work);

@@ -3,34 +3,49 @@
 //! Tenant-scoped storage service. Upstream authenticates users; one configured
 //! service credential protects requests and the gateway supplies the namespace.
 mod admission;
+mod cold;
+mod residency;
 mod shutdown;
 mod diagnostics;
+mod entity;
 pub(crate) mod local;
+#[cfg(test)]
+#[path = "record_service/entity_tests.rs"]
+mod entity_tests;
 #[cfg(test)]
 #[path = "record_service/diagnostic_tests.rs"]
 mod diagnostic_tests;
-use super::api_types::{CreateIndexRequest, FieldRequest, GetDocumentRequest, SearchRequestObject};
+#[cfg(test)]
+#[path = "record_service/event_time_tests.rs"]
+mod event_time_tests;
+use super::api_types::{
+    CreateIndexRequest, EventTimeRequest, FieldRequest, GetDocumentRequest, MAX_MIXED_NPROBE,
+    SearchRequestObject, TimeAnnRequest, TimeEntityRecall, TimeEntityRequest, TimeTextRequest,
+    TimeVectorRecall, TimeVectorRequest,
+};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use anyseek::{
-    resources::{Governor, Scope as ResourceScope},
+    resources::{Governor, Scope as ResourceScope, residency::{Pin as ResidencyPin, Residency}},
     catalog::{
         Catalog, CatalogCommand, CatalogError, CatalogRequest, CollectionEntry, MASTER,
     },
     index::{FrequentwordType, IndexMetaObject, LexicalSimilarity},
     index::Clustering,
     record::{
-        OperationId, RecordConfig, RecordCursor, RecordError, RecordPartition, RecordQuery,
+        EventTimeError, EventTimeResult, OperationId, RecordConfig, RecordCursor, RecordError, RecordPartition, RecordQuery,
+        TimeMixedQuery, TimeVectorQuery, TimeVectorResult,
         RecordWrite, DataOutputPermit, S3CompatibleRecordConfig, IndependentItem, GroupReplace,
     },
-    vector::Inference,
+    vector::{Inference, Precision, Quantization},
+    vector_similarity::{AnnMode, VectorSimilarity},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,19 +61,29 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 
 tokio::task_local! { static AUTHENTICATED: String; }
 tokio::task_local! { static REQUEST_DEADLINE: tokio::time::Instant; }
+tokio::task_local! { static EVENT_TIME_READ: Arc<std::sync::atomic::AtomicBool>; }
+tokio::task_local! { static ROUTED_COLLECTION: Option<admission::RoutedCollection>; }
 #[derive(Clone)]
 struct Principal(String);
 
 const TENANT_HEADER: &str = "x-anyseek-tenant";
+const ERROR_CODE_HEADER: &str = "x-anyseek-error-code";
+const EVENT_TIME_QUERY_PATH: &str = "/api/v1/index/{id}/event-time/query";
+const EVENT_TIME_CHECKPOINT_PATH: &str = "/api/v1/event-time-checkpoints";
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Error(StatusCode, &'static str, String);
+impl Error {
+    fn body(&self) -> Value {
+        json!({"code":self.1,"message":self.2})
+    }
+}
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let mut response = (self.0, Json(json!({"code":self.1,"message":self.2}))).into_response();
-        response.headers_mut().insert("x-anyseek-error-code", self.1.parse().expect("static error code"));
+        let mut response = (self.0, Json(self.body())).into_response();
+        response.headers_mut().insert(ERROR_CODE_HEADER, header::HeaderValue::from_static(self.1));
         response
     }
 }
@@ -93,6 +118,15 @@ impl From<RecordError> for Error {
             RecordError::Storage(_) => (StatusCode::SERVICE_UNAVAILABLE, "storage_error"),
         };
         Self(status, code, e.to_string())
+    }
+}
+impl From<EventTimeError> for Error {
+    fn from(error: EventTimeError) -> Self {
+        match error {
+            EventTimeError::Unavailable(reason) => Self(StatusCode::BAD_REQUEST, "event_time_unavailable", reason.into()),
+            EventTimeError::Budget(reason) => Self(StatusCode::BAD_REQUEST, "event_time_budget", reason.into()),
+            EventTimeError::Record(error) => error.into(),
+        }
     }
 }
 fn bad(message: impl ToString) -> Error {
@@ -147,9 +181,14 @@ async fn owned<T: Send + 'static>(
 ) -> Result<T, Error> {
     let scope = ResourceScope::current();
     let principal = AUTHENTICATED.try_with(Clone::clone).ok();
+    let collection = ROUTED_COLLECTION.try_with(Clone::clone).ok().flatten();
+    // Keep large storage futures out of the nested task-local envelopes.
+    let work = Box::pin(work);
     anyseek::resources::spawn_owned(async move {
         let work = async move { match scope { Some(scope) => scope.run(work).await, None => work.await } };
-        match principal { Some(principal) => AUTHENTICATED.scope(principal, work).await, None => work.await }
+        ROUTED_COLLECTION.scope(collection, async move {
+            match principal { Some(principal) => AUTHENTICATED.scope(principal, work).await, None => work.await }
+        }).await
     }).await.map_err(|e| {
         Error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -160,9 +199,15 @@ async fn owned<T: Send + 'static>(
 }
 
 /// Keep data-validity checks at the transport handoff; credentials are checked at admission.
+#[derive(Clone)]
+enum TransportData {
+    Record(DataOutputPermit),
+    Entity(Arc<entity::Output>),
+}
+
 struct DataBody {
     bytes: Option<Bytes>,
-    data: Option<DataOutputPermit>,
+    data: Option<TransportData>,
     pending: Option<(anyseek::resources::Task<Result<(), Error>>, futures::future::AbortHandle)>,
     deadline: Option<tokio::time::Instant>,
 }
@@ -225,14 +270,31 @@ impl http_body::Body for DataBody {
         }
     }
 }
+
+fn transport_data(response: &Response) -> Option<TransportData> {
+    let extensions = response.extensions();
+    if let Some(data) = extensions.get::<Arc<entity::Output>>() {
+        return Some(TransportData::Entity(data.clone()));
+    }
+    extensions.get::<DataOutputPermit>().cloned().map(TransportData::Record)
+}
+
 fn response<T: Serialize>(value: T) -> Result<Response, Error> {
     protected(Ok(value))
 }
-fn deliver<T>(data: Option<&DataOutputPermit>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
-    match data { Some(data)=>data.deliver(handoff).map_err(Error::from),None=>Ok(handoff()) }
+fn deliver<T>(data: Option<&TransportData>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
+    match data {
+        Some(TransportData::Record(data)) => data.deliver(handoff).map_err(Error::from),
+        Some(TransportData::Entity(data)) => data.deliver(handoff),
+        None => Ok(handoff()),
+    }
 }
-async fn deliver_after_publication<T>(data: Option<&DataOutputPermit>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
-    match data { Some(data)=>data.deliver_after_publication(handoff).await.map_err(Error::from),None=>Ok(handoff()) }
+async fn deliver_after_publication<T>(data: Option<&TransportData>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
+    match data {
+        Some(TransportData::Record(data)) => data.deliver_after_publication(handoff).await.map_err(Error::from),
+        Some(TransportData::Entity(data)) => data.deliver_after_publication(handoff).await,
+        None => Ok(handoff()),
+    }
 }
 fn protected<T: Serialize>(result: Result<T, Error>) -> Result<Response, Error> {
     protected_data(result, None)
@@ -240,20 +302,20 @@ fn protected<T: Serialize>(result: Result<T, Error>) -> Result<Response, Error> 
 fn protected_data<T: Serialize>(
     result: Result<T, Error>, data: Option<DataOutputPermit>,
 ) -> Result<Response, Error> {
-    let response = encode_data_response(result, data)?;
-    let data = response.extensions().get::<DataOutputPermit>().cloned();
+    let response = encode_data_response(result, data.map(TransportData::Record))?;
+    let data = transport_data(&response);
     deliver(data.as_ref(), || response)
 }
 async fn protected_after_publication<T: Serialize>(
     result: Result<T, Error>,
     data: DataOutputPermit,
 ) -> Result<Response, Error> {
-    let response = encode_data_response(result, Some(data))?;
-    let data = response.extensions().get::<DataOutputPermit>().cloned();
+    let response = encode_data_response(result, Some(TransportData::Record(data)))?;
+    let data = transport_data(&response);
     deliver_after_publication(data.as_ref(), || response).await
 }
 fn encode_data_response<T: Serialize>(
-    result: Result<T, Error>, data: Option<DataOutputPermit>,
+    result: Result<T, Error>, data: Option<TransportData>,
 ) -> Result<Response, Error> {
     // Persistence outcome errors contain no result body. Preserve their retry
     // classification after a data fence. Successful data and other errors keep the data barrier.
@@ -271,20 +333,19 @@ fn encode_data_response<T: Serialize>(
             Ok((status, bytes))
         }
     });
-    let (status, bytes) = match encoded {
-        Ok(value) => value,
-        Err(error) => (
-            error.0,
-            json!({"code":error.1,"message":error.2})
-                .to_string()
-                .into_bytes(),
-        ),
+    let (status, bytes, code) = match encoded {
+        Ok((status, bytes)) => (status, bytes, None),
+        Err(error) => (error.0, error.body().to_string().into_bytes(), Some(error.1)),
     };
     // The response may be produced by an owned task after the HTTP waiter has
     // gone away. Charge its bytes immediately, before the task-local is dropped.
     let bytes: Bytes = bytes.into();
     let bytes = match ResourceScope::current() {
         Some(scope) => Bytes::from_owner(admission::OutputBytes { bytes, _scope: scope, _activity: None }),
+        None => bytes,
+    };
+    let bytes = match data.as_ref() {
+        Some(data) => Bytes::from_owner(residency::Output { bytes, _data: data.clone() }),
         None => bytes,
     };
     let mut response = Response::builder()
@@ -298,7 +359,14 @@ fn encode_data_response<T: Serialize>(
             deadline: REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
         }))
         .unwrap();
-    if let Some(data) = data { response.extensions_mut().insert(data); }
+    if let Some(code) = code {
+        response.headers_mut().insert(ERROR_CODE_HEADER, header::HeaderValue::from_static(code));
+    }
+    match data {
+        Some(TransportData::Record(data)) => { response.extensions_mut().insert(data); }
+        Some(TransportData::Entity(data)) => { response.extensions_mut().insert(data); }
+        None => {}
+    }
     Ok(response)
 }
 
@@ -307,7 +375,8 @@ pub struct Service {
     master_verifier: Option<String>,
     root: PathBuf,
     catalog: Catalog,
-    records: RwLock<BTreeMap<String, RecordPartition>>,
+    records: Arc<Residency<RecordPartition>>,
+    cold: cold::Registry,
     // Exclude management changes across the entire owned committed request.
     write_gate: Arc<RwLock<()>>,
     control: Arc<Mutex<()>>,
@@ -350,10 +419,8 @@ impl Service {
                 let result = activity.run(scope.run(async {
                     // One loaded live partition per tick. Do not retain a map
                     // guard or whole inventory while scheduling maintenance.
-                    let next=service.records.try_read().ok().and_then(|records| {
-                        records.range((std::ops::Bound::Excluded(live_cursor.clone()),std::ops::Bound::Unbounded))
-                            .next().or_else(||records.iter().next()).map(|(key,p)|(key.clone(),p.clone()))
-                    });
+                    service.evict_over_budget();
+                    let next = service.records.next_for_maintenance(&live_cursor);
                     if let Some((key,partition))=next {live_cursor=key;partition.maintenance_tick().await;}
                     let collection = async {
                         if let Some(entry) = service.catalog.next_deleted_collection(generation).await? {
@@ -467,11 +534,13 @@ impl Service {
             .require_service_completion(root)
             .await
             .map_err(|e| e.to_string())?;
+        let records = Arc::new(residency::table(master_verifier.is_some())?);
         let service = Arc::new(Self {
             master_verifier,
             root: root.into(),
             catalog,
-            records: RwLock::new(BTreeMap::new()),
+            records,
+            cold: cold::Registry::default(),
             write_gate: Arc::new(RwLock::new(())),
             control: Arc::new(Mutex::new(())),
             control_admission: Arc::new(Semaphore::new(16)),
@@ -524,10 +593,17 @@ impl Service {
                 log::warn!("retired backup cleanup pending: {error}");
             }
         }
-        for entry in entries {
-            let scope = service.resources.admit(format!("collection:{}", entry.scope()), anyseek::resources::Lane::Recovery,
-                (MAX_BODY + MAX_RESPONSE) as u64).map_err(|e|e.to_string())?;
-            scope.run(service.finish_collection(entry)).await.map_err(|e| e.2)?;
+        let http = service.master_verifier.is_some();
+        if http {
+            service.s3_config("startup".into(), MAX_BODY as u64).map_err(|e| e.2)?;
+        }
+        for entry in entries.into_iter().filter(|entry| !entry.deleted && (!http || !entry.active)) {
+            if entry.active {
+                service.finish_collection(entry).await.map_err(|e| e.2)?;
+            } else {
+                let scope = service.recovery_scope(&entry).map_err(|e| e.2)?;
+                scope.run(service.finish_collection(entry)).await.map_err(|e| e.2)?;
+            }
         }
         Ok(service)
     }
@@ -576,16 +652,10 @@ impl Service {
         }))
     }
 
-    async fn finish_collection(&self, entry: CollectionEntry) -> Result<(), Error> {
-        if entry.deleted {
-            return Ok(());
-        }
-        if self.records.read().await.contains_key(&entry.scope()) {
-            return Ok(());
-        }
+    async fn open_partition(&self, entry: &CollectionEntry) -> Result<RecordPartition, Error> {
         entry.prepare_parent(&self.root)?;
         let path = self.root.join(entry.directory());
-        let remote_config = self.s3_record_config(&entry)?;
+        let remote_config = self.s3_record_config(entry)?;
         let partition = if let Some(remote_config) = remote_config {
             if !entry.active && path.exists() && entry.restore_from.is_none() {
                 RecordPartition::resume_initialization(&path, entry.config.max_journal_bytes).await?;
@@ -656,22 +726,7 @@ impl Service {
                 ));
             }
         };
-        if !entry.active {
-            self.catalog
-                .execute(CatalogRequest {
-                    operation_id: internal_id(format!("sys:activate:{}", entry.directory())),
-                    command: CatalogCommand::ActivateCollection {
-                        tenant_id: entry.tenant_id.clone(),
-                        collection_id: entry.collection_id.clone(),
-                    },
-                })
-                .await?;
-        }
-        self.records
-            .write()
-            .await
-            .insert(entry.scope(), partition);
-        Ok(())
+        Ok(partition)
     }
     async fn authenticate(&self, headers: &HeaderMap) -> Result<String, Error> {
         let principal = match AUTHENTICATED.try_with(Clone::clone) {
@@ -723,12 +778,6 @@ impl Service {
                 )
             })
     }
-    async fn record(&self, key: &str, id: &str) -> Result<CollectionRecord, Error> {
-        let entry = self.catalog
-            .collection_entry(key, id).await?;
-        let partition = self.records.read().await.get(&entry.scope()).cloned().ok_or_else(not_found)?;
-        Ok(CollectionRecord { generation: entry.generation, partition })
-    }
 }
 
 // A captured partition must pass the lifecycle check for this generation before use.
@@ -736,6 +785,16 @@ impl Service {
 struct CollectionRecord {
     generation: u64,
     partition: RecordPartition,
+    residency: ResidencyPin,
+}
+impl CollectionRecord {
+    fn output_permit(&self) -> Result<DataOutputPermit, RecordError> {
+        Ok(self.partition.output_permit()?.with_residency(self.residency.clone()))
+    }
+
+    async fn output_permit_after_publication(&self) -> Result<DataOutputPermit, RecordError> {
+        Ok(self.partition.output_permit_after_publication().await?.with_residency(self.residency.clone()))
+    }
 }
 impl std::ops::Deref for CollectionRecord {
     type Target = RecordPartition;
@@ -818,7 +877,7 @@ async fn create_collection(
 }
 
 async fn create_collection_locked(
-    s: &Service, tenant: String, request: CollectionCreate,
+    s: &Arc<Service>, tenant: String, request: CollectionCreate,
 ) -> Result<Value, Error> {
     let operation_id = request.operation_id.clone();
     let id = request.collection_id.clone();
@@ -857,7 +916,7 @@ async fn list_collections(
     let mut info = vec![];
     let mut data = vec![];
     for entry in entries {
-        let p = s.record(&key, &entry.collection_id).await?;
+        let p = s.record_entry(entry.clone()).await?;
         data.push(p.output_permit()?);
         let id = entry.collection_id.clone();
         let value = s
@@ -945,10 +1004,11 @@ async fn ingest(State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Pat
 async fn ingest_progress(State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Response, Error> {
     let key = s.authenticate(&headers).await?;
     let partition = s.record(&key, &id).await?;
+    let data = DataOutputPermit::residency_only(partition.residency.clone());
     let progress = s.catalog.authorized_generation(key, id, partition.generation, move |_| async move {
         partition.committed_progress().await
     }).await?;
-    response(progress)
+    protected_data(Ok(progress), Some(data))
 }
 
 // Explicit fault binary only, no remote activation path. Pause inside accepted
@@ -996,12 +1056,14 @@ async fn read(
     protected_after_publication(value, data).await
 }
 async fn read_collection(
-    service: &Service, tenant: String, collection: String, record: String,
+    service: &Arc<Service>, tenant: String, collection: String, record: String,
 ) -> Result<(Option<anyseek::record::Record>, DataOutputPermit), Error> {
     let partition = service.record(&tenant, &collection).await?;
-    let data = partition.output_permit_after_publication().await?;
-    let value = service.catalog.authorized_generation(
-        tenant, collection, partition.generation, move |_| async move { partition.get(&record).await },
+    let (value, data) = service.catalog.authorized_generation(
+        tenant, collection, partition.generation, move |_| async move {
+            let (value, data) = partition.get_with_output(&record).await?;
+            Ok::<_, RecordError>((value, data.with_residency(partition.residency.clone())))
+        },
     ).await??;
     Ok((value, data))
 }
@@ -1059,7 +1121,7 @@ async fn replace_group(
 }
 
 async fn replace_collection_group(
-    s: &Service, key: String, id: String, request: GroupReplace,
+    s: &Arc<Service>, key: String, id: String, request: GroupReplace,
 ) -> Result<anyseek::record::GroupReceipt, Error> {
     let gate = s.write_gate.clone().read_owned().await;
     let partition = s.record(&key, &id).await?;
@@ -1197,13 +1259,14 @@ async fn operation(
 ) -> Result<Response, Error> {
     let key = s.authenticate(&headers).await?;
     let p = s.record(&key, &id).await?;
+    let data = DataOutputPermit::residency_only(p.residency.clone());
     let operation_id = OperationId { epoch, nonce };
     let lookup = operation_id.clone();
     let result = s
         .catalog
         .authorized_generation(key, id, p.generation, move |_| async move { p.operation(&lookup).await })
         .await?;
-    protected(result.map(|receipt|json!({"operation_id":operation_id,"receipt":receipt,"expires_at":operation_id.expires_at_unix_seconds(),"absence_proves_failure":false})).map_err(Into::into))
+    protected_data(result.map(|receipt|json!({"operation_id":operation_id,"receipt":receipt,"expires_at":operation_id.expires_at_unix_seconds(),"absence_proves_failure":false})).map_err(Into::into), Some(data))
 }
 async fn catalog_operation(
     State(s): State<Arc<Service>>,
@@ -1309,7 +1372,12 @@ async fn service_backup(
             if receipt.identity!=id {return Err(bad("backup request identity reused"));}
             return response(json!({"backup_id":id,"snapshot":receipt,"operation_id":request.operation_id,"scope":"catalog, all retained collections and live collection backups; no recursive service archives"}));
         }
-        let records=s.records.read().await.clone();
+        #[cfg(test)]
+        s.cold.test.backup_waiters.increment();
+        let _opens = s.cold.disk.write().await;
+        let records=s.records.snapshot().ok_or(RecordError::RecoveryRequired)?;
+        #[cfg(test)]
+        s.cold.test.backup_snapshot.wait().await;
         let temporary=s.root.join(format!(".s3-service-export-{:032x}",rand::random::<u128>()));
         let result=async {
         let mut archives=BTreeMap::new();
@@ -1662,8 +1730,7 @@ async fn delete_collection(
         let deleted = s.catalog.collections().await?.into_iter()
             .filter(|e| e.tenant_id == key && e.collection_id == id && e.generation < receipt.seq && e.deleted)
             .map(|e| e.scope()).collect::<Vec<_>>();
-        let mut records = s.records.write().await;
-        for scope in deleted { records.remove(&scope); }
+        for scope in deleted { s.records.remove(&scope); }
         response(
             json!({"receipt":receipt,"deleted":true,"physical_reclamation":"pending"}),
         )
@@ -1695,12 +1762,210 @@ async fn checkpoint(
     };
     protected(result.map_err(Into::into))
 }
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct EventTimeCheckpointRequest {
+    tenant_id: String,
+    collection_id: String,
+}
+
+#[derive(Default)]
+enum CheckpointAdmission {
+    #[default]
+    Waiting,
+    Accepted,
+    Closed,
+}
+
+type ProjectionAdmission = Arc<std::sync::Mutex<CheckpointAdmission>>;
+
+#[derive(Default)]
+struct ProjectionCheckpointWait(ProjectionAdmission);
+
+impl ProjectionCheckpointWait {
+    // Admission and waiter exit serialize around the synchronous try-start.
+    // Catalog authorization owns its task and can outlive a dropped waiter.
+    fn stop_waiting(&self) -> bool {
+        let Ok(mut admission) = self.0.lock() else { return true; };
+        if matches!(*admission, CheckpointAdmission::Accepted) {
+            return true;
+        }
+        *admission = CheckpointAdmission::Closed;
+        false
+    }
+
+    fn timeout_error(&self) -> Error {
+        if self.stop_waiting() {
+            Error(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown",
+                "The wait ended after checkpoint admission.".into())
+        } else {
+            Error(StatusCode::TOO_MANY_REQUESTS, "busy",
+                "The wait ended before checkpoint admission.".into())
+        }
+    }
+}
+
+impl Drop for ProjectionCheckpointWait {
+    fn drop(&mut self) {
+        self.stop_waiting();
+    }
+}
+
+fn event_time_checkpoint_guidance(code: &str) -> Option<&'static str> {
+    match code {
+        "busy" => Some("Query the current event-time projection before explicitly requesting a new build."),
+        "outcome_unknown" => Some("The build may continue. Query the current event-time projection first. A successful query can read a previous projection and does not confirm this refresh. A new explicit call requests a separate build."),
+        _ => None,
+    }
+}
+
+fn event_time_checkpoint_error(mut error: Error) -> Error {
+    if let Some(guidance) = event_time_checkpoint_guidance(error.1) {
+        error.2.push(' ');
+        error.2.push_str(guidance);
+    }
+    error
+}
+
+async fn event_time_checkpoint(
+    State(s): State<Arc<Service>>,
+    Extension(admission): Extension<ProjectionAdmission>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Response, Error> {
+    s.admin(&headers).await?;
+    let request: EventTimeCheckpointRequest = parse(&bytes)?;
+    let deadline = REQUEST_DEADLINE.with(|deadline| *deadline);
+    let (seq, pin) = build_event_time_collection(&s, request.tenant_id, request.collection_id, deadline, admission)
+        .await.map_err(event_time_checkpoint_error)?;
+    protected_data(Ok(json!({"indexed_seq":seq})), Some(DataOutputPermit::residency_only(pin)))
+}
+
+async fn build_event_time_collection(
+    s: &Arc<Service>, tenant: String, id: String, deadline: tokio::time::Instant,
+    admission: ProjectionAdmission,
+) -> Result<(u64, ResidencyPin), Error> {
+    build_projection_collection(s, tenant, id, deadline, admission, RecordPartition::start_event_time_checkpoint).await
+}
+
+async fn build_projection_collection(
+    s: &Arc<Service>, tenant: String, id: String, deadline: tokio::time::Instant,
+    admission: ProjectionAdmission,
+    start: fn(&RecordPartition, std::time::Duration) -> Result<anyseek::record::IndexJob, RecordError>,
+) -> Result<(u64, ResidencyPin), Error> {
+    anyseek::catalog::validate_tenant(&tenant)?;
+    anyseek::catalog::validate_name(&id)?;
+    let p = s.record(&tenant, &id).await?;
+    let generation = p.generation;
+    let partition = p.clone();
+    #[cfg(test)]
+    let service = s.clone();
+    let job = s.catalog.authorized_generation(tenant.clone(), id.clone(), generation, move |_| async move {
+        #[cfg(test)]
+        service.cold.test.event_time_admission.wait().await;
+        let mut admission = admission.lock().map_err(|_| RecordError::OutcomeUnknown("checkpoint admission interrupted".into()))?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !matches!(*admission, CheckpointAdmission::Waiting) || remaining.is_zero() {
+            return Err(RecordError::Busy);
+        }
+        let job = start(&partition, remaining)?;
+        *admission = CheckpointAdmission::Accepted;
+        Ok(job)
+    }).await??;
+    let seq = job.finish().await?;
+    let seq = s.catalog.authorized_generation(tenant, id, generation, move |_| async move { seq }).await?;
+    Ok((seq, p.residency))
+}
+
+async fn event_time_query(
+    State(s): State<Arc<Service>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Result<Response, Error> {
+    let request = parse::<EventTimeRequest>(&bytes)?;
+    let tenant = s.authenticate(&headers).await?;
+    let deadline = REQUEST_DEADLINE.with(|deadline| *deadline);
+    let (result, data) = query_event_time_collection(&s, tenant, id, request, deadline).await?;
+    protected_after_publication(result, data).await
+}
+
+async fn query_event_time_collection(
+    s: &Arc<Service>, tenant: String, id: String, request: EventTimeRequest,
+    deadline: tokio::time::Instant,
+) -> Result<(Result<EventTimeResult, Error>, DataOutputPermit), Error> {
+    let p = s.record(&tenant, &id).await?;
+    let data = p.output_permit_after_publication().await?;
+    let result = s.catalog.authorized_generation(tenant, id, p.generation, move |entry| async move {
+        let fields = stored_fields(&entry, &request.fields);
+        p.query_event_time(request.temporal, request.facet_filter, fields, request.length, deadline)
+            .await.map_err(Error::from)
+    }).await?;
+    let data = match &result {
+        Ok(output) => data.with_time_fence(output.delivery_time.clone()),
+        Err(_) => data,
+    };
+    #[cfg(test)]
+    if result.is_ok() { pause_event_read_handoff(s, deadline).await; }
+    Ok((result, data))
+}
+
+fn stored_fields(entry: &CollectionEntry, requested: &[String]) -> Vec<String> {
+    entry.config.schema.iter()
+        .filter(|field| field.store && (requested.is_empty() || requested.contains(&field.field)))
+        .map(|field| field.field.clone()).collect()
+}
+
+#[derive(Deserialize)]
+struct QueryDispatch<'a> {
+    #[serde(borrow)]
+    recall: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    query: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    nprobe: Option<&'a serde_json::value::RawValue>,
+}
+
+#[derive(Deserialize)]
+struct MixedRecallDispatch<'a> {
+    #[serde(borrow)]
+    entity: Option<&'a serde_json::value::RawValue>,
+}
+
+enum MixedTimeRequest {
+    Vector(TimeVectorRequest),
+    Text(TimeTextRequest),
+    Ann(TimeAnnRequest),
+    Entity(TimeEntityRequest),
+}
+
 async fn query(
     State(s): State<Arc<Service>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     bytes: Bytes,
 ) -> Result<Response, Error> {
+    let dispatch: QueryDispatch<'_> = serde_json::from_slice(&bytes).map_err(bad)?;
+    if let Some(recall) = dispatch.recall {
+        let recall: MixedRecallDispatch<'_> = serde_json::from_str(recall.get()).map_err(bad)?;
+        let request = if recall.entity.is_some() {
+            MixedTimeRequest::Entity(parse(&bytes)?)
+        } else if dispatch.nprobe.is_some() {
+            MixedTimeRequest::Ann(parse(&bytes)?)
+        } else if dispatch.query.is_some() {
+            MixedTimeRequest::Text(parse(&bytes)?)
+        } else {
+            MixedTimeRequest::Vector(parse(&bytes)?)
+        };
+        let tenant = s.authenticate(&headers).await?;
+        let _ = EVENT_TIME_READ.try_with(|read| read.store(true, std::sync::atomic::Ordering::Release));
+        let deadline = REQUEST_DEADLINE.with(|deadline| *deadline);
+        let (result, data) = query_mixed_time_collection(&s, tenant, id, request, deadline).await?;
+        let response = encode_data_response(result, Some(data))?;
+        let data = transport_data(&response);
+        return deliver_after_publication(data.as_ref(), || response).await;
+    }
     let request_id = diagnostics::REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| diagnostics::new_id());
     let request: SearchRequestObject = parse(&bytes)?;
     let key = s.authenticate(&headers).await?;
@@ -1708,8 +1973,119 @@ async fn query(
     protected_after_publication(result, data).await
 }
 
+async fn query_mixed_time_collection(
+    s: &Arc<Service>,
+    tenant: String,
+    id: String,
+    request: MixedTimeRequest,
+    deadline: tokio::time::Instant,
+) -> Result<(Result<TimeVectorResult, Error>, TransportData), Error> {
+    let p = s.record(&tenant, &id).await?;
+    let publication = p.output_permit_after_publication();
+    #[cfg(test)]
+    let publication = event_time_tests::observe_publication_wait(publication);
+    let data = publication.await?;
+    let generation = p.generation;
+    let entity_delivery = matches!(&request, MixedTimeRequest::Entity(_))
+        .then(|| (tenant.clone(), id.clone(), p.residency.clone()));
+    let mut result = s.catalog.authorized_generation(tenant, id, generation, move |entry| async move {
+        match request {
+            MixedTimeRequest::Vector(request) => {
+                if !request.all || request.count {
+                    return Err(bad("time and vector recall requires all=true and count=false"));
+                }
+                let vector = anyseek::vector::parse_external_embedding(&request.query_vector, &entry.config.index.inference)
+                    .map_err(bad)?;
+                let fields = stored_fields(&entry, &request.fields);
+                let query = TimeVectorQuery { window: request.recall.time, temporal: request.temporal,
+                    vector, facets: request.facet_filter, fields, offset: request.offset, length: request.length };
+                p.query_time_vector(query, deadline).await.map_err(Error::from)
+            }
+            MixedTimeRequest::Text(request) => {
+                if request.count || request.all != request.query_vector.as_ref().map(|_| true) {
+                    return Err(bad("mixed text recall requires count=false and all=true only with a query_vector"));
+                }
+                let vector = request.query_vector.as_ref().map(|vector|
+                    anyseek::vector::parse_external_embedding(vector, &entry.config.index.inference))
+                    .transpose().map_err(bad)?.map(|vector| (vector, AnnMode::All));
+                let fields = stored_fields(&entry, &request.fields);
+                let query = TimeMixedQuery { window: request.recall.time,
+                    temporal: request.temporal, lexical: Some(request.query_string), vector, entity: None,
+                    facets: request.facet_filter, fields, offset: request.offset,
+                    length: request.length, rrf: request.rrf };
+                p.query_time_mixed(query, deadline).await.map_err(Error::from)
+            }
+            MixedTimeRequest::Ann(request) => {
+                if request.count || !(1..=MAX_MIXED_NPROBE).contains(&request.nprobe) {
+                    return Err(bad(format!("mixed ANN requires count=false and nprobe in 1..={MAX_MIXED_NPROBE}")));
+                }
+                let inference = &entry.config.index.inference;
+                if !matches!(inference, Inference::External {
+                    precision: Precision::F32, quantization: Quantization::None, similarity: VectorSimilarity::Cosine, ..
+                }) {
+                    return Err(bad("mixed ANN requires external unquantized F32 cosine vectors"));
+                }
+                let vector = anyseek::vector::parse_external_embedding(&request.query_vector, inference).map_err(bad)?;
+                let fields = stored_fields(&entry, &request.fields);
+                let query = TimeMixedQuery { window: request.recall.time,
+                    temporal: request.temporal, lexical: request.query_string,
+                    vector: Some((vector, AnnMode::Nprobe(request.nprobe))), entity: None,
+                    facets: request.facet_filter, fields, offset: request.offset,
+                    length: request.length, rrf: request.rrf };
+                p.query_time_mixed(query, deadline).await.map_err(Error::from)
+            }
+            MixedTimeRequest::Entity(request) => {
+                if !request.all || request.count {
+                    return Err(bad("four-channel recall requires all=true and count=false"));
+                }
+                let vector = anyseek::vector::parse_external_embedding(
+                    &request.query_vector, &entry.config.index.inference).map_err(bad)?;
+                let fields = stored_fields(&entry, &request.fields);
+                let query = TimeMixedQuery {
+                    window: request.recall.time, temporal: request.temporal, lexical: Some(request.query_string),
+                    vector: Some((vector, AnnMode::All)), entity: Some((request.recall.entity, request.rrf.entity_weight)),
+                    facets: request.facet_filter, fields, offset: request.offset, length: request.length, rrf: request.rrf.into(),
+                };
+                p.query_time_mixed(query, deadline).await.map_err(Error::from)
+            }
+        }
+    }).await?;
+    let data = match (&mut result, entity_delivery) {
+        (Ok(output), Some((tenant, id, residency))) => {
+            let frame = output
+                .entity_frame
+                .take()
+                .ok_or_else(|| storage("missing four-channel delivery proof"))?;
+            let catalog = s.catalog.frame_generation(&tenant, &id, generation)?;
+            TransportData::Entity(Arc::new(entity::Output::new(
+                frame, catalog, residency, deadline,
+            )))
+        }
+        (Ok(output), None) => {
+            TransportData::Record(data.with_time_fence(output.delivery_time.clone()))
+        }
+        (Err(_), _) => TransportData::Record(data),
+    };
+    #[cfg(test)]
+    if result.is_ok() {
+        pause_event_read_handoff(s, deadline).await;
+    }
+    Ok((result, data))
+}
+
+#[cfg(test)]
+async fn pause_event_read_handoff(s: &Service, deadline: tokio::time::Instant) {
+    let gate = s.root.join(".test-event-read-handoff-pause");
+    if gate.exists() {
+        std::fs::write(s.root.join(".test-event-read-handoff-started"), b"ready").unwrap();
+        while gate.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
 async fn query_collection(
-    s: &Service, key: String, id: String, request: SearchRequestObject, request_id: String,
+    s: &Arc<Service>, key: String, id: String, request: SearchRequestObject, request_id: String,
 ) -> Result<(Result<QueryResponse, Error>, DataOutputPermit), Error> {
     let p = s.record(&key, &id).await?;
     let data = p.output_permit_after_publication().await?;
@@ -1727,9 +2103,7 @@ async fn query_collection(
         let start=std::time::Instant::now();
         let vector=request.query_vector.as_ref().map(|value|anyseek::vector::parse_external_embedding(value,&entry.config.index.inference)).transpose().map_err(bad)?;
         let query=RecordQuery{temporal:request.temporal.clone(),text:request.query_string.clone(),vector,mode,query_type:request.query_type(),offset:request.offset,length:request.length,result_type:request.result_type(),fields:request.field_filter,filters:request.facet_filter,sort:request.result_sort};
-        let fields = entry.config.schema.iter().filter(|f| f.store &&
-            (request.fields.is_empty() || request.fields.contains(&f.field)))
-            .map(|f| f.field.clone()).collect();
+        let fields = stored_fields(&entry, &request.fields);
         let result=anyseek::server::query_records(&p,query,fields).await?;
         let analysis = entry.config.analysis_contract()?;
         let progress = p.committed_progress().await;
@@ -1778,7 +2152,7 @@ impl QueryResponse {
 // Keep source/data validity checks at headers and body handoff; no credential recheck.
 async fn delivery_gate(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let response = next.run(request).await;
-    let data = response.extensions().get::<DataOutputPermit>().cloned();
+    let data = transport_data(&response);
     match deliver_after_publication(data.as_ref(), || response).await { Ok(response)=>response, Err(error)=>error.into_response() }
 
 }
@@ -1840,19 +2214,50 @@ async fn request_admitted(
 ) -> Response {
     let version = request.version();
     let deadline = tokio::time::Instant::now() + service.request_timeout;
-    let (request, scope) = match tokio::time::timeout_at(deadline, admission::request(&service, request)).await {
+    let path = request.extensions().get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str);
+    let event_checkpoint = request.method() == axum::http::Method::POST && path == Some(EVENT_TIME_CHECKPOINT_PATH);
+    let checkpoint = (request.method() == axum::http::Method::POST
+        && matches!(path, Some(EVENT_TIME_CHECKPOINT_PATH | entity::CHECKPOINT_PATH)))
+        .then(ProjectionCheckpointWait::default);
+    let event_time_read = path == Some(EVENT_TIME_QUERY_PATH);
+    let entity_read = path == Some(entity::QUERY_PATH);
+    if entity_read && tokio::time::Instant::now() >= deadline {
+        return admission_refusal(RecordError::Busy.into(), version);
+    }
+    let checkpoint_error = |error| if event_checkpoint { event_time_checkpoint_error(error) } else { error };
+    let read_timeout = || Error(StatusCode::TOO_MANY_REQUESTS, "busy", "event-time query deadline exceeded".into());
+    let (mut request, scope) = match tokio::time::timeout_at(deadline, admission::request(&service, request)).await {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => return admission_refusal(error, version),
+        Ok(Err(error)) => {
+            return admission_refusal(checkpoint_error(error), version);
+        }
         // No handler or owned data task has started. A previous attempt can
         // still be running, so callers must keep the original operation ID.
-        Err(_) => return admission_refusal(Error(StatusCode::TOO_MANY_REQUESTS, "busy", "admission deadline exceeded; retry the original operation identity".into()), version),
+        Err(_) => {
+            let error = if let Some(wait) = &checkpoint {
+                checkpoint_error(wait.timeout_error())
+            } else if entity_read {
+                RecordError::Busy.into()
+            } else if event_time_read {
+                read_timeout()
+            } else {
+                Error(StatusCode::TOO_MANY_REQUESTS, "busy", "admission deadline exceeded; retry the original operation identity".into())
+            };
+            return admission_refusal(error, version);
+        }
     };
+    if let Some(wait) = &checkpoint {
+        request.extensions_mut().insert(wait.0.clone());
+    }
     if request.uri().path().ends_with("/query")
         && request.uri().query().is_some_and(|q| !q.is_empty())
     {
         return bad("query parameters belong in the JSON body").into_response();
     }
     let principal = request.extensions().get::<Principal>().cloned();
+    let collection = request.extensions().get::<admission::RoutedCollection>().cloned();
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(event_time_read));
     let run = async move {
         match principal {
             Some(principal) => AUTHENTICATED.scope(principal.0, next.run(request)).await,
@@ -1860,14 +2265,20 @@ async fn request_admitted(
         }
     };
     let response =
-        match tokio::time::timeout_at(deadline, scope.clone().run(REQUEST_DEADLINE.scope(deadline, run))).await {
+        match tokio::time::timeout_at(deadline, scope.clone().run(
+            REQUEST_DEADLINE.scope(deadline, EVENT_TIME_READ.scope(read.clone(), ROUTED_COLLECTION.scope(collection, run))))).await {
             Ok(response) => response,
-            Err(_) => Error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "outcome_unknown",
-                "request deadline exceeded; retry the original operation identity".into(),
-            )
-            .into_response(),
+            Err(_) if entity_read => Error::from(RecordError::Busy).into_response(),
+            Err(_) if read.load(std::sync::atomic::Ordering::Acquire) => read_timeout().into_response(),
+            Err(_) => {
+                let error = if let Some(wait) = &checkpoint {
+                    checkpoint_error(wait.timeout_error())
+                } else {
+                    Error(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown",
+                        "request deadline exceeded; retry the original operation identity".into())
+                };
+                error.into_response()
+            }
         };
     let (parts, body) = response.into_parts();
     Response::from_parts(
@@ -1900,6 +2311,10 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/index/{id}/doc/{record_id}", get(read))
         .route("/api/v1/index/{id}/ingest", get(ingest_progress).post(ingest))
         .route("/api/v1/index/{id}/query", post(query))
+        .route(EVENT_TIME_QUERY_PATH, post(event_time_query))
+        .route(EVENT_TIME_CHECKPOINT_PATH, post(event_time_checkpoint))
+        .route(entity::QUERY_PATH, post(entity::query))
+        .route(entity::CHECKPOINT_PATH, post(entity::checkpoint))
         .route("/api/v1/index/{id}/iterator", post(iterate))
         .route("/api/v1/index/{id}/batch", post(batch))
         .route("/api/v1/index/{id}/group/replace", post(replace_group))
@@ -1950,7 +2365,7 @@ mod tests {
     #[tokio::test]
     async fn reclamation_waits_for_service_backup_before_catalog_lifecycle() {
         let (service,root,_) = setup().await;
-        let records = service.records.read().await.clone();
+        let records = service.records.snapshot().unwrap();
         let entry = service.catalog.listing("tenant").await.unwrap().remove(0);
         service.catalog.execute(CatalogRequest {operation_id:OperationId::new("delete-for-gc".into()),
             command:CatalogCommand::DeleteCollection {tenant_id:"tenant".into(),collection_id:"c".into()}}).await.unwrap();
@@ -1966,7 +2381,7 @@ mod tests {
         drop(backup_gate);
         assert!(!tokio::time::timeout(std::time::Duration::from_secs(10),reclaim).await.unwrap().unwrap().unwrap(),
             "the retained Record owner still protects the files");
-        service.records.write().await.clear();
+        service.records.remove(&entry.scope());
         tokio::time::timeout(std::time::Duration::from_secs(10),async {
             while !service.reclaim_collection(entry.clone()).await.unwrap() {tokio::task::yield_now().await;}
         }).await.unwrap();
@@ -1997,7 +2412,7 @@ mod tests {
         assert!(service.record("tenant","c").await.is_ok());
         drop(service);std::fs::remove_dir_all(root).unwrap();
     }
-    fn master_headers()->HeaderMap{
+    pub(super) fn master_headers()->HeaderMap{
         let mut headers=HeaderMap::new();headers.insert("apikey",STANDARD.encode(Sha256::digest(b"anyseek-unit-test-secret")).parse().unwrap());headers
     }
     pub(super) async fn setup() -> (Arc<Service>,PathBuf,HeaderMap) {
@@ -2115,7 +2530,7 @@ mod tests {
                 let service = Service::open_http(&path,std::num::NonZeroUsize::new(200).unwrap(), "anyseek-unit-test-secret").await.unwrap();
                 let config = record_config(serde_json::from_value(json!({"index_name":"test","schema":[{"field":"body","field_type":"Text"}]})).unwrap(),None).unwrap();
                 let partition = RecordPartition::create(&path.join("held-partition"),config).await.unwrap();
-                service.records.write().await.insert("held".into(),partition.clone());
+                service.records.install("held".into(), partition.clone()).ok().unwrap();
                 let mut shutdown = service.shutdown();
                 assert!(shutdown.wait().await.unwrap_err().contains("partition shutdown"));
                 drop(shutdown);
@@ -2178,17 +2593,200 @@ mod tests {
         let response=app.clone().oneshot(request).await.unwrap();let status=response.status();
         let value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap()).unwrap();(status,value)
     }
-    async fn namespace_api(app:&Router, method:&str, path:&str, tenant:&str, value:Option<Value>) -> (StatusCode, Value) {
+    pub(super) async fn namespace_api(app:&Router, method:&str, path:&str, tenant:&str, value:Option<Value>) -> (StatusCode, Value) {
+        let response = namespace_response(app, method, path, tenant, value).await;
+        let code=response.status();
+        let raw=axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap();
+        (code,serde_json::from_slice(&raw).unwrap())
+    }
+    pub(super) async fn namespace_response(app:&Router, method:&str, path:&str, tenant:&str, value:Option<Value>) -> Response {
         use tower::ServiceExt;
         let master=master_headers();
         let body=value.map(|v|serde_json::to_vec(&v).unwrap()).unwrap_or_default();
         let request=axum::http::Request::builder().method(method).uri(path)
             .header("apikey",master["apikey"].clone()).header(TENANT_HEADER,tenant)
             .header("content-type","application/json").body(Body::from(body)).unwrap();
-        let response=app.clone().oneshot(request).await.unwrap();let code=response.status();
-        let raw=axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap();
-        (code,serde_json::from_slice(&raw).unwrap())
+        app.clone().oneshot(request).await.unwrap()
     }
+    // Reading to EOF and checking the terminal chunk exercises the protected
+    // body and the socket handoff as well as the status returned by the router.
+    async fn point_tcp_get(address: std::net::SocketAddr, key: &str, path: &str) -> (StatusCode, Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\napikey: {key}\r\nX-AnySeek-Tenant: tenant\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers.lines().next().unwrap().split_whitespace().nth(1).unwrap();
+        let body = if headers.lines().any(|line| line == "transfer-encoding: chunked") {
+            let (size, bytes) = body.split_once("\r\n").unwrap();
+            let size = usize::from_str_radix(size, 16).unwrap();
+            assert_eq!(&bytes[size..], "\r\n0\r\n\r\n");
+            &bytes[..size]
+        } else {
+            body
+        };
+        (StatusCode::from_bytes(status.as_bytes()).unwrap(), serde_json::from_str(body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn point_reads_return_published_rows_while_batch_holds_admission() {
+        use std::time::Duration;
+
+        let (service, path, headers) = setup().await;
+        let key = headers["apikey"].to_str().unwrap();
+        let app = router(service.clone());
+        let sdk = local::LocalEngine::from_test_service(service.clone());
+        let record = service.record("tenant", "c").await.unwrap();
+        let root = path.join(service.catalog.collection_entry("tenant", "c").await.unwrap().directory());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let network_app = app.clone();
+        let transport = tokio::spawn(async move {
+            axum::serve(listener, network_app).with_graceful_shutdown(async {
+                let _ = stopped.await;
+            }).await.unwrap();
+        });
+        let batch = "/api/v1/index/c/batch";
+        let doc = "/api/v1/index/c/doc/r";
+        let missing = "/api/v1/index/c/doc/missing";
+        let write = |nonce: &str, id: &str, expected: Value, body: Option<&str>| {
+            json!({"writes": [{
+                "operation_id": OperationId::new(nonce.into()),
+                "record_id": id,
+                "expected": expected,
+                "document": body.map(|value| json!({"body":value})),
+            }]})
+        };
+        let wait_marker = |marker: PathBuf| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !marker.exists() { tokio::time::sleep(Duration::from_millis(1)).await; }
+            }).await.unwrap();
+        };
+        let (status, response) = tenant_api(&app, "POST", batch, key,
+            Some(write("seed", "r", json!("Absent"), Some("sealed")))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["results"][0]["receipt"]["version"], 1);
+        record.compact_journal().await.unwrap();
+        assert!(crate::record::tests::test_has_sealed_record_source(&record, "r").await);
+
+        let gate = root.join(".test-write-admission-pause");
+        std::fs::write(&gate, b"pause").unwrap();
+        let app_writer = app.clone();
+        let writer_key = key.to_owned();
+        let update = write("update", "r", json!({"Match":1}), Some("confirmed"));
+        let writer = tokio::spawn(async move {
+            tenant_api(&app_writer, "POST", batch, &writer_key, Some(update)).await
+        });
+        wait_marker(root.join(".test-write-admission-started")).await;
+        let reads = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                point_tcp_get(address, key, doc),
+                point_tcp_get(address, key, missing),
+                sdk.get("tenant", "c", "r"),
+                sdk.get("tenant", "c", "missing"),
+            )
+        }).await;
+        assert!(!writer.is_finished());
+        std::fs::remove_file(gate).unwrap();
+        let (status, response) = writer.await.unwrap();
+        let ((http, body), (http_miss, miss), sdk_row, sdk_miss) =
+            reads.expect("all four point reads must finish before write admission resumes");
+        assert_eq!(http, StatusCode::OK);
+        assert_eq!(body["document"]["body"], "sealed");
+        assert_eq!(http_miss, StatusCode::NOT_FOUND);
+        assert_eq!(miss["code"], "not_found");
+        assert_eq!(sdk_row.unwrap().unwrap().version, 1);
+        assert!(sdk_miss.unwrap().is_none());
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["results"][0]["receipt"]["version"], 2);
+        assert_eq!(point_tcp_get(address, key, doc).await.1["document"]["body"], "confirmed");
+        assert_eq!(sdk.get("tenant", "c", "r").await.unwrap().unwrap().version, 2);
+
+        let delete = write("delete", "r", json!({"Match":2}), None);
+        let (_, response) = tenant_api(&app, "POST", batch, key, Some(delete.clone())).await;
+        assert_eq!(response["results"][0]["receipt"]["version"], 3);
+        assert_eq!(tenant_api(&app, "POST", batch, key, Some(delete)).await.1, response);
+        assert_eq!(point_tcp_get(address, key, doc).await.0, StatusCode::NOT_FOUND);
+        assert!(sdk.get("tenant", "c", "r").await.unwrap().is_none());
+
+        let (clock, now) = crate::record::tests::test_clock(&record).await;
+        let mut ttl = write("ttl", "ttl", json!("Absent"), Some("expiring"));
+        ttl["writes"][0]["temporal"] = json!({"expire_at_ms": now + 50});
+        let (_, receipt) = tenant_api(&app, "POST", batch, key, Some(ttl)).await;
+        assert_eq!(receipt["results"][0]["receipt"]["version"], 1);
+        let ttl_doc = "/api/v1/index/c/doc/ttl";
+        assert_eq!(point_tcp_get(address, key, ttl_doc).await.0, StatusCode::OK);
+        assert!(sdk.get("tenant", "c", "ttl").await.unwrap().is_some());
+        for at in [now + 50, now + 10] {
+            clock.set(at);
+            assert_eq!(point_tcp_get(address, key, ttl_doc).await.0, StatusCode::NOT_FOUND);
+            assert!(sdk.get("tenant", "c", "ttl").await.unwrap().is_none());
+        }
+
+        let pause = root.join(".test-lexical-consumer-pause");
+        let consumer = root.join(".test-lexical-consumer-started");
+        let failure = root.join(".test-lexical-consumer-fail");
+        for (id, fail) in [("published", false), ("recoverable", true)] {
+            std::fs::write(&pause, b"pause").unwrap();
+            let app_writer = app.clone();
+            let writer_key = key.to_owned();
+            let value = write(id, id, json!("Absent"), Some("durable"));
+            let writer = tokio::spawn(async move {
+                tenant_api(&app_writer, "POST", batch, &writer_key, Some(value)).await
+            });
+            wait_marker(consumer.clone()).await;
+            let endpoint = format!("/api/v1/index/c/doc/{id}");
+            let mut http = std::pin::pin!(point_tcp_get(address, key, &endpoint));
+            let mut local = std::pin::pin!(sdk.get("tenant", "c", id));
+            let wait = Duration::from_millis(30);
+            let (http_pending, sdk_pending) = tokio::join!(
+                tokio::time::timeout(wait, &mut http),
+                tokio::time::timeout(wait, &mut local),
+            );
+            assert!(http_pending.is_err() && sdk_pending.is_err());
+            assert!(!writer.is_finished());
+            if fail {
+                std::fs::write(&failure, b"fail").unwrap();
+            }
+            std::fs::remove_file(&consumer).unwrap();
+            std::fs::remove_file(&pause).unwrap();
+            let (status, response) = tokio::time::timeout(Duration::from_secs(5), writer).await.unwrap().unwrap();
+            assert_eq!(status, StatusCode::OK);
+            let ((status, row), local) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(http, local)
+            }).await.unwrap();
+            if fail {
+                assert_eq!(response["results"][0]["code"], "durable_pending");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(row["code"], "recovery_required");
+                assert!(row.get("document").is_none());
+                assert_eq!(local.unwrap_err().code(), "recovery_required");
+                std::fs::remove_file(&failure).unwrap();
+            } else {
+                assert_eq!(response["results"][0]["receipt"]["version"], 1);
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(row["document"]["body"], "durable");
+                assert_eq!(local.unwrap().unwrap().version, 1);
+            }
+        }
+
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), transport).await.unwrap().unwrap();
+        drop(record);
+        drop(app);
+        drop(service);
+        tokio::time::timeout(Duration::from_secs(5), sdk.shutdown()).await.unwrap().unwrap();
+        let sdk = local::LocalEngine::open(&path, false).await.unwrap();
+        assert!(sdk.get("tenant", "c", "r").await.unwrap().is_none());
+        assert_eq!(sdk.get("tenant", "c", "recoverable").await.unwrap().unwrap().version, 1);
+        tokio::time::timeout(Duration::from_secs(5), sdk.shutdown()).await.unwrap().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[tokio::test]
     async fn group_http_replaces_replays_clears_and_preserves_independent_routes() {
         let (service,path,headers)=setup().await;
@@ -2208,8 +2806,14 @@ mod tests {
         let (status,replay)=tenant_api(&app,"POST","/api/v1/index/c/group/replace",key,Some(first)).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(replay,receipt);
         let partition=service.record("tenant","c").await.unwrap();
-        assert!(partition.get("b").await.unwrap().is_none());assert!(partition.get("c").await.unwrap().is_none());
-        assert!(partition.get("a").await.unwrap().is_some());assert!(partition.get("d").await.unwrap().is_some());
+        let sdk = local::LocalEngine::from_test_service(service.clone());
+        for (member, visible) in [("a", true), ("b", false), ("c", false), ("d", true)] {
+            let point = format!("/api/v1/index/c/doc/{member}");
+            assert_eq!(tenant_api(&app, "GET", &point, key, None).await.0,
+                if visible { StatusCode::OK } else { StatusCode::NOT_FOUND });
+            assert_eq!(sdk.get("tenant", "c", member).await.unwrap().is_some(), visible);
+        }
+        drop(sdk);
         let (status,current)=tenant_api(&app,"GET",uri,key,None).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(current,json!({"group_id":id,"group_version":2}));
         for (route,array) in [("batch","writes"),("ingest","records")] {
@@ -2687,6 +3291,9 @@ mod tests {
         let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), MAX_RESPONSE).await.unwrap()).unwrap();
         assert_eq!(value["code"], "recovery_required");
         assert!(value.get("document").is_none());
+        let sdk = local::LocalEngine::from_test_service(service.clone());
+        assert_eq!(sdk.get("tenant", "c", "existing").await.unwrap_err().code(), "recovery_required");
+        drop(sdk);
         assert!(protected_data(Ok(json!({"body":"must not escape"})),Some(data.clone())).is_err());
         assert!(protected_data::<Value>(Err(bad("ordinary error")),Some(data.clone())).is_err());
         for mut body in prepared_bodies {
@@ -2695,12 +3302,16 @@ mod tests {
         for error in [RecordError::DurablePending(1 + count as u64),RecordError::OutcomeUnknown("injected".into())] {
             let response=protected_data::<Value>(Err(error.clone().into()),Some(data.clone())).unwrap();
             assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[ERROR_CODE_HEADER], Error::from(error.clone()).1);
             let value:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),4096).await.unwrap()).unwrap();
             assert_eq!(value["code"],Error::from(error.clone()).1); assert_eq!(value.as_object().unwrap().len(),2);
             let mut body=protected_data::<Value>(Err(error.into()),Some(data.clone())).unwrap().into_body();
             assert!(matches!(std::future::poll_fn(|cx|Pin::new(&mut body).poll_frame(cx)).await,Some(Ok(_))));
         }
-        drop(record);drop(service);std::fs::remove_dir_all(path).unwrap();
+        drop(data);
+        drop(record);
+        service.shutdown().wait().await.unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[cfg(feature = "fault-injection")]
@@ -2819,7 +3430,7 @@ mod tests {
                     let entered = entered.clone();
                     async move {
                         entered.store(true, std::sync::atomic::Ordering::Release);
-                        encode_data_response(Ok(json!({"body":"must not escape"})), Some(data)).unwrap()
+                        encode_data_response(Ok(json!({"body":"must not escape"})), Some(TransportData::Record(data))).unwrap()
                     }
                 })), service.clone())
             } else { router(service.clone()) };
@@ -3037,7 +3648,7 @@ mod tests {
         let (mut service,path,headers) = setup().await;
         Arc::get_mut(&mut service).unwrap().request_timeout = std::time::Duration::from_millis(50);
         let app = router(service.clone());
-        let gate = service.records.write().await;
+        let (reached, release) = service.cold.test.preflight.pause_next();
         struct NeverRead;
         impl http_body::Body for NeverRead {
             type Data = Bytes; type Error = std::io::Error;
@@ -3049,7 +3660,8 @@ mod tests {
             .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(Body::new(NeverRead)).unwrap();
         let response = tokio::time::timeout(std::time::Duration::from_secs(2), app.clone().oneshot(request)).await.unwrap().unwrap();
         assert_eq!(response.status(),StatusCode::TOO_MANY_REQUESTS);
-        drop(response);drop(gate);
+        reached.await.unwrap();
+        drop(response);drop(release);
         let request = axum::http::Request::builder().uri("/api/v1/index/c")
             .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(Body::empty()).unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -3090,7 +3702,8 @@ mod tests {
         let service = Service::open_http(&path, std::num::NonZeroUsize::new(200).unwrap(), "anyseek-unit-test-secret")
             .await
             .unwrap();
-        assert_eq!(service.records.read().await.len(), 3);
+        assert!(service.records.is_empty());
+        assert_eq!(service.catalog.listing("tenant").await.unwrap().len(), 3);
         drop(service);
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -3099,7 +3712,12 @@ mod tests {
 fn openapi_document() -> Value {
     use utoipa::OpenApi;
     #[derive(utoipa::OpenApi)]
-    #[openapi(components(schemas(CreateIndexRequest, SearchRequestObject, CollectionCreate)))]
+    #[openapi(components(schemas(
+        CreateIndexRequest, SearchRequestObject, CollectionCreate, EventTimeRequest,
+        EventTimeCheckpointRequest, TimeVectorRequest, TimeVectorRecall, TimeTextRequest,
+        TimeAnnRequest, TimeEntityRequest, TimeEntityRecall, entity::EntityPathRequest,
+        entity::EntityCheckpointRequest, anyseek::record::EntityCandidatePaths
+    )))]
     struct Api;
     let mut doc = serde_json::to_value(Api::openapi()).unwrap();
     doc["openapi"] = json!("3.1.0");
@@ -3115,6 +3733,54 @@ fn openapi_document() -> Value {
     schemas.insert("TemporalFilter".into(),json!({"type":"object","additionalProperties":false,"properties":{"event":{"anyOf":[{"$ref":"#/components/schemas/TimeRange"},{"type":"null"}]},"ingested":{"anyOf":[{"$ref":"#/components/schemas/TimeRange"},{"type":"null"}]},"valid_at_ms":{"type":["integer","null"]}}}));
     schemas.get_mut("RecordWrite").unwrap()["properties"]["temporal"]=json!({"anyOf":[{"$ref":"#/components/schemas/TemporalMetadata"},{"type":"null"}]});
     schemas.get_mut("SearchRequestObject").unwrap()["properties"]["temporal"]=json!({"anyOf":[{"$ref":"#/components/schemas/TemporalFilter"},{"type":"null"}]});
+    schemas.get_mut("TimeVectorRequest").unwrap()["properties"]["temporal"]=json!({"anyOf":[{"$ref":"#/components/schemas/TemporalFilter"},{"type":"null"}]});
+    schemas.get_mut("TimeVectorRequest").unwrap()["properties"]["all"] = json!({"const":true});
+    schemas.get_mut("TimeVectorRequest").unwrap()["properties"]["count"] = json!({"const":false,"default":false});
+    schemas.get_mut("TimeTextRequest").unwrap()["properties"]["temporal"]=json!({"anyOf":[{"$ref":"#/components/schemas/TemporalFilter"},{"type":"null"}]});
+    schemas.get_mut("TimeTextRequest").unwrap()["properties"]["all"] = json!({"const":true});
+    schemas.get_mut("TimeTextRequest").unwrap()["properties"]["count"] = json!({"const":false,"default":false});
+    schemas.get_mut("TimeTextRequest").unwrap()["dependentRequired"] = json!({"query_vector":["all"],"all":["query_vector"]});
+    schemas.get_mut("TimeAnnRequest").unwrap()["properties"]["temporal"] = json!({"anyOf":[{"$ref":"#/components/schemas/TemporalFilter"},{"type":"null"}]});
+    schemas.get_mut("TimeAnnRequest").unwrap()["properties"]["count"] = json!({"const":false,"default":false});
+    schemas.get_mut("TimeAnnRequest").unwrap()["properties"]["nprobe"]["maximum"] = json!(MAX_MIXED_NPROBE);
+    schemas.get_mut("TimeAnnRequest").unwrap()["additionalProperties"] = json!(false);
+    schemas.get_mut("TimeVectorRecall").unwrap()["properties"]["time"] = json!({
+        "type":"object","additionalProperties":false,"required":["from_ms","to_ms"],
+        "properties":{"from_ms":{"type":"integer"},"to_ms":{"type":"integer"}}
+    });
+    let time = schemas["TimeVectorRecall"]["properties"]["time"].clone();
+    schemas.get_mut("TimeEntityRecall").unwrap()["properties"]["time"] = time;
+    schemas.get_mut("TimeEntityRequest").unwrap()["properties"]["temporal"] = json!({"anyOf":[{"$ref":"#/components/schemas/TemporalFilter"},{"type":"null"}]});
+    schemas.get_mut("TimeEntityRequest").unwrap()["properties"]["all"] = json!({"const":true});
+    schemas.get_mut("TimeEntityRequest").unwrap()["properties"]["count"] = json!({"const":false,"default":false});
+    schemas.get_mut("EventTimeRequest").unwrap()["properties"]["temporal"] = json!({
+        "type":"object","additionalProperties":false,"required":["event"],"properties":{
+            "event":{"type":"object","additionalProperties":false,"required":["from_ms","to_ms"],
+                "description":"Nonempty half-open UTC milliseconds range",
+                "properties":{"from_ms":{"type":"integer","minimum":-62135596800000i64},
+                              "to_ms":{"type":"integer","maximum":253402300800000i64}}},
+            "ingested":{"anyOf":[{"$ref":"#/components/schemas/TimeRange"},{"type":"null"}]},
+            "valid_at_ms":{"type":["integer","null"]}
+        }});
+    schemas.insert("EventTimeResult".into(), json!({
+        "type":"object","required":["visible_seq","evaluation_time_ms","hits"],"properties":{
+            "visible_seq":{"type":"integer","minimum":0},"evaluation_time_ms":{"type":"integer","minimum":0},
+            "hits":{"type":"array","maxItems":128,"description":"Descending event time, then ascending record ID. Documents contain only requested stored fields.",
+                "items":{"type":"object","required":["record_id","version","document","temporal","ingested_at_ms"],
+                    "properties":{"record_id":{"type":"string"},"version":{"type":"integer","minimum":1},
+                        "document":{"type":"object"},"temporal":{"$ref":"#/components/schemas/TemporalMetadata"},
+                        "ingested_at_ms":{"type":"integer","minimum":0},"expired_at_ms":{"type":["integer","null"]}}}}
+        }}));
+    let record = schemas["EventTimeResult"]["properties"]["hits"]["items"].clone();
+    schemas.insert("TimeVectorResult".into(), json!({
+        "type":"object","required":["visible_seq","evaluation_time_ms","count_total","hits"],"properties":{
+            "visible_seq":{"type":"integer","minimum":0},"evaluation_time_ms":{"type":"integer","minimum":0},
+            "count_total":{"type":"null"},"hits":{"type":"array","maxItems":64,"items":{
+                "type":"object","required":["record","score","channels"],"properties":{
+                    "record":record,"score":{"type":"number"},"channels":{"type":"array","minItems":1,"maxItems":4,
+                        "items":{"type":"object","required":["channel","rank","rank_basis","raw_score","rrf_contribution"],"properties":{
+                            "channel":{"enum":["time","lexical","vector","relation"]},"rank":{"type":"integer","minimum":0},"rank_basis":{"enum":["window_time","score","stable_adjacency"]},
+                            "raw_score":{"type":["number","null"]},"rrf_contribution":{"type":"number"}}}}}}}}}));
     schemas.insert("GroupRecord".into(),json!({"type":"object","additionalProperties":false,"required":["record_id","document"],"properties":{
         "record_id":{"type":"string"},"document":{"type":"object"},"temporal":{"anyOf":[{"$ref":"#/components/schemas/TemporalMetadata"},{"type":"null"}]}}}));
     schemas.insert("GroupReplace".into(),json!({"type":"object","additionalProperties":false,"required":["operation_id","group_id","expected_group_version","records"],"properties":{
@@ -3157,8 +3823,16 @@ fn openapi_document() -> Value {
             "/api/v1/index/{id}/query",
             "post",
             "Retrieve records and statistics from one view",
-            Some(json!({"$ref":"#/components/schemas/SearchRequestObject"})),
+            Some(json!({"oneOf":[{"$ref":"#/components/schemas/SearchRequestObject"},{"$ref":"#/components/schemas/TimeVectorRequest"},{"$ref":"#/components/schemas/TimeTextRequest"},{"$ref":"#/components/schemas/TimeAnnRequest"},{"$ref":"#/components/schemas/TimeEntityRequest"}]})),
         ),
+        (EVENT_TIME_QUERY_PATH, "post", "Query an opted-in pure event-time window",
+            Some(json!({"$ref":"#/components/schemas/EventTimeRequest"}))),
+        (EVENT_TIME_CHECKPOINT_PATH, "post", "Service administration: build a bounded local event-time checkpoint. Omit the tenant header and name the tenant in the body.",
+            Some(json!({"$ref":"#/components/schemas/EventTimeCheckpointRequest"}))),
+        (entity::QUERY_PATH, "post", "Query an opted-in directed entity hop in the authenticated tenant collection",
+            Some(json!({"$ref":"#/components/schemas/EntityPathRequest"}))),
+        (entity::CHECKPOINT_PATH, "post", "Service administration: build a bounded local entity checkpoint. Omit the tenant header and name the tenant in the body.",
+            Some(json!({"$ref":"#/components/schemas/EntityCheckpointRequest"}))),
         ("/api/v1/index/{id}/ingest", "post", "Commit 1..64 independent commands; continue after business rejection; indexes asynchronous",
             Some(json!({"type":"object","additionalProperties":false,"required":["records"],"properties":{"records":{"type":"array","minItems":1,"maxItems":64,"items":{"$ref":"#/components/schemas/RecordWrite"}}}}))),
         ("/api/v1/index/{id}/ingest", "get", "Record committed_seq and asynchronous lexical_seq/vector_seq", None),
@@ -3286,11 +3960,42 @@ fn openapi_document() -> Value {
                     "committed_seq":{"type":["integer","null"],"minimum":0},"lexical_seq":{"type":"integer","minimum":0},"vector_seq":{"type":"integer","minimum":0},
                     "index_error":{"type":["string","null"]},"recovery_required":{"type":"boolean"}}}}}});
         }
+        if path.ends_with("/event-time/query") {
+            operation["responses"]["200"] = json!({"description":"Exact bounded latest-first window at one cut",
+                "content":{"application/json":{"schema":{"$ref":"#/components/schemas/EventTimeResult"}}}});
+            operation["responses"]["400"] = json!({"description":"Invalid request (rejected), projection unavailable (event_time_unavailable), or work budget exceeded (event_time_budget)"});
+            operation["responses"]["429"] = json!({"description":"Temporary admission, publication, or deadline refusal (busy)"});
+            operation["responses"]["503"] = json!({"description":"Storage integrity or recovery failure (storage_error or recovery_required)"});
+        }
+        if path == "/api/v1/index/{id}/query" {
+            operation["description"] = json!("The explicit recall.time mode requires all=true and returns two-channel RRF at one local cut. The default query contract is unchanged.");
+            operation["responses"]["200"]["description"] = json!("Ordinary query response or bounded time/vector result");
+        }
+        if path == entity::QUERY_PATH {
+            operation["responses"]["200"] = json!({"description":"Canonical record identities and versions at one authorized cut",
+                "content":{"application/json":{"schema":{"$ref":"#/components/schemas/EntityCandidatePaths"}}}});
+            operation["responses"]["400"] = json!({"description":"Invalid keys, unavailable sidecar, or exhausted visit or work budget (rejected); no partial paths"});
+            operation["responses"]["403"] = json!({"description":"The original collection generation is unavailable to this tenant (unauthorized)"});
+            operation["responses"]["429"] = json!({"description":"Temporary admission, publication, expiry, or deadline refusal (busy)"});
+        }
+        if matches!(path, EVENT_TIME_CHECKPOINT_PATH | entity::CHECKPOINT_PATH) {
+            if path == EVENT_TIME_CHECKPOINT_PATH {
+                operation["description"] = json!("No operation ID. After a timeout, query the current projection before explicitly starting a new build. A successful query can use a previous projection and does not confirm the refresh.");
+            }
+            operation["responses"]["default"] = json!({"description":"JSON code/message error"});
+            operation["responses"]["200"] = json!({"description":"Published checkpoint cut",
+                "content":{"application/json":{"schema":{"type":"object","required":["indexed_seq"],
+                    "properties":{"indexed_seq":{"type":"integer","minimum":0}}}}}});
+            operation["responses"]["403"] = json!({"description":"Tenant-scoped credentials cannot request administrative construction"});
+            operation["responses"]["429"] = json!({"description":"Busy. A timeout before checkpoint admission does not start a build."});
+            operation["responses"]["503"] = json!({"description":"Build failure or outcome_unknown. After admission the wait can end while the build continues."});
+        }
         let mut params = vec![
             json!({"name":"apikey","in":"header","required":path!="/api/v1/live","schema":{"type":"string"}}),
         ];
         if !matches!(path, "/api/v1/live" | "/api/v1/backups" | "/api/v1/backups/{id}"
-            | "/api/v1/service-backups" | "/api/v1/service-restores" | "/api/v1/catalog/operation/{epoch}/{nonce}") {
+            | "/api/v1/service-backups" | "/api/v1/service-restores" | EVENT_TIME_CHECKPOINT_PATH | entity::CHECKPOINT_PATH
+            | "/api/v1/catalog/operation/{epoch}/{nonce}") {
             params.push(json!({"name":"X-AnySeek-Tenant","in":"header","required":true,
                 "description":"Tenant namespace supplied by the authenticated gateway; not a user credential.",
                 "schema":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,62}$"}}));

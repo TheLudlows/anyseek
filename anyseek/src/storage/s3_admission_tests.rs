@@ -20,7 +20,7 @@ async fn io_refusal_precedes_registered_put_and_preserves_head() {
     let reference = planned(&key, b"candidate");
     let scope = scope();
     scope.clone().run(async {
-        let held = scope.io().unwrap();
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         assert!(matches!(store.put_and_register(&mut authority, &key, b"candidate", 0).await, Err(UploadRegisterError::Admission(_))));
         assert!(matches!(backend.get(&ObjectPath::from(key.clone())).await, Err(object_store::Error::NotFound { .. })));
         assert_eq!(authority.read_head("test").unwrap().unwrap(), head);
@@ -42,7 +42,7 @@ async fn verified_buffer_releases_io_and_delete_refusal_keeps_retirement() {
     scope.clone().run(async {
         let reference = store.put_and_register(&mut authority, "test/orphan", b"body", 0).await.unwrap();
         let buffer = store.get_verified(&reference).await.unwrap();
-        let held = scope.io().unwrap(); // Returned Buffer retains bytes, never I/O capacity.
+        let held = crate::resources::saturate_io_for_test(&scope).await; // Returned Buffer retains bytes, never I/O capacity.
         assert_eq!(&buffer[..], b"body");
         assert!(authority.retire_object(&reference.key, 1, 1).unwrap());
         assert!(matches!(store.delete_retired(&mut authority, &reference.key, 1).await, Err(UploadRegisterError::Admission(_))));

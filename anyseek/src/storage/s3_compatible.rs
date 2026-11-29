@@ -589,9 +589,9 @@ mod tests {
             drop(buffer);
             assert!(scope.bytes(8).is_ok());
             drop(rest);
-            let first = scope.io().unwrap(); let second = scope.io().unwrap();
+            let held = resources::saturate_io_for_test(&scope).await;
             assert!(is_resource_error(&store.get_verified(&reference).await.unwrap_err()));
-            drop(first); drop(second);
+            drop(held);
             assert_eq!(store.get_verified(&reference).await.unwrap(),b"1234");
         }).await;
     }

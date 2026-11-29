@@ -104,6 +104,14 @@ pub(crate) struct PublishedSegment {
 }
 
 impl PublishedSegment {
+    pub(super) fn capture_vectors(&self, vector_rows: usize) -> Option<Arc<LiveView>> {
+        let current = self.current.lock().ok()?;
+        let published = current.as_ref()?;
+        // Physical vector ordinals never change in a published component.
+        (published.snapshot.upgrade()?.identities.len() == vector_rows)
+            .then(|| published.live.clone())
+    }
+
     pub(crate) async fn publish(segment: &RetrievalSegment) {
         let shard = segment.vector.read().await;
         let Some(active) = shard.active.as_ref() else { return };

@@ -3,6 +3,10 @@
 use super::state_memory::Shared;
 use super::*;
 use crate::storage::build_budget::reserve_memory;
+use std::{borrow::Cow, sync::{RwLock, RwLockReadGuard, Weak}};
+
+mod ttl;
+pub(super) use ttl::PreparedTtl;
 
 impl<T: Serialize> Shared<T> {
     pub(super) fn wire_bytes(&self) -> usize {
@@ -296,40 +300,17 @@ impl<'de> Deserialize<'de> for Operations {
         Ok(result)
     }
 }
-// Derived admission statistics are never serialized or trusted from a checkpoint.
-// Every replacement (including edit and recovery inserts) passes insert_shared.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct AdmissionCounts {
-    ttl: usize,
-}
-impl AdmissionCounts {
-    fn of(record: &Record) -> Self {
-        Self {
-            ttl: usize::from(temporal::live_ttl(record)),
-        }
-    }
-    fn replacing(self, old: Self, next: Self) -> Result<Self, RecordError> {
-        Ok(Self {
-            ttl: self
-                .ttl
-                .checked_sub(old.ttl)
-                .and_then(|n| n.checked_add(next.ttl))
-                .ok_or_else(|| storage("record admission count overflow"))?,
-        })
-    }
-}
-
 /// The previous row's contribution to logical counters. Publication can apply
 /// a prepared replacement without reading (or decoding) the old document.
 #[derive(Clone, Copy)]
 pub(super) struct PreviousRow {
     pub version: u64,
     pub bytes: usize,
-    counts: AdmissionCounts,
+    deadline: Option<u64>,
 }
 impl PreviousRow {
     pub(super) fn has_ttl(self) -> bool {
-        self.counts.ttl != 0
+        self.deadline.is_some()
     }
     pub(super) fn measure(record: &Record) -> Result<Self, RecordError> {
         Ok(Self::from_size(
@@ -341,18 +322,37 @@ impl PreviousRow {
         Self {
             version: record.version,
             bytes,
-            counts: AdmissionCounts::of(record),
+            deadline: ttl::live_deadline(record),
         }
     }
 }
-#[derive(Debug, Clone, Default)]
+type RecentRows = BTreeMap<String, Shared<Record>>;
+
+/// O(1) pin of the committed directory. Readers select a single source under
+/// the publication fence, then keep only that row or the sealed package.
+pub(super) struct RecordLookup {
+    base: Option<Weak<state_rows::Base>>,
+    recent: Weak<RwLock<RecentRows>>,
+}
+
+impl RecordLookup {
+    pub(super) fn source(&self, id: &str) -> Result<Option<RecordSource>, RecordError> {
+        let recent = self.recent.upgrade().ok_or(RecordError::RecoveryRequired)?;
+        let recent = recent.read().map_err(|_| RecordError::RecoveryRequired)?;
+        if let Some(row) = recent.get(id) {
+            return Ok(Some(RecordSource::Recent(row.clone())));
+        }
+        self.base.as_ref().map(|base| {
+            base.upgrade().map(RecordSource::Sealed).ok_or(RecordError::RecoveryRequired)
+        }).transpose()
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Records {
-    counts: AdmissionCounts,
-    // Conservative lower bound, not authority. Removal/extension may leave it
-    // early until the next candidate scan; insertion must never leave it late.
-    ttl_deadline_lower_bound: Option<u64>,
+    deadlines: ttl::Deadlines,
     base: Option<Arc<state_rows::Base>>,
-    values: BTreeMap<String, Shared<Record>>,
+    values: Arc<RwLock<RecentRows>>,
     bytes: usize,
     keys_bytes: usize,
     sealed_keys_bytes: usize,
@@ -360,7 +360,7 @@ pub(super) struct Records {
 }
 
 pub(super) enum CurrentRow<'a> {
-    Recent(&'a Shared<Record>),
+    Recent(Cow<'a, Shared<Record>>),
     Sealed(crate::storage::disk_records::Located<'a>),
 }
 
@@ -373,7 +373,7 @@ pub(super) enum RecordSource {
 impl RecordSource {
     pub(super) fn find(&self, id: &str) -> Result<Option<CurrentRow<'_>>, RecordError> {
         match self {
-            Self::Recent(row) => Ok(Some(CurrentRow::Recent(row))),
+            Self::Recent(row) => Ok(Some(CurrentRow::Recent(Cow::Borrowed(row)))),
             Self::Sealed(base) => base
                 .checkpoint
                 .find_sealed(id)
@@ -381,19 +381,15 @@ impl RecordSource {
                 .map_err(state_rows::read_error),
         }
     }
-    pub(super) fn still_selected(&self, records: &Records, id: &str) -> bool {
-        match self {
-            Self::Recent(row) => records
-                .values
-                .get(id)
-                .is_some_and(|selected| row.ptr_eq(selected)),
-            Self::Sealed(base) => {
-                !records.values.contains_key(id)
-                    && records
-                        .base
-                        .as_ref()
-                        .is_some_and(|selected| Arc::ptr_eq(base, selected))
-            }
+    pub(super) fn still_selected(&self, records: &Records, id: &str) -> Result<bool, RecordError> {
+        Ok(records.source(id)?.is_some_and(|source| self.same_source(&source)))
+    }
+
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Recent(a), Self::Recent(b)) => a.ptr_eq(b),
+            (Self::Sealed(a), Self::Sealed(b)) => Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
 }
@@ -408,6 +404,13 @@ impl CurrentRow<'_> {
         match self {
             Self::Recent(row) => row.document.is_some(),
             Self::Sealed(row) => row.metadata.is_live(),
+        }
+    }
+    fn deadline(&self) -> Option<u64> {
+        if self.live() {
+            self.temporal().expire_at_ms
+        } else {
+            None
         }
     }
     pub(super) fn temporal(&self) -> &TemporalMetadata {
@@ -457,26 +460,61 @@ impl CurrentRow<'_> {
         Ok(PreviousRow {
             version: self.version(),
             bytes,
-            counts: AdmissionCounts {
-                ttl: usize::from(self.live() && self.temporal().expire_at_ms.is_some()),
-            },
+            deadline: self.deadline(),
         })
     }
     pub(super) fn load(self, id: &str) -> Result<Shared<Record>, RecordError> {
         match self {
-            Self::Recent(row) => Ok(row.clone()),
+            Self::Recent(row) => Ok(row.into_owned()),
             Self::Sealed(row) => state_rows::decode(id, row, Shared::admit),
         }
     }
 }
 
+#[cfg(test)]
+impl Clone for Records {
+    fn clone(&self) -> Self {
+        self.try_clone().expect("reserve test Record state clone")
+    }
+}
+
 impl Records {
+    pub(super) fn try_clone(&self) -> Result<Self, RecordError> {
+        let deadlines = self.deadlines.try_clone()?;
+        Ok(Self {
+            deadlines,
+            base: self.base.clone(),
+            values: Arc::new(RwLock::new(self.recent_rows()?.clone())),
+            bytes: self.bytes,
+            keys_bytes: self.keys_bytes,
+            sealed_keys_bytes: self.sealed_keys_bytes,
+            count: self.count,
+        })
+    }
+
     pub(super) fn has_sealed_base(&self) -> bool {
         self.base.is_some()
     }
+    pub(super) fn event_time_base(&self) -> Option<&Arc<state_rows::Base>> {
+        self.base.as_ref().filter(|base| base.event_time.is_some())
+    }
+    pub(super) fn entity_base(&self) -> Option<&Arc<state_rows::Base>> {
+        self.base.as_ref().filter(|base| base.entity.is_some())
+    }
+    // Every changed identity since the sealed base, including tombstones,
+    // is present exactly once. The validated manifest replay, WAL recovery
+    // and live commits all use the same replacement path.
+    pub(super) fn recent_rows(&self) -> Result<RwLockReadGuard<'_, RecentRows>, RecordError> {
+        self.values.read().map_err(|_| RecordError::RecoveryRequired)
+    }
+
+    pub(super) fn lookup(&self) -> RecordLookup {
+        RecordLookup { base: self.base.as_ref().map(Arc::downgrade), recent: Arc::downgrade(&self.values) }
+    }
+
     #[cfg(test)]
     pub(super) fn recent_count(&self) -> usize {
-        self.values.len()
+        self.recent_rows().unwrap().len()
     }
     pub(super) fn from_base(base: state_rows::Base) -> Result<Self, RecordError> {
         let mut result = Self::default();
@@ -492,11 +530,10 @@ impl Records {
                 .checked_add(Self::key_bytes(id)?)
                 .ok_or(RecordError::Busy)?;
             result.count = result.count.checked_add(1).ok_or(RecordError::Busy)?;
-            result.counts = result
-                .counts
-                .replacing(AdmissionCounts::default(), account.counts)?;
-            if row.live() {
-                result.include_deadline(row.temporal().expire_at_ms);
+            if let Some(at) = account.deadline {
+                result
+                    .deadlines
+                    .insert(PreparedTtl::new(at, id, account.version)?);
             }
             Ok(())
         })?;
@@ -510,17 +547,9 @@ impl Records {
             .checked_add(1)
             .ok_or(RecordError::Busy)
     }
-    fn include_deadline(&mut self, next: Option<u64>) {
-        if let Some(next) = next {
-            self.ttl_deadline_lower_bound = Some(
-                self.ttl_deadline_lower_bound
-                    .map_or(next, |old| old.min(next)),
-            );
-        }
-    }
     pub(super) fn find(&self, id: &str) -> Result<Option<CurrentRow<'_>>, RecordError> {
-        if let Some(record) = self.values.get(id) {
-            return Ok(Some(CurrentRow::Recent(record)));
+        if let Some(record) = self.recent_rows()?.get(id) {
+            return Ok(Some(CurrentRow::Recent(Cow::Owned(record.clone()))));
         }
         match &self.base {
             Some(base) => Ok(base
@@ -534,17 +563,11 @@ impl Records {
     pub(super) fn load(&self, id: &str) -> Result<Option<Shared<Record>>, RecordError> {
         self.find(id)?.map(|record| record.load(id)).transpose()
     }
-    pub(super) fn sealed_source(&self, id: &str) -> Option<Arc<state_rows::Base>> {
-        self.base
-            .as_ref()
-            .filter(|_| !self.values.contains_key(id))
-            .cloned()
-    }
-    pub(super) fn source(&self, id: &str) -> Option<RecordSource> {
-        match self.values.get(id) {
+    pub(super) fn source(&self, id: &str) -> Result<Option<RecordSource>, RecordError> {
+        Ok(match self.recent_rows()?.get(id) {
             Some(row) => Some(RecordSource::Recent(row.clone())),
             None => self.base.clone().map(RecordSource::Sealed),
-        }
+        })
     }
 
     /// Visit the effective ordered table one row at a time while sharing its
@@ -555,8 +578,8 @@ impl Records {
         mut visit: impl FnMut(&str, CurrentRow<'_>) -> Result<bool, RecordError>,
     ) -> Result<(), RecordError> {
         use std::ops::Bound::{Excluded, Unbounded};
-        let mut recent = self
-            .values
+        let recent_rows = self.recent_rows()?;
+        let mut recent = recent_rows
             .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))
             .peekable();
         if let Some(base) = &self.base {
@@ -568,13 +591,13 @@ impl Records {
                 let key = id.as_str();
                 while recent.peek().is_some_and(|(id, _)| id.as_str() < key) {
                     let (id, row) = recent.next().unwrap();
-                    if !visit(id, CurrentRow::Recent(row))? {
+                    if !visit(id, CurrentRow::Recent(Cow::Borrowed(row)))? {
                         return Ok(());
                     }
                 }
                 if recent.peek().is_some_and(|(id, _)| id.as_str() == key) {
                     let (_, row) = recent.next().unwrap();
-                    if !visit(key, CurrentRow::Recent(row))? {
+                    if !visit(key, CurrentRow::Recent(Cow::Borrowed(row)))? {
                         return Ok(());
                     }
                 } else if !visit(key, CurrentRow::Sealed(row))? {
@@ -583,7 +606,7 @@ impl Records {
             }
         }
         for (id, row) in recent {
-            if !visit(id, CurrentRow::Recent(row))? {
+            if !visit(id, CurrentRow::Recent(Cow::Borrowed(row)))? {
                 break;
             }
         }
@@ -591,55 +614,49 @@ impl Records {
     }
 
     pub(super) fn may_have_due_ttl(&self, evaluation: u64) -> bool {
-        self.ttl_deadline_lower_bound
-            .is_some_and(|deadline| deadline <= evaluation)
+        self.deadlines.has_due(evaluation)
     }
+
     pub(super) fn visit_due_ttl(
-        &mut self,
+        &self,
         evaluation: u64,
-        mut visit: impl FnMut(&str, u64),
-    ) -> Result<bool, RecordError> {
-        if !self.may_have_due_ttl(evaluation) {
-            return Ok(false);
-        }
-        let mut earliest = None;
-        self.scan(None, |id, row| {
-            if let Some(deadline) = row.temporal().expire_at_ms.filter(|_| row.live()) {
-                earliest = Some(earliest.map_or(deadline, |old: u64| old.min(deadline)));
-                if deadline <= evaluation {
-                    visit(id, row.version());
-                }
+        mut visit: impl FnMut(&str, u64) -> Result<(), RecordError>,
+    ) -> Result<(), RecordError> {
+        for (at, id, version) in self.deadlines.due(evaluation) {
+            // Verify the effective row, including sealed lookups and recent
+            // overrides, before using a derived entry for statistics or WAL.
+            let row = self
+                .find(id)?
+                .ok_or_else(|| storage("TTL identity missing"))?;
+            if row.version() != version || row.deadline() != Some(at) {
+                return Err(storage("stale Record TTL entry"));
             }
-            Ok(true)
-        })?;
-        self.ttl_deadline_lower_bound = earliest;
-        Ok(true)
+            visit(id, version)?;
+        }
+        Ok(())
     }
+
     pub(super) fn live_ttl_count(&self) -> usize {
-        self.counts.ttl
+        self.deadlines.len()
     }
+
     pub(super) fn validate_counts(&self) -> Result<(), RecordError> {
-        let mut counts = AdmissionCounts::default();
-        let mut earliest = None;
-        self.scan(None, |_, row| {
-            if let Some(deadline) = row.temporal().expire_at_ms.filter(|_| row.live()) {
-                earliest = Some(earliest.map_or(deadline, |old: u64| old.min(deadline)));
-                counts =
-                    counts.replacing(AdmissionCounts::default(), AdmissionCounts { ttl: 1 })?;
+        let mut count = 0;
+        self.scan(None, |id, row| {
+            if let Some(at) = row.deadline() {
+                if !self.deadlines.matches(&(at, id.to_owned()), row.version()) {
+                    return Err(storage("Record TTL entry missing or stale"));
+                }
+                count += 1;
             }
             Ok(true)
         })?;
-        if earliest.is_some_and(|deadline| {
-            self.ttl_deadline_lower_bound
-                .is_none_or(|bound| bound > deadline)
-        }) {
-            return Err(storage("record TTL deadline lower bound invalid"));
-        }
-        if counts != self.counts {
+        if count != self.deadlines.len() {
             return Err(storage("record admission counts mismatch"));
         }
         Ok(())
     }
+
     pub(super) fn wire_length(&self) -> Result<usize, RecordError> {
         self.bytes
             .checked_add(self.keys_bytes)
@@ -651,7 +668,10 @@ impl Records {
         self.sealed_keys_bytes
     }
     pub(super) fn same_values(&self, other: &Self) -> Result<bool, RecordError> {
-        if self.len() != other.len() || self.bytes != other.bytes || self.counts != other.counts {
+        if self.len() != other.len()
+            || self.bytes != other.bytes
+            || self.live_ttl_count() != other.live_ttl_count()
+        {
             return Ok(false);
         }
         let same_base = match (&self.base, &other.base) {
@@ -659,13 +679,20 @@ impl Records {
             (Some(base), Some(other_base)) => Arc::ptr_eq(base, other_base),
             _ => false,
         };
-        if same_base && self.values.keys().eq(other.values.keys()) {
-            for ((ka, a), (kb, b)) in self.values.iter().zip(&other.values) {
-                if ka != kb || !a.same_value(b)? {
-                    return Ok(false);
-                }
+        if same_base {
+            if Arc::ptr_eq(&self.values, &other.values) {
+                return Ok(true);
             }
-            return Ok(true);
+            let values = self.recent_rows()?;
+            let other_values = other.recent_rows()?;
+            if values.keys().eq(other_values.keys()) {
+                for (a, b) in values.values().zip(other_values.values()) {
+                    if !a.same_value(b)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
         }
         let mut equal = true;
         self.scan(None, |id, row| {
@@ -687,12 +714,8 @@ impl Records {
         self.bytes
     }
     #[cfg(test)]
-    pub(super) fn get(&self, id: &str) -> Option<&Record> {
-        self.values.get(id).map(|v| &**v)
-    }
-    #[cfg(test)]
-    pub(super) fn values(&self) -> impl DoubleEndedIterator<Item = &Record> + ExactSizeIterator {
-        self.values.values().map(|v| &**v)
+    pub(super) fn get(&self, id: &str) -> Option<Shared<Record>> {
+        self.recent_rows().unwrap().get(id).cloned()
     }
     pub(super) fn insert(
         &mut self,
@@ -707,13 +730,15 @@ impl Records {
         value: Shared<Record>,
     ) -> Result<Option<Shared<Record>>, RecordError> {
         let previous = self.find(&id)?.map(|row| row.account(&id)).transpose()?;
-        self.replace_prepared(id, value, previous)
+        let ttl = PreparedTtl::for_record(&value)?;
+        self.replace_prepared(id, value, previous, ttl)
     }
     pub(super) fn replace_prepared(
         &mut self,
         id: String,
         value: Shared<Record>,
         previous: Option<PreviousRow>,
+        prepared_ttl: Option<PreparedTtl>,
     ) -> Result<Option<Shared<Record>>, RecordError> {
         if id != value.record_id {
             return Err(storage("record key differs from its identity"));
@@ -723,16 +748,22 @@ impl Records {
             .checked_sub(previous.map_or(0, |row| row.bytes))
             .and_then(|n| n.checked_add(value.wire_bytes()))
             .ok_or_else(|| storage("record replacement overflow"))?;
-        let counts = self.counts.replacing(
-            previous.map_or_else(AdmissionCounts::default, |row| row.counts),
-            AdmissionCounts::of(&value),
-        )?;
-        let next_deadline = temporal::live_ttl(&value)
-            .then_some(value.temporal.expire_at_ms)
-            .flatten();
-        let deadline = match (self.ttl_deadline_lower_bound, next_deadline) {
-            (Some(old), Some(next)) => Some(old.min(next)),
-            (old, next) => old.or(next),
+        if prepared_ttl.as_ref().map(PreparedTtl::metadata)
+            != ttl::live_deadline(&value).map(|at| (at, id.as_str(), value.version))
+        {
+            return Err(storage("Record TTL differs from its prepared entry"));
+        }
+        let id = if let Some((at, version)) =
+            previous.and_then(|row| row.deadline.map(|at| (at, row.version)))
+        {
+            let key = (at, id);
+            if !self.deadlines.matches(&key, version) {
+                return Err(storage("previous Record TTL differs from its entry"));
+            }
+            self.deadlines.remove(&key);
+            key.1
+        } else {
+            id
         };
         if previous.is_none() {
             self.keys_bytes = self
@@ -741,10 +772,12 @@ impl Records {
                 .ok_or(RecordError::Busy)?;
             self.count = self.count.checked_add(1).ok_or(RecordError::Busy)?;
         }
-        let previous = self.values.insert(id, value);
+        let previous = self.values.write().map_err(|_| RecordError::RecoveryRequired)?
+            .insert(id, value);
         self.bytes = bytes;
-        self.counts = counts;
-        self.ttl_deadline_lower_bound = deadline;
+        if let Some(prepared) = prepared_ttl {
+            self.deadlines.insert(prepared);
+        }
         Ok(previous)
     }
     #[cfg(test)]
@@ -757,12 +790,12 @@ impl Records {
         let old = self
             .get(id)
             .ok_or_else(|| storage("missing editable record"))?;
-        let bytes = checkpoint_codec::json_length(old)?
+        let bytes = checkpoint_codec::json_length(&old)?
             .checked_add(growth)
             .and_then(|n| (n as u64).checked_mul(32))
             .ok_or_else(|| storage("record copy growth overflow"))?;
         let mut lease = reserve_memory(bytes).map_err(memory_error)?;
-        let mut value = old.clone();
+        let mut value = (*old).clone();
         change(&mut value)?;
         self.insert_shared(id.to_owned(), Shared::from_admitted(value, &mut lease)?)?;
         Ok(())
@@ -772,7 +805,7 @@ impl Serialize for Records {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         if self.base.is_none() {
-            return self.values.serialize(s);
+            return self.recent_rows().map_err(serde::ser::Error::custom)?.serialize(s);
         }
         let mut map = s.serialize_map(Some(self.len()))?;
         self.scan(None, |id, row| {
@@ -802,7 +835,7 @@ mod admission_count_tests {
         records.validate_counts().unwrap();
         assert_eq!(
             records.live_ttl_count(),
-            records.values().filter(|r| temporal::live_ttl(r)).count()
+            records.recent_rows().unwrap().values().filter(|r| temporal::live_ttl(r)).count()
         );
     }
 
@@ -874,8 +907,7 @@ mod admission_count_tests {
     }
 
     #[test]
-    fn ttl_deadline_bound_skips_scan_and_tracks_early_update_extension_delete_restore() {
-        let mut state = State::default();
+    fn ttl_index_tracks_same_version_updates_extension_delete_and_restore() {
         let mut request =
             super::super::tests::write("deadline", "id", "alpha", ExpectedVersion::Any);
         request.temporal = Some(TemporalMetadata {
@@ -892,109 +924,86 @@ mod admission_count_tests {
             observed_epoch: 1,
             observed_time_ms: 1,
         };
+        let mut state = State::default();
         apply(&mut state, &applied).unwrap();
         let records = &mut state.records;
-        assert!(
-            !records
-                .visit_due_ttl(999, |_, _| panic!("early callback"))
-                .unwrap()
-        );
-        // Same-version changes still lower the bound, independent of identity version.
+        assert!(!records.may_have_due_ttl(999));
+
+        // Deadline replacement is needed even when the technical version stays the same.
         records
-            .edit("id", 0, |r| {
-                r.temporal.expire_at_ms = Some(100);
+            .edit("id", 0, |row| {
+                row.temporal.expire_at_ms = Some(100);
                 Ok(())
             })
             .unwrap();
         check(records);
         let mut due = Vec::new();
-        assert!(
-            records
-                .visit_due_ttl(100, |id, _| due.push(id.to_owned()))
-                .unwrap()
-        );
-        assert_eq!(due, ["id"]);
         records
-            .edit("id", 32, |r| {
-                r.temporal.expire_at_ms = Some(2000);
+            .visit_due_ttl(100, |id, version| {
+                due.push((id.to_owned(), version));
                 Ok(())
             })
             .unwrap();
-        assert_eq!(records.ttl_deadline_lower_bound, Some(100));
+        assert_eq!(due, [("id".to_owned(), 1)]);
+
+        records
+            .edit("id", 32, |row| {
+                row.temporal.expire_at_ms = Some(2000);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!records.may_have_due_ttl(1999));
+        let mut rebuilt: Records =
+            serde_json::from_slice(&serde_json::to_vec(records).unwrap()).unwrap();
+        assert!(records.same_values(&rebuilt).unwrap());
+        check(&rebuilt);
+        let mut n = 0;
+        rebuilt
+            .visit_due_ttl(2000, |_, _| {
+                n += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+
         assert!(
             records
-                .visit_due_ttl(100, |_, _| panic!("extended record expired"))
-                .unwrap()
-        );
-        assert_eq!(records.ttl_deadline_lower_bound, Some(2000));
-        assert!(
-            !records
-                .visit_due_ttl(1999, |_, _| panic!("unexpected scan"))
-                .unwrap()
-        );
-        let mut jumped = 0;
-        assert!(records.visit_due_ttl(10000, |_, _| jumped += 1).unwrap());
-        assert_eq!(jumped, 1);
-        let before = records.ttl_deadline_lower_bound;
-        assert!(
-            records
-                .edit("id", 0, |r| {
-                    r.temporal.expire_at_ms = Some(1);
+                .edit("id", 0, |row| {
+                    row.temporal.expire_at_ms = Some(1);
                     Err(storage("rollback"))
                 })
                 .is_err()
         );
-        assert_eq!(before, records.ttl_deadline_lower_bound);
+        assert!(!records.may_have_due_ttl(1999));
+        assert!(records.may_have_due_ttl(2000));
         records
-            .edit("id", 0, |r| {
-                r.document = None;
+            .edit("id", 0, |row| {
+                row.document = None;
                 Ok(())
             })
             .unwrap();
         check(records);
-        let restored: Records =
-            serde_json::from_slice(&serde_json::to_vec(records).unwrap()).unwrap();
-        assert_eq!(restored.ttl_deadline_lower_bound, None);
-        assert!(records.same_values(&restored).unwrap());
-        assert!(
-            records
-                .visit_due_ttl(2000, |_, _| panic!("deleted record expired"))
-                .unwrap()
-        );
-        assert!(
-            !records
-                .visit_due_ttl(u64::MAX, |_, _| panic!("empty scan"))
-                .unwrap()
-        );
-        let mut restored = Records::default();
-        // Invalid late/absent watermarks are detected by the recovery oracle.
-        restored
-            .insert(
-                "id".into(),
-                mutation::projected_record(
-                    None,
-                    &applied,
-                    applied.request.document.clone(),
-                    applied.request.temporal.clone().unwrap(),
-                ),
-            )
-            .unwrap();
-        restored.ttl_deadline_lower_bound = Some(1001);
-        assert!(restored.validate_counts().is_err());
-        restored.ttl_deadline_lower_bound = None;
-        assert!(restored.validate_counts().is_err());
-        let mut rebuilt: Records =
-            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
-        check(&rebuilt);
-        let mut n = 0;
-        assert!(rebuilt.visit_due_ttl(1000, |_, _| n += 1).unwrap());
-        assert_eq!(n, 1);
+        assert!(!records.may_have_due_ttl(u64::MAX));
+
+        let key = (2000, "id".to_owned());
+        rebuilt.deadlines.remove(&key);
+        assert!(rebuilt.validate_counts().is_err());
+        rebuilt
+            .deadlines
+            .insert(PreparedTtl::new(key.0, &key.1, 2).unwrap());
+        assert!(rebuilt.validate_counts().is_err());
+        assert!(matches!(
+            rebuilt.visit_due_ttl(2000, |_, _| panic!("stale callback")),
+            Err(RecordError::Storage(_))
+        ));
     }
 
     #[test]
     fn restored_admission_counts_reject_corrupt_derived_cache() {
         let mut records = Records::default();
-        records.counts.ttl = 1;
+        records
+            .deadlines
+            .insert(PreparedTtl::new(100, "missing", 1).unwrap());
         assert!(records.validate_counts().is_err());
         // Wire input carries only records; untrusted cached statistics cannot survive reload.
         let restored: Records =

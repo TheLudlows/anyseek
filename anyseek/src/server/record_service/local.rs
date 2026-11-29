@@ -1,5 +1,6 @@
 //! Direct local access to the same catalog and collection engine used by the server.
 pub use super::QueryResponse;
+pub use crate::record::{EntityCandidatePaths, EntityDirection};
 use super::*;
 use anyseek::resources::Lane;
 use std::num::NonZeroUsize;
@@ -24,6 +25,7 @@ pub enum LocalErrorKind {
 pub struct LocalError {
     kind: LocalErrorKind,
     code: &'static str,
+    guidance: Option<&'static str>,
 }
 
 impl LocalError {
@@ -39,12 +41,17 @@ impl LocalError {
         Self {
             kind: LocalErrorKind::Unavailable,
             code,
+            guidance: None,
         }
     }
 }
 impl std::fmt::Display for LocalError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code)
+        f.write_str(self.code)?;
+        if let Some(guidance) = self.guidance {
+            write!(f, ". {guidance}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for LocalError {}
@@ -60,6 +67,7 @@ impl From<Error> for LocalError {
         Self {
             kind,
             code: error.1,
+            guidance: None,
         }
     }
 }
@@ -77,6 +85,11 @@ enum Owner {
 }
 
 impl LocalEngine {
+    #[cfg(test)]
+    pub(super) fn from_test_service(service: Arc<Service>) -> Self {
+        Self { state: std::sync::Mutex::new(Owner::Open(service)) }
+    }
+
     /// Recover existing local collections, or create a catalog if allowed.
     /// The parent directory must exist. This opens a disk owner without a socket.
     pub async fn open(root: &FsPath, allow_create: bool) -> Result<Self, LocalError> {
@@ -227,6 +240,65 @@ impl LocalEngine {
         }).await
     }
 
+    /// Explicitly build the optional entity sidecar for one local collection cut.
+    /// The embedding host authorizes this operation. A cancelled waiter can
+    /// leave an admitted build running until its deadline.
+    pub async fn build_entity_adjacency(
+        &self,
+        tenant: &str,
+        collection: &str,
+    ) -> Result<u64, LocalError> {
+        self.run(
+            tenant,
+            collection,
+            Lane::Background,
+            async |service, tenant, id| {
+                let partition = service.record(&tenant, &id).await?;
+                let timeout = service.request_timeout;
+                let sequence = service
+                    .catalog
+                    .authorized_generation(tenant, id, partition.generation, move |_| async move {
+                        partition.build_entity_adjacency(timeout).await
+                    })
+                    .await??;
+                Ok(sequence)
+            },
+        )
+        .await
+    }
+
+    /// Discover one directed hop for an already authorized, isolated collection.
+    /// Checks the same authorized generation again at handoff. A changed
+    /// publication or reached TTL returns `busy` for the whole read.
+    /// An already reached request deadline returns `busy` before admission.
+    /// Read the retained result through its borrowed candidate accessors.
+    pub async fn query_entity_paths(
+        &self,
+        tenant: &str,
+        collection: &str,
+        direction: EntityDirection,
+        anchor: &str,
+        kind: &str,
+        visit_limit: usize,
+    ) -> Result<EntityCandidatePaths, LocalError> {
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        // Timeout polls the operation first, so an immediate result can win.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(LocalError::unavailable("busy"));
+        }
+        tokio::time::timeout_at(
+            deadline,
+            self.run(tenant, collection, Lane::Foreground, async move |service, tenant, id| {
+                let (paths, _) = entity::query_collection(
+                    &service, tenant, id, direction, (anchor, kind), visit_limit, deadline,
+                ).await?;
+                Ok(paths)
+            }),
+        )
+        .await
+        .map_err(|_| LocalError::unavailable("busy"))?
+    }
+
     /// Query a collection in process and return the admitted record view.
     pub async fn query(
         &self,
@@ -246,6 +318,78 @@ impl LocalEngine {
             },
         )
         .await
+    }
+
+    /// Build the optional event-time projection for one local collection cut.
+    /// The embedding host must authorize this administrative operation.
+    /// If admission is refused (`busy`) or the admitted result is unknown
+    /// (`outcome_unknown`), query the current projection first. A successful
+    /// query can use a previous projection and does not confirm a refresh.
+    /// An explicit new call starts a separate attempt.
+    pub async fn build_event_time_projection(&self, tenant: &str, collection: &str) -> Result<u64, LocalError> {
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        let wait = ProjectionCheckpointWait::default();
+        let admission = wait.0.clone();
+        let result = tokio::time::timeout_at(deadline, self.run(tenant, collection, Lane::Background,
+            async move |service, tenant, collection| {
+                build_event_time_collection(&service, tenant, collection, deadline, admission).await
+                    .map(|(sequence, _pin)| sequence)
+            })).await.unwrap_or_else(|_| Err(wait.timeout_error().into()));
+        result.map_err(|mut error| {
+            error.guidance = event_time_checkpoint_guidance(error.code);
+            error
+        })
+    }
+
+    /// Query the selected event-time projection with the catalog's stored-field policy.
+    pub async fn query_event_time(
+        &self, tenant: &str, collection: &str, request: EventTimeRequest,
+    ) -> Result<EventTimeResult, LocalError> {
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        tokio::time::timeout_at(deadline, self.run(tenant, collection, Lane::Foreground,
+            async move |service, tenant, collection| {
+                let (result, data) = query_event_time_collection(&service, tenant, collection, request, deadline).await?;
+                Ok(data.deliver_after_publication(|| result).await??)
+            })).await.map_err(|_| LocalError::unavailable("busy"))?
+    }
+
+    /// Fuse independent event time and exact-vector ranks at a single authorized cut.
+    pub async fn query_time_vector(
+        &self, tenant: &str, collection: &str, request: TimeVectorRequest,
+    ) -> Result<TimeVectorResult, LocalError> {
+        self.query_mixed_time(tenant, collection, MixedTimeRequest::Vector(request)).await
+    }
+
+    /// Fuse time and bounded text recall, optionally including an exact vector.
+    pub async fn query_time_text(
+        &self, tenant: &str, collection: &str, request: TimeTextRequest,
+    ) -> Result<TimeVectorResult, LocalError> {
+        self.query_mixed_time(tenant, collection, MixedTimeRequest::Text(request)).await
+    }
+
+    /// Fuse time with bounded unquantized F32 cosine ANN on one authorized cut.
+    pub async fn query_time_ann(
+        &self, tenant: &str, collection: &str, request: TimeAnnRequest,
+    ) -> Result<TimeVectorResult, LocalError> {
+        self.query_mixed_time(tenant, collection, MixedTimeRequest::Ann(request)).await
+    }
+
+    /// Fuse event time, one term, exact vectors and one declared entity hop.
+    pub async fn query_time_entity(
+        &self, tenant: &str, collection: &str, request: TimeEntityRequest,
+    ) -> Result<TimeVectorResult, LocalError> {
+        self.query_mixed_time(tenant, collection, MixedTimeRequest::Entity(request)).await
+    }
+
+    async fn query_mixed_time(
+        &self, tenant: &str, collection: &str, request: MixedTimeRequest,
+    ) -> Result<TimeVectorResult, LocalError> {
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        tokio::time::timeout_at(deadline, self.run(tenant, collection, Lane::Foreground,
+            async move |service, tenant, collection| {
+                let (result, data) = query_mixed_time_collection(&service, tenant, collection, request, deadline).await?;
+                Ok(deliver_after_publication(Some(&data), || result).await??)
+            })).await.map_err(|_| LocalError::unavailable("busy"))?
     }
 
     /// Read the current version of a publication group if present.

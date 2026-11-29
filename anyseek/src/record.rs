@@ -27,6 +27,7 @@ mod history;
 pub use history::HistoryRetention;
 pub use temporal::{TemporalMetadata, TemporalFilter, TimeRange};
 mod output;
+mod point;
 pub use output::DataOutputPermit;
 mod group_plan;
 pub use group_plan::{GroupReplace,GroupRecord,GroupReceipt};
@@ -39,6 +40,15 @@ pub use committed::{CommittedBatch, CommittedItem, CommittedProgress, Independen
 mod index_consumers;
 mod publication;
 mod query;
+mod entity_view;
+pub(crate) use entity_view::EntityFrameOutput;
+pub use entity_view::{
+    EntityAdjacencyView, EntityCandidate, EntityCandidatePaths, EntityCandidates, EntityDirection,
+    EntityMember, EntityNeighborCandidates, EntityRecall,
+};
+mod event_time_view;
+pub use event_time_view::{EventTimeResult, TimeVectorResult};
+pub(crate) use event_time_view::{EventTimeError, TimeMixedQuery, TimeVectorQuery};
 #[cfg(test)]
 mod disk_read_fixture;
 mod query_output;
@@ -65,6 +75,7 @@ mod anchor;
 mod anchor_image;
 mod package_pins;
 mod reclamation;
+mod residency;
 mod remote_checkpoint;
 pub(crate) mod build_budget;
 mod view;
@@ -331,6 +342,7 @@ struct Inner {
     healthy: bool,
     clock: Arc<dyn temporal::Clock>,
     evaluation_time_ms: u64,
+    observed_time: temporal::ObservedTime,
     output: Arc<std::sync::RwLock<output::OutputState>>,
     remote: Option<RemotePersistence>,
     archive: Option<local_archive::Policy>,
@@ -349,7 +361,10 @@ struct Inner {
 // release and permit old data to be delivered after a new owner deletes it.
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.output.write() { state.fenced = true; }
+        if let Ok(mut state) = self.output.write() {
+            state.fenced = true;
+            state.point = None;
+        }
     }
 }
 struct RemotePersistence {
@@ -743,13 +758,12 @@ impl Inner {
     }
     fn statistics(&self) -> Result<RecordStatistics, RecordError> {
         let mut active_records = self.locations.len();
-        if self.state.records.may_have_due_ttl(self.evaluation_time_ms) {
-            active_records = 0;
-            self.state.records.scan(None, |id, row| {
-                active_records += usize::from(row.visible(self.evaluation_time_ms) && self.locations.contains_key(id));
-                Ok(true)
-            })?;
-        }
+        self.state.records.visit_due_ttl(self.evaluation_time_ms, |id, _| {
+            // locations includes the published live versions until TTL
+            // retirement. An unindexed expired version cannot reduce the count.
+            active_records -= usize::from(self.locations.contains_key(id));
+            Ok(())
+        })?;
         Ok(RecordStatistics {
             evaluation_time_ms: self.evaluation_time_ms,            visible_seq: self.state.seq,
             active_records,
@@ -1036,7 +1050,7 @@ fn apply_prepared(state: &mut State, applied: &Applied, prepared: Option<state_m
     {
         return Err(storage("inconsistent committed record operation"));
     }
-    state.records.replace_prepared(r.record_id.clone(),prepared.record,prepared.previous)?;
+    state.records.replace_prepared(r.record_id.clone(),prepared.record,prepared.previous,prepared.ttl)?;
     state.operations.push_shared(prepared.operation)?;
     state.seq = applied.receipt.seq;
     state.epoch_watermark = state.epoch_watermark.max(applied.observed_epoch);
@@ -1364,35 +1378,38 @@ impl RecordPartition {
             .map_err(creation_error)?;
         let (index, ordinals) = build(path, &config, &state).await?;
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
+        let inner = Inner {
+            background:None,maintenance_requested:None,maintenance_scheduled:false,maintenance_pending:false,maintenance_compacted_bytes:None,maintenance_trim:None,anchor:None,payloads:Default::default(),
+            journal,
+            config,
+            state,
+            index,
+            locations: ordinals
+                .iter()
+                .enumerate()
+                .map(|(id, key)| (key.clone(), id))
+                .collect(),
+            ordinals,
+            snapshot_bytes: entry.len(),
+            healthy: true,
+            clock: temporal::clock()?,
+            evaluation_time_ms: 0,
+            observed_time: temporal::ObservedTime::default(),
+            output: output.clone(),
+            remote: None,
+            archive: None,
+            #[cfg(test)]
+            fail_after_durable: false,
+            #[cfg(test)]
+            fail_publication_stage: 0,
+            #[cfg(test)]
+            disk_read_fixture: None,
+        };
+        inner.publish_point_view(Some(false))?;
         Ok(Self {
             indexes: index_consumers::Cursors::recovered(0),
             output: output.clone(),
-            inner: Arc::new(Mutex::new(Inner {
-                background:None,maintenance_requested:None,maintenance_scheduled:false,maintenance_pending:false,maintenance_compacted_bytes:None,maintenance_trim:None,anchor:None,payloads:Default::default(),
-                journal,
-                config,
-                state,
-                index,
-                locations: ordinals
-                    .iter()
-                    .enumerate()
-                    .map(|(id, key)| (key.clone(), id))
-                    .collect(),
-                ordinals,
-                snapshot_bytes: entry.len(),
-                healthy: true,
-                clock: temporal::clock()?,
-                evaluation_time_ms: 0,
-                output,
-                remote: None,
-                archive: None,
-                #[cfg(test)]
-                fail_after_durable: false,
-                #[cfg(test)]
-                fail_publication_stage: 0,
-                #[cfg(test)]
-                disk_read_fixture: None,
-            })),
+            inner: Arc::new(Mutex::new(inner)),
             writer: Arc::new(Mutex::new(())),
             committed_queue: Arc::default(),
             admission: Arc::new(Semaphore::new(16)),
@@ -1501,11 +1518,9 @@ impl RecordPartition {
                 max_segments:index.component_count().await+1,
                 max_address_slots:capacity::address_slots()?,
             };
-            index.rotate_tail(tail,&mut ordinals,&mut locations,budget).await?;
+            index.rotate_tail(tail,&mut ordinals,&mut locations,budget,state.seq).await?;
         }
-        let output = Arc::new(std::sync::RwLock::new(output::OutputState {
-            revision: 0, fenced: false,
-        }));
+        let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let mut inner=Inner {
                 background:None,maintenance_requested:None,maintenance_scheduled:false,maintenance_pending:false,maintenance_compacted_bytes:None,maintenance_trim:None,anchor:selected,payloads,
                 journal,
@@ -1518,6 +1533,7 @@ impl RecordPartition {
                 healthy: true,
                 clock: temporal::clock()?,
                 evaluation_time_ms: 0,
+                observed_time: temporal::ObservedTime::default(),
                 output:output.clone(),
                 remote: None,
                 archive,
@@ -1553,6 +1569,7 @@ impl RecordPartition {
         validate_open_authority(&inner.config, &inner.state).await?;
         inner.reclaim_anchor_objects().await?;
         let indexes = index_consumers::Cursors::recovered(inner.state.seq);
+        inner.publish_point_view(Some(false))?;
         Ok(Self {output,indexes,committed_queue:Arc::default(),writer:Arc::new(Mutex::new(())),inner:Arc::new(Mutex::new(inner)),admission:Arc::new(Semaphore::new(16))})
     }
     /// Execute a one-item synchronous batch: success is durable and searchable.
@@ -1595,57 +1612,7 @@ impl RecordPartition {
     }
     /// Get the exact live record from a complete published view.
     pub async fn get(&self, id: &str) -> Result<Option<Record>, RecordError> {
-        let _permit = self
-            .admission
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| RecordError::Busy)?;
-        let mut inner = self.inner.lock().await;
-        inner.observe_time()?;
-        if !inner.healthy {
-            return Err(RecordError::RecoveryRequired);
-        }
-        #[cfg(test)]
-        if let Some(pin) = disk_read_fixture::Pinned::capture(&inner)? {
-            let barrier = self.output_permit()?;
-            drop(inner);
-            let id = id.to_owned();
-            let (pin, row) = crate::resources::spawn_blocking(move || {
-                let row = pin.read(&id)?;
-                Ok::<_, RecordError>((pin, row))
-            }).await.map_err(storage)??;
-            let mut inner = self.inner.lock().await;
-            pin.validate(&mut inner)?;
-            return barrier.deliver(|| row.filter(|row| temporal::visible(row, inner.evaluation_time_ms)));
-        }
-        if !inner.locations.contains_key(id) {
-            return Ok(None);
-        }
-        if let Some(base) = inner.state.records.sealed_source(id) {
-            let barrier = self.output_permit()?;
-            let cut = inner.state.seq;
-            let evaluation = inner.evaluation_time_ms;
-            let read_id = id.to_owned();
-            let pinned = base.clone();
-            drop(inner);
-            let record = crate::resources::spawn_blocking(move || {
-                let row = pinned.checkpoint.find_sealed(&read_id).map_err(state_rows::read_error)?
-                    .ok_or_else(|| storage("published record missing from sealed directory"))?;
-                if !row.metadata.visible(evaluation) { return Ok(None); }
-                state_rows::decode(&read_id, row, |record| Ok(Some(record)))
-            }).await.map_err(storage)??;
-            let mut inner = self.inner.lock().await;
-            inner.observe_time()?;
-            // An unrelated write cannot change this key in a still selected
-            // base. A changed key or newer base requires a fresh observation.
-            if inner.state.seq != cut && !inner.state.records.sealed_source(id)
-                .is_some_and(|selected| Arc::ptr_eq(&base, &selected)) {
-                return Err(RecordError::Busy);
-            }
-            return barrier.deliver(|| record.filter(|row| temporal::visible(row, inner.evaluation_time_ms)));
-        }
-        Ok(inner.state.records.load(id)?.as_deref()
-            .filter(|row| temporal::visible(row, inner.evaluation_time_ms)).cloned())
+        Ok(self.get_with_output(id).await?.0)
     }
     /// Inspect visibility without returning stale/deleted original content.
     pub async fn record_status(&self, id: &str) -> Result<Option<RecordStatus>, RecordError> {
@@ -1858,7 +1825,7 @@ impl RecordPartition {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::index::{
         Clustering, FieldLengthNormalization, FrequentwordType,
@@ -1873,7 +1840,7 @@ mod tests {
             .admit("journal-contention".into(), crate::resources::Lane::Background, 0).unwrap();
         let p = scope.clone().run(RecordPartition::create(&location, config())).await.unwrap();
         let request = write("contended-frame", "a", "alpha", ExpectedVersion::Absent);
-        let held = crate::resources::hold_io_for_test(&scope).await;
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         let release = async { tokio::time::sleep(std::time::Duration::from_millis(20)).await; drop(held); };
         let operation = scope.clone().run(p.write(request.clone()));
         let (_, receipt) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(release, operation) }).await.unwrap();
@@ -1992,17 +1959,35 @@ mod tests {
         std::fs::remove_dir_all(location).unwrap();
     }
 
-    struct TestClock(std::sync::atomic::AtomicU64);
+    pub(crate) struct TestClock(std::sync::atomic::AtomicU64);
     impl temporal::Clock for TestClock {
         fn now_ms(&self) -> Result<u64, RecordError> { Ok(self.0.load(std::sync::atomic::Ordering::SeqCst)) }
     }
     impl TestClock {
-        fn set(&self, value:u64) { self.0.store(value,std::sync::atomic::Ordering::SeqCst); }
+        pub(crate) fn set(&self, value:u64) { self.0.store(value,std::sync::atomic::Ordering::SeqCst); }
     }
-    async fn test_clock(p:&RecordPartition) -> (Arc<TestClock>,u64) {
+    pub(crate) async fn test_clock(p:&RecordPartition) -> (Arc<TestClock>,u64) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let clock=Arc::new(TestClock(std::sync::atomic::AtomicU64::new(now)));
-        p.inner.lock().await.clock=clock.clone(); (clock,now)
+        p.inner.lock().await.set_clock(clock.clone()); (clock,now)
+    }
+    pub(crate) async fn test_has_sealed_record_source(p: &RecordPartition, id: &str) -> bool {
+        matches!(
+            p.inner.lock().await.state.records.source(id).unwrap(),
+            Some(state_values::RecordSource::Sealed(_))
+        )
+    }
+    pub(crate) async fn seal_test_cache_tail(p: &RecordPartition) -> usize {
+        let _writer = p.writer.lock().await;
+        let mut inner = p.inner.lock().await;
+        let certificate = inner.anchor.as_ref().unwrap().identity().to_owned();
+        inner.replay_context().stage_stable_tail().await.unwrap();
+        assert_eq!(inner.anchor.as_ref().unwrap().identity(), certificate);
+        let mut frozen = 0;
+        for component in inner.index.components().await {
+            frozen += usize::from(component.read().await.vector_levels > 0);
+        }
+        frozen
     }
     pub(super) async fn wait_maintenance_idle(p:&RecordPartition) {
         maintenance_idle_with_deadline(p,std::time::Duration::from_secs(20)).await
@@ -2213,6 +2198,7 @@ mod tests {
                 while PartitionJournal::validate_initial(size,minimum).is_err(){minimum+=1;}
                 if inner.config.max_journal_bytes==minimum {break;}inner.config.max_journal_bytes=minimum;
             }
+            inner.snapshot_bytes = checkpoint_codec::length(&inner.config, &inner.state).unwrap();
         }
         clock.set(now+7*86_400_000);settle_maintenance(&p).await;
         let inner=p.inner.lock().await;assert!(inner.healthy);assert_eq!(inner.state.history.floor,0);
@@ -2351,6 +2337,103 @@ mod tests {
         let p=RecordPartition::open(&root,config().max_journal_bytes).await.unwrap();
         assert_eq!(p.get("s").await.unwrap().unwrap().version,5);
         p.finish_service_shutdown().await.unwrap();drop(p);std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ttl_statistics_follow_group_and_record_changes_through_recovery() {
+        async fn check(p: &RecordPartition, expected: usize, time: u64, seq: u64) {
+            let stats = p.statistics().await.unwrap();
+            let result = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 1).await.unwrap();
+            assert_eq!((stats.active_records, stats.evaluation_time_ms, stats.visible_seq), (expected, time, seq));
+            assert_eq!(result.count_total, expected);
+            assert_eq!(result.hits.len(), 1);
+            assert_eq!(result.statistics.active_records, stats.active_records);
+            assert_eq!(result.evaluation_time_ms, time);
+            assert_eq!(result.visible_seq, seq);
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("records");
+        let settings = config();
+        let budget = settings.max_journal_bytes;
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let (clock, now) = test_clock(&p).await;
+        let first = now + 100;
+        let last = now + 200;
+        let temporal = |expire_at_ms| Some(TemporalMetadata { expire_at_ms, ..Default::default() });
+        for id in ["move", "clear", "keep"] {
+            let mut request = write(id, id, "alpha", ExpectedVersion::Absent);
+            request.temporal = temporal((id != "keep").then_some(first));
+            p.write(request).await.unwrap();
+        }
+        let group = |nonce, expected_group_version, members: &[&str]| GroupReplace {
+            operation_id: OperationId::new(String::from(nonce)),
+            group_id: "ttl-group".into(),
+            expected_group_version,
+            records: members.iter().map(|id| GroupRecord {
+                record_id: (*id).into(),
+                document: write("unused", id, "alpha", ExpectedVersion::Any).document.unwrap(),
+                temporal: temporal(Some(first)),
+            }).collect(),
+        };
+        p.replace_group(group("initial-group", 0, &["gone", "due"])).await.unwrap();
+        let mut extension = write("extend", "move", "alpha", ExpectedVersion::Match(1));
+        extension.temporal = temporal(Some(last));
+        let extended = p.write(extension.clone()).await.unwrap();
+        let mut clear = write("remove-ttl", "clear", "alpha", ExpectedVersion::Match(1));
+        clear.temporal = temporal(None);
+        p.write(clear).await.unwrap();
+        let replacement = group("withdraw-member", 1, &["due"]);
+        let replaced = p.replace_group(replacement.clone()).await.unwrap();
+        check(&p, 4, now, replaced.seq).await;
+        wait_maintenance_idle(&p).await;
+        p.finish_service_shutdown().await.unwrap();
+        drop(p);
+
+        // Reopen the WAL, including both ordinary decisions and an atomic group.
+        let p = RecordPartition::open(&root, budget).await.unwrap();
+        p.inner.lock().await.set_clock(clock.clone());
+        assert_eq!(p.write(extension).await.unwrap(), extended);
+        assert_eq!(p.replace_group(replacement).await.unwrap(), replaced);
+        check(&p, 4, now, replaced.seq).await;
+        p.compact_journal().await.unwrap();
+        p.finish_service_shutdown().await.unwrap();
+        drop(p);
+
+        let p = RecordPartition::open(&root, budget).await.unwrap();
+        let writer = p.writer.lock().await;
+        {
+            let mut inner = p.inner.lock().await;
+            inner.set_clock(clock.clone());
+            assert!(inner.state.records.has_sealed_base());
+            assert_eq!(inner.state.records.recent_count(), 0);
+            assert_eq!(inner.state.records.live_ttl_count(), 2);
+        }
+        let cut = p.recovery_identity().await.unwrap();
+        clock.set(first - 1);
+        check(&p, 4, first - 1, replaced.seq).await;
+        clock.set(first);
+        check(&p, 3, first, replaced.seq).await;
+        {
+            let mut inner = p.inner.lock().await;
+            let row = inner.state.records.find("due").unwrap().unwrap();
+            assert_eq!(row.version(), 2);
+            assert!(row.live());
+            assert!(row.expired_at_ms().is_none());
+            // An expired record without a published location must not be
+            // subtracted from the count a second time.
+            let ordinal = inner.locations.remove("due").unwrap();
+            assert_eq!(inner.statistics().unwrap().active_records, 3);
+            inner.locations.insert("due".into(), ordinal);
+        }
+        clock.set(last);
+        check(&p, 2, last, replaced.seq).await;
+        assert_eq!(p.recovery_identity().await.unwrap(), cut);
+        drop(writer);
+        settle_maintenance(&p).await;
+        assert_eq!(p.statistics().await.unwrap().active_records, 2);
+        assert_eq!(p.inner.lock().await.state.records.live_ttl_count(), 0);
+        p.finish_service_shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -4042,7 +4125,7 @@ mod tests {
         use crate::storage::object_log::TailError;
         let scope = Arc::new(crate::resources::Governor::default())
             .admit("typed-refusal".into(), crate::resources::Lane::Background, 0).unwrap();
-        let _held = scope.io().unwrap();
+        let _held: Vec<_> = std::iter::from_fn(|| scope.io().ok()).collect();
         assert!(matches!(RemoteCommitError::from(TailError::Admission(scope.io().err().unwrap())), RemoteCommitError::Busy));
         let backend = object_store::Error::Generic { store: "test-backend", source: Box::new(scope.io().err().unwrap()) };
         assert!(matches!(RemoteCommitError::from(TailError::ObjectStore(backend)), RemoteCommitError::Unknown(_)));
@@ -4070,7 +4153,7 @@ mod tests {
         let before = backend.list(None).try_collect::<Vec<_>>().await.unwrap().len();
         let scope = Arc::new(crate::resources::Governor::default())
             .admit("quota-record".into(), crate::resources::Lane::Background, 0).unwrap();
-        let held = scope.io().unwrap();
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         let request = write("quota-retry", "a", "alpha", ExpectedVersion::Absent);
         assert!(matches!(scope.clone().run(p.write(request.clone())).await, Err(RecordError::Busy)));
         assert_eq!(backend.list(None).try_collect::<Vec<_>>().await.unwrap().len(), before);
@@ -4176,7 +4259,7 @@ mod tests {
             let mut inner = recovered.inner.lock().await;
             let future = inner.state.time_watermark_ms
                 .saturating_add(9 * 86_400_000);
-            inner.clock = Arc::new(TestClock(std::sync::atomic::AtomicU64::new(future)));
+            inner.set_clock(Arc::new(TestClock(std::sync::atomic::AtomicU64::new(future))));
             assert!(matches!(inner.trim_history(future).await, Err(RecordError::Busy)));
         }
         recovered.kick_maintenance().await;

@@ -222,7 +222,7 @@ impl PreparedExpiration {
 
     pub(super) fn install(self, state: &mut State, event: Expiration) -> Result<(), RecordError> {
         for (previous, record) in self.replacements {
-            state.records.replace_prepared(record.record_id.clone(), record, Some(previous))?;
+            state.records.replace_prepared(record.record_id.clone(), record, Some(previous), None)?;
         }
         state.seq = event.seq;
         state.time_watermark_ms = event.evaluation_time_ms;
@@ -254,17 +254,33 @@ pub(super) fn checked_time(clock: &dyn Clock, floor: u64) -> Result<u64, RecordE
     }
     Ok(now.max(floor))
 }
+
+/// Process-local high water shared by Record decisions and response delivery.
+/// Individual operations still use the evaluation captured under Inner.
+#[derive(Clone, Default)]
+pub(super) struct ObservedTime(Arc<std::sync::atomic::AtomicU64>);
+
+impl ObservedTime {
+    pub(super) fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn advance(&self, evaluation: u64) -> u64 {
+        self.0.fetch_max(evaluation, std::sync::atomic::Ordering::AcqRel).max(evaluation)
+    }
+}
+
 impl Inner {
     fn trusted_evaluation_time(&self) -> Result<u64, RecordError> {
         if !self.healthy {
             return Err(RecordError::RecoveryRequired);
         }
-        Ok(checked_time(self.clock.as_ref(), self.state.time_watermark_ms)?.max(self.evaluation_time_ms))
+        checked_time(self.clock.as_ref(), self.state.time_watermark_ms)
     }
 
     /// Observation is transient and never edits canonical State, WAL or indexes.
     pub(super) fn observe_time(&mut self) -> Result<u64, RecordError> {
-        let evaluation=self.trusted_evaluation_time()?;
+        let evaluation = self.observed_time.advance(self.trusted_evaluation_time()?);
         self.evaluation_time_ms=evaluation;
         Ok(evaluation)
     }
@@ -272,14 +288,16 @@ impl Inner {
     pub(super) async fn expire_due(&mut self) -> Result<(), RecordError> {
         let evaluation=self.observe_time()?;
         let mut targets = Vec::new();
-        self.state.records.visit_due_ttl(evaluation, |id, version| targets.push(ExpiredTarget {
-            record_id: id.to_owned(),
-            previous_version: version,
-        }))?;
+        self.state.records.visit_due_ttl(evaluation, |id, version| {
+            targets.push(ExpiredTarget {record_id: id.to_owned(), previous_version: version});
+            Ok(())
+        })?;
         if targets.is_empty() {
             self.evaluation_time_ms = evaluation;
             return Ok(());
         }
+        // Keep the existing record-ID order in the durable expiration frame.
+        targets.sort_unstable_by(|a, b| a.record_id.cmp(&b.record_id));
         let event = Expiration {
             seq: self
                 .state
@@ -333,10 +351,7 @@ impl Inner {
         checkpoint_codec::assert_full_length(&self.config, &self.state, snapshot_bytes).await?;
         self.snapshot_bytes = snapshot_bytes;
         self.evaluation_time_ms = evaluation;
-        self.output
-            .write()
-            .map_err(|_| RecordError::DurablePending(seq))?
-            .fenced = false;
+        self.publish_point_view(Some(false)).map_err(|_| RecordError::DurablePending(seq))?;
         self.healthy = true;
         #[cfg(feature = "fault-injection")]
         if std::env::var("ANYSEEK_TEMPORAL_FAULT").ok().as_deref() == Some("crash_after_visible")
@@ -437,16 +452,9 @@ pub(super) fn filters(filter: TemporalFilter) -> Result<Vec<FacetFilter>, Record
     let mut filters = Vec::new();
     for (field, range) in [(FIELDS[0], filter.event), (FIELDS[1], filter.ingested)] {
         if let Some(range) = range {
-            let from = range.from_ms.unwrap_or(MIN_TIME);
-            let to = range.to_ms.unwrap_or(MAX_TIME as i64 + 1);
-            if from < MIN_TIME || to > MAX_TIME as i64 + 1 || from >= to {
-                return Err(RecordError::Rejected(
-                    "time range must be nonempty [from_ms,to_ms) within supported UTC range".into(),
-                ));
-            }
             filters.push(FacetFilter::Int {
                 field: field.into(),
-                filter: from..to,
+                filter: checked_range(range)?,
             });
         }
     }
@@ -466,6 +474,37 @@ pub(super) fn filters(filter: TemporalFilter) -> Result<Vec<FacetFilter>, Record
         });
     }
     Ok(filters)
+}
+
+fn checked_range(range: TimeRange) -> Result<std::ops::Range<i64>, RecordError> {
+    let from = range.from_ms.unwrap_or(MIN_TIME);
+    let to = range.to_ms.unwrap_or(MAX_TIME as i64 + 1);
+    if from < MIN_TIME || to > MAX_TIME as i64 + 1 || from >= to {
+        return Err(RecordError::Rejected(
+            "time range must be nonempty [from_ms,to_ms) within supported UTC range".into(),
+        ));
+    }
+    Ok(from..to)
+}
+
+pub(super) fn event_window(
+    mut request: TemporalFilter,
+) -> Result<(std::ops::Range<i64>, Vec<FacetFilter>), RecordError> {
+    let event = request.event.take()
+        .filter(|range| range.from_ms.is_some() && range.to_ms.is_some())
+        .ok_or_else(|| RecordError::Rejected("event-time query requires both event range endpoints".into()))?;
+    Ok((checked_range(event)?, filters(request)?))
+}
+
+pub(super) fn matches_indexed_time(
+    predicates: &[FacetFilter], metadata: &TemporalMetadata, ingested_at_ms: u64,
+) -> bool {
+    let values = indexed_values(metadata, ingested_at_ms);
+    predicates.iter().all(|predicate| {
+        let FacetFilter::Int { field, filter } = predicate else { return false; };
+        FIELDS.iter().position(|name| field == name)
+            .is_some_and(|slot| filter.contains(&values[slot]))
+    })
 }
 
 /// Authenticated checkpoint summary of a fully validated committed-time prefix.

@@ -265,8 +265,8 @@ mod tests {
         let root=inner.journal.root().to_owned();
         let (tail,_)=build_at(&root,&root.join(format!("cache-{:032x}",rand::random::<u128>())),&inner.config,&State::default()).await.unwrap();
         let budget=view::RotationBudget{max_segments:16,max_address_slots:capacity::address_slots().unwrap()};
-        let Inner{index,ordinals,locations,..}=&mut *inner;
-        index.seal_cache_into_successor(tail,ordinals,locations,budget).await.unwrap();
+        let Inner{index,ordinals,locations,state,..}=&mut *inner;
+        index.seal_cache_into_successor(tail,ordinals,locations,budget,state.seq).await.unwrap();
     }
     async fn fixture(path:&Path)->RecordPartition {
         let p=RecordPartition::create(path,config()).await.unwrap();

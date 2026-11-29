@@ -13,6 +13,210 @@ use utoipa::ToSchema;
 /// Initial HTTP ANN budget; calibrated on the fixed MIRACL Chinese train subset.
 pub const DEFAULT_NPROBE: usize = 200;
 
+/// Query one authenticated event-time projection. Both event endpoints are required.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EventTimeRequest {
+    /// Event range with optional ingestion and validity predicates.
+    #[schema(value_type = Object)]
+    pub temporal: crate::record::TemporalFilter,
+    /// Maximum matches in descending event time and then ascending record ID.
+    #[serde(default = "length_api")]
+    #[schema(default = 10, minimum = 1, maximum = 128)]
+    pub length: usize,
+    /// Stored fields to include. An empty list selects all stored fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Common metadata predicates combined with AND.
+    #[serde(default, rename = "filter")]
+    #[schema(value_type = Vec<api_schema::FacetFilter>, max_items = 32)]
+    pub facet_filter: Vec<FacetFilter>,
+}
+
+/// Independent event window for a bounded time and exact-vector query.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeVectorRecall {
+    /// Nonempty half-open UTC event-time range. Both ends are required.
+    #[schema(value_type = Object)]
+    pub time: crate::record::TimeRange,
+}
+
+/// Opt-in exact vector and event-time retrieval against one local published cut.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeVectorRequest {
+    /// Independent time recall settings.
+    pub recall: TimeVectorRecall,
+    /// External query embedding in the collection's configured format.
+    pub query_vector: serde_json::Value,
+    /// Must be true. This mode uses the bounded exhaustive scorer.
+    pub all: bool,
+    /// Optional temporal predicates shared by both channels.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub temporal: Option<crate::record::TemporalFilter>,
+    /// Skip this many fused records.
+    #[serde(default)]
+    pub offset: usize,
+    /// Page length. Offset plus length may not exceed 64.
+    #[serde(default = "length_api")]
+    #[schema(default = 10, minimum = 1, maximum = 64)]
+    pub length: usize,
+    /// Exact totals are unavailable in this mode. Must be false if supplied.
+    #[serde(default)]
+    pub count: bool,
+    /// Requested stored fields. An empty list selects all stored fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Predicates applied before ranking in both channels.
+    #[serde(default, rename = "filter")]
+    #[schema(value_type = Vec<api_schema::FacetFilter>, max_items = 32)]
+    pub facet_filter: Vec<FacetFilter>,
+}
+
+/// Opt-in event time plus a bounded lexical query, with an optional exact vector.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeTextRequest {
+    /// Independent event-time window.
+    pub recall: TimeVectorRecall,
+    /// One positive analyzed term, at most 1024 input bytes.
+    #[serde(rename = "query")]
+    #[schema(min_length = 1, max_length = 1024)]
+    pub query_string: String,
+    /// External embedding to include exact-vector recall as the third channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_vector: Option<serde_json::Value>,
+    /// Required and true with an embedding. Omit for time and lexical recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+    /// Optional temporal predicates shared by all channels.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub temporal: Option<crate::record::TemporalFilter>,
+    /// Skip this many fused records.
+    #[serde(default)]
+    pub offset: usize,
+    /// Two channels allow offset plus length through 64 and three through 42.
+    #[serde(default = "length_api")]
+    #[schema(default = 10, minimum = 1, maximum = 64)]
+    pub length: usize,
+    /// Exact totals are unavailable in this mode. Must be false if supplied.
+    #[serde(default)]
+    pub count: bool,
+    /// Requested stored fields. An empty list selects all stored fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Metadata predicates applied by all channels before ranking.
+    #[serde(default, rename = "filter")]
+    #[schema(value_type = Vec<api_schema::FacetFilter>, max_items = 32)]
+    pub facet_filter: Vec<FacetFilter>,
+    /// Optional channel weights and rank constant. Defaults are equal.
+    #[serde(default)]
+    pub rrf: crate::search::TimeRrfOptions,
+}
+
+/// Explicit time window and one-hop entity selector for four-channel fusion.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeEntityRecall {
+    /// Nonempty half-open UTC event window for the time lane.
+    #[schema(value_type = Object)]
+    pub time: crate::record::TimeRange,
+    /// Same-collection directed edge lookup.
+    pub entity: crate::record::EntityRecall,
+}
+
+/// Opt-in time, bounded lexical, exact vector and one-hop relation fusion.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeEntityRequest {
+    /// Independent time and relation recall.
+    pub recall: TimeEntityRecall,
+    /// One positive analyzed term, at most 1024 input bytes.
+    #[serde(rename = "query")]
+    #[schema(min_length = 1, max_length = 1024)]
+    pub query_string: String,
+    /// Collection-format external embedding.
+    pub query_vector: serde_json::Value,
+    /// Required and true for exact-vector recall.
+    pub all: bool,
+    /// Optional temporal predicates shared by all lanes and proof roles.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub temporal: Option<crate::record::TemporalFilter>,
+    /// Skip this many fused records.
+    #[serde(default)]
+    pub offset: usize,
+    /// Offset plus length is at most 32 for four lanes.
+    #[serde(default = "length_api")]
+    #[schema(default = 10, minimum = 1, maximum = 32)]
+    pub length: usize,
+    /// Exact totals are unavailable. Must be false if supplied.
+    #[serde(default)]
+    pub count: bool,
+    /// Requested stored fields. An empty list selects all stored fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Metadata predicates shared by all lanes and proof roles.
+    #[serde(default, rename = "filter")]
+    #[schema(value_type = Vec<api_schema::FacetFilter>, max_items = 32)]
+    pub facet_filter: Vec<FacetFilter>,
+    /// Optional rank constant and weights.
+    #[serde(default)]
+    pub rrf: crate::search::TimeEntityRrfOptions,
+}
+
+/// Maximum requested cluster probes per sealed level in mixed recall.
+pub(crate) const MAX_MIXED_NPROBE: usize = 128;
+
+/// Opt-in event time and bounded cosine ANN, with optional lexical recall.
+#[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimeAnnRequest {
+    /// Independent event-time window.
+    pub recall: TimeVectorRecall,
+    /// External unquantized F32 cosine embedding in the collection's format.
+    pub query_vector: serde_json::Value,
+    /// Cluster probes per sealed level. Omit `all` when using this option.
+    #[schema(minimum = 1)]
+    pub nprobe: usize,
+    /// Optional third channel with one positive analyzed term.
+    #[serde(
+        default,
+        rename = "query",
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(min_length = 1, max_length = 1024, nullable = false)]
+    pub query_string: Option<String>,
+    /// Optional temporal predicates shared by all channels.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub temporal: Option<crate::record::TemporalFilter>,
+    /// Skip this many fused records.
+    #[serde(default)]
+    pub offset: usize,
+    /// Two channels allow offset plus length through 64 and three through 42.
+    #[serde(default = "length_api")]
+    #[schema(default = 10, minimum = 1, maximum = 64)]
+    pub length: usize,
+    /// Exact totals are unavailable. Must be false if supplied.
+    #[serde(default)]
+    pub count: bool,
+    /// Requested stored fields. An empty list selects all stored fields.
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Metadata predicates shared by all channels.
+    #[serde(default, rename = "filter")]
+    #[schema(value_type = Vec<api_schema::FacetFilter>, max_items = 32)]
+    pub facet_filter: Vec<FacetFilter>,
+    /// Optional channel weights and rank constant. Defaults are equal.
+    #[serde(default)]
+    pub rrf: crate::search::TimeRrfOptions,
+}
+
 /// Search text, vectors, or both. Empty input browses documents. Pending writes are visible.
 #[derive(Deserialize, Serialize, Clone, Debug, ToSchema)]
 #[serde(deny_unknown_fields)]

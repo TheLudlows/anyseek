@@ -1,7 +1,8 @@
 //! Shared schema validation and per-shard metadata predicates for all search modes.
 use crate::{
-    component::FacetReader,
-    index::{FieldType, SchemaField, VectorSegment},
+    component::{FacetPrefix, FacetReader},
+    index::{FacetField, FieldType, SchemaField, VectorSegment},
+    record::RecordError,
     search::FacetFilter,
     utils::{read_f64, read_i64, read_u32},
 };
@@ -24,6 +25,16 @@ pub(crate) fn validate_filters(
     schema: &HashMap<String, SchemaField>,
     filters: &[FacetFilter],
 ) -> Result<(), String> {
+    validate_filter_fields(filters, |name| schema.get(name))
+}
+
+pub(crate) fn validate_record_filters(schema: &[SchemaField], filters: &[FacetFilter]) -> Result<(), String> {
+    validate_filter_fields(filters, |name| schema.iter().find(|field| field.field == name))
+}
+
+fn validate_filter_fields<'a>(
+    filters: &[FacetFilter], lookup: impl Fn(&str) -> Option<&'a SchemaField>,
+) -> Result<(), String> {
     for filter in filters {
         let (field, expected, valid_range) = match filter {
             FacetFilter::Int { field, filter } => {
@@ -40,8 +51,7 @@ pub(crate) fn validate_filters(
             FacetFilter::String { field, .. } => (field, FieldType::String, true),
             FacetFilter::StringSet { field, .. } => (field, FieldType::StringSet, true),
         };
-        let definition = schema
-            .get(field)
+        let definition = lookup(field)
             .ok_or_else(|| format!("facet_filter field '{field}' does not exist"))?;
         if !definition.facet || definition.field_type != expected {
             return Err(format!(
@@ -55,6 +65,59 @@ pub(crate) fn validate_filters(
         }
     }
     Ok(())
+}
+
+/// Evaluate the same validated predicates on a canonical Record body.
+/// Like the segment evaluator, missing or null values reject the record.
+pub(crate) fn matches_document(
+    document: &crate::index::Document,
+    filters: &[FacetFilter],
+    mut charge: impl FnMut(usize) -> Result<(), RecordError>,
+) -> Result<bool, RecordError> {
+    for predicate in filters {
+        charge(0)?;
+        let matches = match predicate {
+            FacetFilter::Int { field, filter } | FacetFilter::Timestamp { field, filter } => {
+                document
+                    .get(field)
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some_and(|value| filter.contains(&value))
+            }
+            FacetFilter::Float { field, filter } => document
+                .get(field)
+                .and_then(serde_json::Value::as_f64)
+                .is_some_and(|value| filter.contains(&value)),
+            FacetFilter::String { field, filter } => {
+                charge(filter.len())?;
+                document
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| filter.iter().any(|expected| expected == value))
+            }
+            FacetFilter::StringSet { field, filter } => {
+                let Some(values) = document.get(field).and_then(serde_json::Value::as_array) else {
+                    return Ok(false);
+                };
+                let mut found = false;
+                for value in values {
+                    // Reserve this tag's worst-case comparisons before visiting it.
+                    charge(filter.len().max(1))?;
+                    if value
+                        .as_str()
+                        .is_some_and(|value| filter.iter().any(|expected| expected == value))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        if !matches {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Bound the temporary string-set expansion before copying IDs into a predicate.
@@ -78,6 +141,43 @@ pub(crate) fn workspace_bytes(shard: &VectorSegment, filters: &[FacetFilter]) ->
     ids.checked_mul(16)
         .and_then(|bytes| bytes.checked_add((shard.facets.len() + filters.len()) as u64 * 256))
         .ok_or_else(|| "metadata predicate memory overflow".to_owned())
+}
+
+pub(crate) fn metered_workspace_bytes(
+    shard: &VectorSegment,
+    filters: &[FacetFilter],
+    work: &crate::search::QueryWork,
+) -> Result<u64, crate::record::RecordError> {
+    use crate::record::RecordError;
+
+    for filter in filters {
+        work.charge(1)?;
+        if let FacetFilter::String { filter, .. } | FacetFilter::StringSet { filter, .. } = filter {
+            for value in filter {
+                work.charge(2 + value.len())?;
+            }
+        }
+    }
+    let bytes = workspace_bytes(shard, filters).map_err(RecordError::Rejected)?;
+    let slots = shard.facets.len() + filters.len();
+    let ids = usize::try_from((bytes - slots as u64 * 256) / 16)
+        .map_err(|_| RecordError::Rejected("metadata work budget overflow".into()))?;
+    // Each expanded ID is copied, sorted, and deduplicated. Include sorting
+    // growth before allocating the expanded predicates, even if all IDs repeat.
+    let levels = ids.checked_ilog2().unwrap_or(0) as usize + 1;
+    work.charge(slots.saturating_add(ids.saturating_mul(2 + 4 * levels)))?;
+    Ok(bytes)
+}
+
+pub(crate) fn filter_work(filters: &[FilterSparse]) -> usize {
+    fn checks(filter: &FilterSparse) -> usize {
+        match filter {
+            FilterSparse::String(ids) => 2 + ids.len().checked_ilog2().unwrap_or(0) as usize,
+            FilterSparse::And(predicates) => predicates.iter().map(checks).sum(),
+            _ => 1,
+        }
+    }
+    filters.iter().map(checks).sum()
 }
 
 pub(crate) fn compile_filters(
@@ -138,29 +238,131 @@ pub(crate) fn compile_filters(
 #[inline]
 pub(crate) fn is_facet_filter(
     reader: &mut FacetReader<'_>,
+    fields: &[FacetField],
     filters: &[FilterSparse],
     doc_id: usize,
 ) -> Result<bool, crate::record::RecordError> {
-    for (filter, field) in filters.iter().zip(&reader.segment.facets) {
+    for (filter, field) in filters.iter().zip(fields) {
         if matches!(filter, FilterSparse::None) {
             continue;
         }
-        let bytes = reader.read(doc_id, field)?;
-        if bytes[crate::component::field_width(&field.field_type) - 1] == 0 {
-            return Ok(true);
-        }
-        if matches!(field.field_type, FieldType::String | FieldType::StringSet)
-            && read_u32(&bytes, 0) as usize >= field.values.len()
-        {
-            return Err(crate::record::RecordError::Storage(
-                "invalid metadata dictionary index".into(),
-            ));
-        }
-        if rejects(filter, &bytes, 0) {
+        let bytes = reader.read(doc_id, field.offset, &field.field_type)?;
+        if reject_field(filter, &field.field_type, field.values.len(), &bytes)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Request-local decisions for one component's append-only metadata prefix.
+/// An unseen row or a row appended between the two passes is evaluated against
+/// the caller's current guarded view. Membership and ranking remain independent.
+pub(crate) struct FacetMatches {
+    states: Vec<u8>,
+    _memory: crate::resources::MemoryReservation,
+}
+
+impl FacetMatches {
+    pub(crate) fn new(rows: usize) -> Option<Self> {
+        // Two bits per row, bounded even for components with many levels.
+        let bytes = rows.div_ceil(4).min(64 * 1024);
+        let memory = crate::record::build_budget::admit_memory(
+            bytes as u64, crate::resources::Scope::current().as_ref(),
+        ).ok()?;
+        Some(Self { states: vec![0; bytes], _memory: memory })
+    }
+
+    pub(crate) fn rejects(
+        matches: Option<&mut Self>,
+        reader: &mut FacetReader<'_>,
+        fields: &[FacetField],
+        filters: &[FilterSparse],
+        ordinal: usize,
+    ) -> Result<bool, RecordError> {
+        let Some(byte) = matches.and_then(|matches| matches.states.get_mut(ordinal / 4)) else {
+            return is_facet_filter(reader, fields, filters, ordinal);
+        };
+        let shift = ordinal % 4 * 2;
+        match (*byte >> shift) & 3 {
+            0 => {
+                let rejected = is_facet_filter(reader, fields, filters, ordinal)?;
+                *byte |= (1 + u8::from(rejected)) << shift;
+                Ok(rejected)
+            }
+            state => Ok(state == 2),
+        }
+    }
+}
+
+/// Resolve string predicates while the dictionaries belong to the selected
+/// cut. Scoring only needs the resulting IDs and the same metadata row prefix.
+pub(crate) struct PinnedFacets {
+    prefix: FacetPrefix,
+    fields: Vec<PinnedField>,
+    pub(crate) cost: usize,
+    _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedField {
+    offset: usize,
+    field_type: FieldType,
+    values: usize,
+    predicate: FilterSparse,
+}
+
+impl PinnedFacets {
+    pub(crate) fn capture(
+        shard: &VectorSegment,
+        filters: &[FacetFilter],
+        work: &crate::search::QueryWork,
+    ) -> Result<Self, RecordError> {
+        let bytes = metered_workspace_bytes(shard, filters, work)?;
+        let memory = crate::record::build_budget::admit_memory(
+            bytes, crate::resources::Scope::current().as_ref(),
+        )?;
+        let compiled = compile_filters(shard, filters).map_err(RecordError::Rejected)?;
+        let cost = filter_work(&compiled);
+        let fields = compiled.into_iter().zip(&shard.facets)
+            .filter(|(predicate, _)| !matches!(predicate, FilterSparse::None))
+            .map(|(predicate, field)| PinnedField {
+                offset: field.offset,
+                field_type: field.field_type.clone(),
+                values: field.values.len(),
+                predicate,
+            })
+            .collect();
+        Ok(Self { prefix: shard.facet_prefix(), fields, cost, _memory: memory })
+    }
+
+    pub(crate) fn reader(&self) -> FacetReader<'_> {
+        self.prefix.reader()
+    }
+
+    pub(crate) fn accepts(
+        &self, reader: &mut FacetReader<'_>, doc_id: usize,
+    ) -> Result<bool, RecordError> {
+        for field in &self.fields {
+            let bytes = reader.read(doc_id, field.offset, &field.field_type)?;
+            if reject_field(&field.predicate, &field.field_type, field.values, &bytes)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn reject_field(
+    filter: &FilterSparse, field_type: &FieldType, values: usize, bytes: &[u8; 9],
+) -> Result<bool, RecordError> {
+    if bytes[crate::component::field_width(field_type) - 1] == 0 {
+        return Ok(true);
+    }
+    if matches!(field_type, FieldType::String | FieldType::StringSet)
+        && read_u32(bytes, 0) as usize >= values
+    {
+        return Err(RecordError::Storage("invalid metadata dictionary index".into()));
+    }
+    Ok(rejects(filter, bytes, 0))
 }
 
 #[inline]

@@ -72,6 +72,21 @@ def main():
     service_key=master
     default_key=object()
     def operation():return {'epoch':int(time.time()//86400),'nonce':uuid.uuid4().hex}
+    def remove_tree(path):
+        if os.name=='nt':
+            name=str(path)
+            if not name.startswith('\\\\?\\'):
+                name=('\\\\?\\UNC\\'+name[2:]) if name.startswith('\\\\') else ('\\\\?\\'+name)
+            path=pathlib.Path(name)
+        deadline=time.monotonic()+10
+        while path.is_dir():
+            try:
+                shutil.rmtree(path)
+            except OSError as error:
+                if getattr(error,'winerror',None) not in (32,145) or time.monotonic()>=deadline:
+                    raise
+                time.sleep(.1)
+        assert not path.exists(),path
     with tempfile.TemporaryDirectory(prefix='anyseek-s3-',dir=os.environ.get('ANYSEEK_TEST_ROOT')) as directory:
         directory=pathlib.Path(directory);root=directory/'data';log=open(directory/'service.log','w+')
         clock=directory/'clock';clock.write_text(str(int(time.time()*1000)));env['ANYSEEK_TEST_CLOCK_FILE']=str(clock)
@@ -101,22 +116,24 @@ def main():
             except urllib.error.HTTPError as error:code=error.code;raw=error.read()
             assert code in (status if isinstance(status,tuple) else (status,)),(method,path,code,status,raw)
             return json.loads(raw)
-        def checkpoint():
+        def admitted(method,path,body=None,tenant='test'):
             # Automatic reclamation may hold the existing maintenance admission.
-            # Retry only explicit Busy; unknown/fenced/transport failures still
-            # fail this acceptance test. PATCH carries no application mutation.
+            # Reuse the original operation ID and let faults reach the caller.
             deadline=time.monotonic()+60
             while True:
                 remaining=deadline-time.monotonic()
-                assert remaining>0,'checkpoint retry deadline'
-                result=call('PATCH','/api/v1/index/main',status=(200,429),timeout=remaining)
-                assert time.monotonic()<deadline,'checkpoint retry deadline'
+                assert remaining>0,('admission retry deadline',method,path)
+                result=call(method,path,body,status=(200,429),timeout=remaining,tenant=tenant)
+                assert time.monotonic()<deadline,('admission retry deadline',method,path)
                 if 'code' not in result:
-                    assert 'visible_seq' in result and 'indexed_seq' in result,result
                     return result
                 assert result.get('code')=='busy',result
-                print('RETRY checkpoint explicit Busy: '+json.dumps(result),flush=True)
+                print('RETRY explicit Busy: '+method+' '+path+' '+json.dumps(result),flush=True)
                 time.sleep(min(.1,max(0,deadline-time.monotonic())))
+        def checkpoint():
+            result=admitted('PATCH','/api/v1/index/main')
+            assert 'visible_seq' in result and 'indexed_seq' in result,result
+            return result
         def control(method,path,body):
             deadline=time.monotonic()+300
             while True:
@@ -136,10 +153,17 @@ def main():
                 # The original owned task retains its class reservation after
                 # the HTTP deadline. Never create another operation identity.
                 time.sleep(.1)
+        def evict_caches(target):
+            target=target.resolve()
+            disposable=directory.resolve()
+            assert target!=disposable and target.is_relative_to(disposable),target
+            for path in [*target.glob('collections/*/*/*'), *target.glob('*.object-cache')]:
+                cache=path.resolve()
+                assert cache!=target and cache.is_relative_to(target),cache
+                remove_tree(cache)
         def cold_restart():
             stop()
-            for path in [*root.glob('collections/*/*/*'), *root.glob('*.object-cache')]:
-                if path.is_dir():shutil.rmtree(path)
+            evict_caches(root)
             start()
         def query(collection='main'):
             result=[]
@@ -196,7 +220,7 @@ def main():
             write_one(call, '/api/v1/index/main', write('foreign','a','foreign tenant'), tenant='other')
             assert call('GET','/api/v1/index/main/doc/a',tenant='other')['version']==1
             assert call('GET','/api/v1/index/main/doc/a')['version']==2
-            foreign_backup=call('POST','/api/v1/index/main/backup',{'operation_id':operation()},tenant='other')
+            foreign_backup=admitted('POST','/api/v1/index/main/backup',{'operation_id':operation()},tenant='other')
             call('POST','/api/v1/restore',{'operation_id':operation(),'collection_id':'forbidden','backup_id':foreign_backup['backup_id']},status=403)
             cold_restart()
             assert call('GET','/api/v1/index/main/doc/a',tenant='other')['document']['body']=='foreign tenant'
@@ -251,15 +275,15 @@ def main():
                 before=call('GET','/api/v1/index/main')['statistics']['visible_seq']
                 if stage!='normal':
                     stop();start({'ANYSEEK_REMOTE_BACKUP_FAULT':stage})
-                    try:call('POST','/api/v1/index/main/backup',request)
+                    try:admitted('POST','/api/v1/index/main/backup',request)
                     except (OSError,http.client.HTTPException):pass
                     else:raise AssertionError('expected backup process exit')
                     assert process.wait(timeout=30)==92;start()
                     write_one(call, '/api/v1/index/main', write(stage,'later-'+stage,'alpha later'))
                     checkpoint()
-                archive=call('POST','/api/v1/index/main/backup',request)
+                archive=admitted('POST','/api/v1/index/main/backup',request)
                 assert archive['visible_seq']==before
-                assert call('POST','/api/v1/index/main/backup',request)==archive
+                assert admitted('POST','/api/v1/index/main/backup',request)==archive
                 target='restored-'+stage;restore={'operation_id':operation(),'collection_id':target,'backup_id':archive['backup_id']}
                 if args.faults and stage == stages[0]:
                     stop();start({'ANYSEEK_REMOTE_RESTORE_FAULT':'after_import'})
@@ -276,7 +300,7 @@ def main():
                 assert call('GET',f'/api/v1/index/{target}/doc/a')['version']==2
             print('PASS joint backup retry, interrupted restore, generation isolation, retirement and cold restart',flush=True)
             # Keep a collection backup in the complete-service archive.
-            archive=call('POST','/api/v1/index/main/backup',{'operation_id':operation()})
+            archive=admitted('POST','/api/v1/index/main/backup',{'operation_id':operation()})
             invalid_service_key=base64.b64encode(os.urandom(32)).decode()
             # The same clock advance also ages the other tenant's live collection.
             wait_history_ready('other')
@@ -296,8 +320,7 @@ def main():
             call('POST','/api/v1/restore',{'operation_id':operation(),'collection_id':'copied-archive','backup_id':copied})
             assert call('GET','/api/v1/index/copied-archive/doc/a')['version']==2
             stop()
-            for path in [*target_root.glob('collections/*/*/*'), *target_root.glob('*.object-cache')]:
-                if path.is_dir():shutil.rmtree(path)
+            evict_caches(target_root)
             start(target=target_root)
             assert call('GET','/api/v1/index/main/doc/a')['version']==2
             assert call('GET','/api/v1/index/copied-archive/doc/a')['version']==2
@@ -308,4 +331,5 @@ def main():
                 if child.poll() is None:child.kill();child.wait(timeout=30)
             log.close()
             if fixture:fixture.shutdown();fixture.server_close()
+            if os.name=='nt':remove_tree(directory.resolve())
 if __name__=='__main__':main()

@@ -7,6 +7,7 @@
 use std::{collections::BTreeMap, future::Future, sync::{Arc, Condvar, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}};
 pub(crate) mod lifecycle;
 mod memory;
+pub(crate) mod residency;
 pub(crate) use memory::{MemoryError, MemoryReservation};
 pub use lifecycle::{Activity, Lifecycle, Task};
 
@@ -32,7 +33,7 @@ impl Lane {
         Self::Control => "CONTROL", Self::Public => "PUBLIC",
     } }
 }
-/// Limits for one class, across the governor and for each stable subject.
+/// Limits for one class. Tasks and buffers also have per-subject limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Accepted tasks, including detached work and undelivered output.
@@ -43,32 +44,30 @@ pub struct Limits {
     pub bytes: u64,
     /// Reserved explicit buffer bytes for one subject.
     pub subject_bytes: u64,
-    /// Concurrent object I/O operations.
+    /// Concurrent I/O operations shared by all collections in this class.
     pub io: usize,
-    /// Concurrent object I/O operations for one subject.
-    pub subject_io: usize,
 }
 impl Limits {
     fn defaults(lane: Lane) -> Self {
         let mib = 1024 * 1024;
-        let (slots, subject_slots, bytes, subject_bytes, io, subject_io) = match lane {
-            Lane::Foreground => (32, 16, 2048*mib, 512*mib, 8, 2),
-            Lane::Recovery => (2, 1, 512*mib, 256*mib, 2, 1),
-            Lane::Background => (2, 1, 4096*mib, 2048*mib, 2, 1),
-            Lane::Control => (8, 2, 144*mib, 36*mib, 2, 1),
-            Lane::Public => (8, 8, 144*mib, 144*mib, 1, 1),
+        let (slots, subject_slots, bytes, subject_bytes, io) = match lane {
+            Lane::Foreground => (32, 16, 2048*mib, 512*mib, 8),
+            Lane::Recovery => (2, 1, 512*mib, 256*mib, 2),
+            Lane::Background => (2, 1, 4096*mib, 2048*mib, 2),
+            Lane::Control => (8, 2, 144*mib, 36*mib, 2),
+            Lane::Public => (8, 8, 144*mib, 144*mib, 1),
         };
-        Self { slots, subject_slots, bytes, subject_bytes, io, subject_io }
+        Self { slots, subject_slots, bytes, subject_bytes, io }
     }
 }
 #[derive(Clone, Copy, Default, Debug)]
 struct Usage { slots: usize, bytes: u64, io: usize }
 impl Usage {
-    fn add(self, n: Self, cap: Limits, subject: bool) -> Option<Self> {
-        let sum = Self { slots: self.slots.checked_add(n.slots)?, bytes: self.bytes.checked_add(n.bytes)?, io: self.io.checked_add(n.io)? };
+    fn add_admission(self, n: Self, cap: Limits, subject: bool) -> Option<Self> {
+        debug_assert_eq!(n.io, 0);
+        let sum = Self { slots: self.slots.checked_add(n.slots)?, bytes: self.bytes.checked_add(n.bytes)?, ..self };
         (sum.slots <= if subject {cap.subject_slots} else {cap.slots}
-            && sum.bytes <= if subject {cap.subject_bytes} else {cap.bytes}
-            && sum.io <= if subject {cap.subject_io} else {cap.io}).then_some(sum)
+            && sum.bytes <= if subject {cap.subject_bytes} else {cap.bytes}).then_some(sum)
     }
     fn empty(self) -> bool { self.slots == 0 && self.bytes == 0 && self.io == 0 }
     fn subtract(&mut self, n: Self) { self.slots -= n.slots; self.bytes -= n.bytes; self.io -= n.io; }
@@ -94,7 +93,7 @@ impl Default for Governor {
     fn default() -> Self { Self { limits: Lane::ALL.map(Limits::defaults), ledger: Mutex::new(Ledger::default()), io_available: Condvar::new() } }
 }
 impl Governor {
-    /// Load optional ANYSEEK_{LANE}_{SLOTS,PER_COLLECTION,BYTES,PER_COLLECTION_BYTES,IO,PER_COLLECTION_IO}.
+    /// Load optional ANYSEEK_{LANE}_{SLOTS,PER_COLLECTION,BYTES,PER_COLLECTION_BYTES,IO}.
     /// Reject malformed/unsafe configuration, including loss of catalog control headroom.
     pub fn from_env() -> Result<Arc<Self>, String> {
         crate::storage::build_budget::validate_configuration()?;
@@ -115,8 +114,11 @@ impl Governor {
             limits.bytes = read("BYTES", limits.bytes)?;
             limits.subject_bytes = read("PER_COLLECTION_BYTES", limits.subject_bytes)?;
             limits.io = number("IO", limits.io)?;
-            limits.subject_io = number("PER_COLLECTION_IO", limits.subject_io)?;
-            if limits.subject_slots > limits.slots || limits.subject_bytes > limits.bytes || limits.subject_io > limits.io
+            let legacy_io = format!("ANYSEEK_{}_PER_COLLECTION_IO", lane.name());
+            if std::env::var_os(&legacy_io).is_some() {
+                log::warn!("{legacy_io} is ignored. Use ANYSEEK_{}_IO for shared I/O capacity.", lane.name());
+            }
+            if limits.subject_slots > limits.slots || limits.subject_bytes > limits.bytes
                 || limits.slots > 64 || limits.io > 64 || limits.subject_bytes < 18 * 1024 * 1024 || limits.bytes > 8 * 1024 * 1024 * 1024 {
                 return Err(format!("invalid {} resource hierarchy", lane.name()));
             }
@@ -129,38 +131,40 @@ impl Governor {
         let mut ledger = self.ledger.lock().map_err(|_| Busy::new("class=ledger_poisoned"))?;
         let i = lane.index();
         if subject.len() > 272 || (!ledger.subjects.contains_key(subject) && ledger.subjects.len() >= 128) { log::warn!("resource subject admission exhausted: retained_subjects={}",ledger.subjects.len());return Err(Busy::new("class=subject_registry")); }
-        if Usage::default().add(amount,self.limits[i],false).is_none() || Usage::default().add(amount,self.limits[i],true).is_none(){
+        if Usage::default().add_admission(amount,self.limits[i],false).is_none() || Usage::default().add_admission(amount,self.limits[i],true).is_none(){
             return Err(Busy::new("class=request_capacity"));
         }
-        let total = ledger.total[i].add(amount, self.limits[i], false).ok_or_else(|| {
+        let total = ledger.total[i].add_admission(amount, self.limits[i], false).ok_or_else(|| {
             log::warn!("resource global admission exhausted: lane={lane:?} used={:?} requested={amount:?} limits={:?}",ledger.total[i],self.limits[i]);Busy::occupied(format!("class=global lane={lane:?} used={:?} requested={amount:?} limits={:?}",ledger.total[i],self.limits[i]))
         })?;
         let used=ledger.subjects.get(subject).map(|u|u[i]).unwrap_or_default();
-        let local = used.add(amount, self.limits[i], true).ok_or_else(|| {
+        let local = used.add_admission(amount, self.limits[i], true).ok_or_else(|| {
             log::warn!("resource collection admission exhausted: lane={lane:?} used={used:?} requested={amount:?} limits={:?}",self.limits[i]);Busy::occupied(format!("class=collection lane={lane:?} used={used:?} requested={amount:?} limits={:?}",self.limits[i]))
         })?;
         ledger.total[i] = total;
         ledger.subjects.entry(subject.into()).or_default()[i] = local;
-        Ok(Lease { governor: self.clone(), subject: subject.into(), lane, amount })
+        Ok(Lease { governor: self.clone(), subject: Some(subject.into()), lane, amount })
     }
-    // Only I/O saturation is waitable. Invalid identities, poisoned accounting,
-    // and impossible capacity are permanent refusals, never retry loops.
-    fn native_io_wait(self: &Arc<Self>, subject: &str, lane: Lane, cancelled: &AtomicBool) -> Result<Lease, Busy> {
+    // Ordinary file operations refuse immediately. An admitted blocking owner
+    // may wait while capacity is occupied, subject to its cancellation flag.
+    fn reserve_io(self: &Arc<Self>, lane: Lane, cancelled: Option<&AtomicBool>) -> Result<Lease, Busy> {
         let mut ledger = self.ledger.lock().map_err(|_| Busy::new("class=ledger_poisoned"))?;
         let i = lane.index();
         let cap = self.limits[i];
+        if cap.io == 0 { return Err(Busy::new("class=io_capacity")); }
         loop {
-            if cancelled.load(Ordering::Acquire) { return Err(Busy::new("class=native_cancelled")); }
-            if subject.len() > 272 || (!ledger.subjects.contains_key(subject) && ledger.subjects.len() >= 128) {
-                return Err(Busy::new("class=subject_registry"));
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(Busy::new("class=native_cancelled"));
             }
-            if cap.io == 0 || cap.subject_io == 0 { return Err(Busy::new("class=io_capacity")); }
-            let local = ledger.subjects.get(subject).map(|u| u[i]).unwrap_or_default();
-            if ledger.total[i].io < cap.io && local.io < cap.subject_io {
+            if ledger.total[i].io < cap.io {
                 ledger.total[i].io += 1;
-                ledger.subjects.entry(subject.into()).or_default()[i].io += 1;
-                return Ok(Lease { governor: self.clone(), subject: subject.into(), lane,
+                return Ok(Lease { governor: self.clone(), subject: None, lane,
                     amount: Usage { io: 1, ..Usage::default() } });
+            }
+            if cancelled.is_none() {
+                let used = ledger.total[i].io;
+                log::warn!("resource global I/O admission exhausted: lane={lane:?} used={used} limit={}", cap.io);
+                return Err(Busy::occupied(format!("class=global lane={lane:?} io_used={used} io_limit={}", cap.io)));
             }
             ledger = self.io_available.wait(ledger).map_err(|_| Busy::new("class=ledger_poisoned"))?;
         }
@@ -173,16 +177,18 @@ impl Governor {
     }
 }
 /// A reservation released only when its actual owner is dropped.
-pub struct Lease { governor: Arc<Governor>, subject: String, lane: Lane, amount: Usage }
+pub struct Lease { governor: Arc<Governor>, subject: Option<String>, lane: Lane, amount: Usage }
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut ledger = self.governor.ledger.lock().unwrap_or_else(|e| e.into_inner());
         ledger.total[self.lane.index()].subtract(self.amount);
-        if let Some(local) = ledger.subjects.get_mut(&self.subject) {
+        if let Some(subject) = &self.subject
+            && let Some(local) = ledger.subjects.get_mut(subject)
+        {
             local[self.lane.index()].subtract(self.amount);
-            if local.iter().all(|u| u.empty()) { ledger.subjects.remove(&self.subject); }
+            if local.iter().all(|u| u.empty()) { ledger.subjects.remove(subject); }
         }
-        self.governor.io_available.notify_all();
+        if self.amount.io != 0 { self.governor.io_available.notify_all(); }
     }
 }
 /// Cloneable task context; clones share the original admission reservation.
@@ -228,7 +234,7 @@ impl Scope {
     /// or Tantivy worker, never an executor thread, while holding no I/O lease
     /// or shared native I/O gate. The existing admitted owner bounds waiters.
     pub(crate) fn native_io_wait(&self, cancelled: &AtomicBool) -> Result<Lease, Busy> {
-        self.governor.native_io_wait(&self.subject, self.lane, cancelled)
+        self.governor.reserve_io(self.lane, Some(cancelled))
     }
     /// Lend a native worker's permit to synchronous budgeted file operations.
     pub(crate) fn native_file_io<T>(
@@ -257,7 +263,7 @@ impl Scope {
     /// Reserve explicit buffer bytes before allocation, retained by the buffer owner.
     pub fn bytes(&self, bytes: u64) -> Result<Lease, Busy> { self.governor.reserve(&self.subject, self.lane, Usage {bytes, ..Usage::default()}) }
     /// Acquire I/O capacity immediately; there is no hidden waiting queue.
-    pub fn io(&self) -> Result<Lease, Busy> { self.governor.reserve(&self.subject, self.lane, Usage {io: 1, ..Usage::default()}) }
+    pub fn io(&self) -> Result<Lease, Busy> { self.governor.reserve_io(self.lane, None) }
     /// Pre-admit one complete synchronous journal transaction. Waiting happens
     /// off the executor; the caller must hold no I/O permit while awaiting it.
     pub(crate) async fn journal_io(&self) -> Result<JournalIo, Busy> {
@@ -267,8 +273,8 @@ impl Scope {
             Ok(JournalIo { scope, _lease: lease })
         }).await.map_err(|error| Busy::new(format!("class=io_worker {error}")))?
     }
-    /// File leaves within a journal transaction share its permit, never another
-    /// subject's/lane's capacity. All other file operations keep immediate admission.
+    /// File leaves in the same journal transaction may reuse its permit.
+    /// Other file operations acquire their own permit from the lane's pool.
     pub(crate) fn file_io(&self) -> Result<Option<Lease>, Busy> {
         if self.has_file_io_loan() { Ok(None) } else { self.io().map(Some) }
     }
@@ -351,6 +357,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn file_io_async_loan_survives_yield_without_escaping_to_children() {
         let scope = Arc::new(Governor::default()).admit("async-file".into(), Lane::Background, 0).unwrap();
+        let other_held = scope.io().unwrap();
         scope.clone().run(async {
             let permit = scope.journal_io().await.unwrap();
             permit.run_async(async {
@@ -367,6 +374,7 @@ mod tests {
             assert!(!scope.has_file_io_loan());
             assert!(scope.io().is_ok());
         }).await;
+        drop(other_held);
     }
     #[tokio::test(flavor = "current_thread")]
     async fn journal_io_loan_is_synchronous_scoped_and_covers_both_witnesses() {
@@ -378,9 +386,9 @@ mod tests {
         let other = governor.admit("other".into(), Lane::Foreground, 0).unwrap().in_lane(Lane::Background);
         let other_held = other.io().unwrap();
         let foreground = scope.clone().in_lane(Lane::Foreground);
-        let foreground_one = foreground.io().unwrap(); let foreground_two = foreground.io().unwrap();
+        let foreground_held = saturate_io_for_test(&foreground).await;
         let independent = Arc::new(Governor::default()).admit("journal".into(), Lane::Background, 0).unwrap();
-        let independent_held = independent.io().unwrap();
+        let independent_held = saturate_io_for_test(&independent).await;
         scope.clone().run(async {
             let permit = scope.journal_io().await.unwrap();
             permit.run(|| {
@@ -397,7 +405,7 @@ mod tests {
             });
             assert!(scope.file_io().unwrap().is_some(), "loan ends with the synchronous transaction");
         }).await;
-        drop((journal, other_held, foreground_one, foreground_two, independent_held));
+        drop((journal, other_held, foreground_held, independent_held));
         let (_, frames) = crate::storage::journal::Journal::open(&path, 65536).unwrap();
         assert_eq!(frames, vec![b"one complete frame".to_vec()]);
     }
@@ -405,7 +413,7 @@ mod tests {
     async fn native_io_wait_preserves_scope_and_allows_async_holder_to_release() {
         let governor = Arc::new(Governor::default());
         let scope = governor.admit("native".into(), Lane::Background, 0).unwrap();
-        let held = scope.io().unwrap();
+        let mut held = saturate_io_for_test(&scope).await;
         assert!(scope.io().is_err()); // Ordinary admission remains immediate.
         let context = scope.clone();
         let (start, started) = tokio::sync::oneshot::channel();
@@ -419,17 +427,17 @@ mod tests {
         started.await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         assert!(!worker.is_finished());
-        drop(held);
+        drop(held.pop().unwrap());
         let (bytes, io) = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await.unwrap().unwrap();
         assert_eq!(governor.ledger.lock().unwrap().total[Lane::Background.index()].bytes, 7);
         assert!(scope.io().is_err());
-        drop((bytes, io, scope));
+        drop((bytes, io, scope, held));
         assert!(governor.ledger.lock().unwrap().subjects.is_empty());
     }
     #[tokio::test(flavor = "current_thread")]
     async fn native_io_cancellation_wakes_without_refunding_another_owner() {
         let scope = Arc::new(Governor::default()).admit("native".into(), Lane::Background, 0).unwrap();
-        let held = scope.io().unwrap();
+        let held = saturate_io_for_test(&scope).await;
         let cancelled = Arc::new(AtomicBool::new(false));
         let context = scope.clone();
         let flag = cancelled.clone();
@@ -446,13 +454,12 @@ mod tests {
     fn native_io_permanent_refusals_never_wait() {
         let governor = Arc::new(Governor::default());
         let flag = AtomicBool::new(false);
-        assert_eq!(governor.native_io_wait(&"x".repeat(273), Lane::Background, &flag).err().unwrap().detail, "class=subject_registry");
         let mut zero = Governor::default();
         zero.limits[Lane::Background.index()].io = 0;
-        assert_eq!(Arc::new(zero).native_io_wait("x", Lane::Background, &flag).err().unwrap().detail, "class=io_capacity");
+        assert_eq!(Arc::new(zero).reserve_io(Lane::Background, Some(&flag)).err().unwrap().detail, "class=io_capacity");
         let poisoned = governor.clone();
         let _ = std::thread::spawn(move || { let _guard = poisoned.ledger.lock().unwrap(); panic!("test poisoned ledger"); }).join();
-        assert_eq!(governor.native_io_wait("x", Lane::Background, &flag).err().unwrap().detail, "class=ledger_poisoned");
+        assert_eq!(governor.reserve_io(Lane::Background, Some(&flag)).err().unwrap().detail, "class=ledger_poisoned");
     }
     #[tokio::test]
     async fn hot_subject_refuses_before_global_exhaustion_and_control_has_reserved_capacity() {
@@ -511,25 +518,35 @@ mod tests {
     fn io_and_bytes_are_independently_bounded_and_classed() {
         let governor = Arc::new(Governor::default());
         let scope = governor.admit("a".into(), Lane::Foreground, 0).unwrap();
-        let one = scope.io().unwrap(); let two = scope.io().unwrap();
+        let other = governor.admit("b".into(), Lane::Foreground, 0).unwrap();
+        let mut hot: Vec<_> = (0..8).map(|_| scope.io().unwrap()).collect();
+        assert!(other.io().err().unwrap().is_recoverable());
+        let background = other.clone().in_lane(Lane::Background);
+        let background_io: Vec<_> = (0..2).map(|_| background.io().unwrap()).collect();
+        assert!(scope.clone().in_lane(Lane::Background).io().is_err());
+        drop(hot.pop().unwrap());
+        let neighbor = other.io().unwrap();
         assert!(scope.io().is_err());
         let bytes = scope.bytes(512*1024*1024).unwrap();
         assert!(scope.bytes(1).is_err());
         assert!(scope.clone().in_lane(Lane::Recovery).io().is_ok());
-        assert!(governor.admit("b".into(), Lane::Foreground, 1).is_ok());
-        drop(bytes); drop(one); drop(two); drop(scope);
+        drop((bytes, scope, other, background));
         assert!(governor.ledger.lock().unwrap().subjects.is_empty());
+        drop((hot, neighbor, background_io));
+        assert!(governor.ledger.lock().unwrap().total.iter().all(|usage| usage.empty()));
     }
 }
 
 #[cfg(test)]
-pub(crate) async fn hold_io_for_test(scope: &Scope) -> Lease {
+pub(crate) async fn saturate_io_for_test(scope: &Scope) -> Vec<Lease> {
     // Native append can return while its bounded worker finishes a short leaf
-    // operation. Establish contention only after this fixture owns the slot.
+    // operation. Establish contention after this fixture owns the whole pool.
     let started = std::time::Instant::now();
-    loop {
+    let capacity = scope.governor.limits[scope.lane.index()].io;
+    let mut held = Vec::with_capacity(capacity);
+    while held.len() < capacity {
         match scope.io() {
-            Ok(lease) => return lease,
+            Ok(lease) => held.push(lease),
             Err(error) => {
                 assert!(started.elapsed() < std::time::Duration::from_secs(5),
                     "test I/O slot did not become available: {error}");
@@ -537,4 +554,5 @@ pub(crate) async fn hold_io_for_test(scope: &Scope) -> Lease {
             }
         }
     }
+    held
 }

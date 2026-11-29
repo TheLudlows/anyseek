@@ -1,17 +1,373 @@
 //! Record-only query execution: native lexical postings, existing vector/metadata
 //! component, possibly lagging native prefixes, and one global rank fusion.
 use super::*;
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 use crate::{
     component::{FacetReader, RetrievalSegment},
     index::VectorIndexArc,
+    metadata_filter::{FacetMatches, PinnedFacets},
     min_heap::Result as SearchHit,
     search::{
-        ChannelExplanation, FacetFilter, QueryType, ResultObject, ResultSort, ResultSortIndex,
-        ResultType, RrfOptions, SearchMode, SortOrder, rrf_contribution,
+        ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
+        ResultType, RrfOptions, SearchMode, SortOrder, prepare_vector, rrf_contribution,
     },
-    vector::Embedding,
+    vector::{Embedding, SearchVectorSegment},
 };
+
+/// The native readers selected while the Record cut is still held by its caller.
+pub(in crate::record) struct PinnedCorpus {
+    index: VectorIndexArc,
+    cut: Cut,
+    snapshots: Vec<Arc<Snapshot>>,
+    metadata: Option<PinnedMetadata>,
+    wal_tail: Option<WalTail>,
+    _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedMetadata {
+    selections: Vec<LiveSelection>,
+    facets: Vec<Option<PinnedFacets>>,
+    vectors: Option<PinnedVectors>,
+    _memory: crate::resources::MemoryReservation,
+}
+
+struct PinnedVectors {
+    prefixes: Vec<crate::vector::VectorPrefix>,
+    query_bounds: (f32, f32),
+}
+
+/// The authoritative, already-applied WAL tail for a certified index base.
+pub(in crate::record) struct WalTail {
+    index_seq: u64,
+    live_count: usize,
+    rows: Vec<super::super::state_memory::Shared<super::super::Record>>,
+    facets: Vec<FacetFilter>,
+    temporal: Vec<FacetFilter>,
+    accepted: Vec<bool>,
+}
+
+impl WalTail {
+    pub(in crate::record) fn new(
+        index_seq: u64,
+        live_count: usize,
+        rows: Vec<super::super::state_memory::Shared<super::super::Record>>,
+        facets: Vec<FacetFilter>,
+        temporal: Vec<FacetFilter>,
+    ) -> Self {
+        Self { index_seq, live_count, rows, facets, temporal, accepted: Vec::new() }
+    }
+
+    fn accepts(&self, ordinal: usize, evaluation: u64, work: &QueryWork) -> Result<bool, RecordError> {
+        if let Some(&accepted) = self.accepted.get(ordinal) {
+            return Ok(accepted);
+        }
+        let row = &self.rows[ordinal];
+        let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+        Ok(super::super::temporal::visible(row, evaluation)
+            && super::super::temporal::matches_indexed_time(&self.temporal, &row.temporal, row.ingested_at_ms)
+            && crate::metadata_filter::matches_document(document, &self.facets, |cost| work.charge(cost))?)
+    }
+}
+
+impl PinnedCorpus {
+    pub(in crate::record) async fn capture(
+        index: &VectorIndexArc,
+        cut: Cut,
+        pin_metadata: Option<(&[FacetFilter], &QueryWork)>,
+        wal_tail: Option<WalTail>,
+        lexical: bool,
+        current_vectors: bool,
+    ) -> Result<Self, RecordError> {
+        let root = index.read().await;
+        let bytes = size_of::<Arc<Snapshot>>() * root.segments.len();
+        let memory = crate::record::build_budget::admit_memory(
+            bytes as u64,
+            crate::resources::Scope::current().as_ref(),
+        )?;
+        let first = usize::from(wal_tail.is_some());
+        let segments = &root.segments[first..];
+        let mut snapshots = Vec::with_capacity(root.segments.len());
+        if lexical || wal_tail.is_some() {
+            for segment in segments {
+                snapshots.push(segment.lexical.snapshot().await?);
+            }
+        }
+        let metadata = if let Some((filters, work)) = pin_metadata {
+            let scope = crate::resources::Scope::current();
+            // The frozen path shares published membership pages. Only the
+            // bounded fallback joins identities and allocates ordinal sets.
+            let memory = crate::record::build_budget::admit_memory(
+                (root.segments.len() * 512 + runtime::MUTABLE_TAIL_UPDATES * 128) as u64,
+                scope.as_ref(),
+            )?;
+            let shards = futures::future::join_all(segments.iter().map(|segment| segment.vector.read())).await;
+            if shards.iter().any(|shard| shard.failed) {
+                return Err(RecordError::RecoveryRequired);
+            }
+            let active = shards.iter().map(|shard| {
+                let active = shard.active.as_ref().ok_or_else(|| storage("native metadata statistics absent"))?;
+                if active.revisions.len() != active.keys.len() {
+                    return Err(storage("vector revision identities missing"));
+                }
+                Ok(active)
+            }).collect::<Result<Vec<_>, RecordError>>()?;
+            work.charge(segments.len())?;
+            let snapshots_for_membership = (!snapshots.is_empty()).then_some(snapshots.as_slice());
+            let mut selections = capture_aligned(segments, snapshots_for_membership, &active, Some(work))?
+                .ok_or(RecordError::Busy)?;
+            let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(tail) = &wal_tail {
+                // Each post-seal write retires its previous physical row
+                // before publishing the Record. Published masks retain exactly
+                // the unchanged frozen rows, even when either consumer stalls.
+                // A merge builds a snapshot later than the frozen cut, but
+                // it only replaces verified source identities and values.
+                if tail.index_seq > cut.sequence
+                    || selections.iter().map(LiveSelection::len).sum::<usize>() + tail.rows.len()
+                        != tail.live_count
+                    || snapshots.iter().any(|snapshot| snapshot.cut.sequence > cut.sequence)
+                {
+                    return Err(RecordError::Busy);
+                }
+                let template = snapshots.first().ok_or(RecordError::Busy)?.clone();
+                snapshots.insert(0, template);
+                selections.insert(0, LiveSelection::Ordinals(Arc::default()));
+                facets.insert(0, None);
+            }
+            let vectors = current_vectors.then(|| PinnedVectors {
+                prefixes: shards.iter().map(|shard| crate::vector::VectorPrefix::capture(shard)).collect(),
+                query_bounds: (shards[0].min_vector_value, shards[0].max_vector_value),
+            });
+            Some(PinnedMetadata { selections, facets, vectors, _memory: memory })
+        } else {
+            None
+        };
+        Ok(Self { index: index.clone(), cut, snapshots, metadata, wal_tail, _memory: memory })
+    }
+
+    pub(in crate::record) fn pins_metadata(&self) -> bool {
+        self.metadata.is_some()
+    }
+
+    pub(in crate::record) fn uses_wal_tail(&self) -> bool {
+        self.wal_tail.is_some()
+    }
+
+    pub(in crate::record) fn pins_current_vectors(&self) -> bool {
+        self.metadata.as_ref().is_some_and(|metadata| metadata.vectors.is_some())
+    }
+
+    pub(in crate::record) fn matches_candidate(&self, address: usize, identity: &Identity) -> bool {
+        if !self.snapshots.is_empty() {
+            return self.identity_at(address).as_deref() == Some(identity);
+        }
+        // Vector-only recall has no dependency on the lexical consumer. The
+        // handle resolves the identity at the immutable physical ordinal.
+        self.metadata.as_ref().is_some_and(|metadata| {
+            let segments = metadata.selections.len();
+            metadata.selections[address % segments].contains(&(address / segments))
+        })
+    }
+
+    pub(in crate::record) async fn materialize_wal_tail(&mut self, work: &QueryWork) -> Result<(), RecordError> {
+        let Some(tail) = &mut self.wal_tail else { return Ok(()) };
+        let runtime = self.index.read().await.segments[0].lexical.clone();
+        let template = &self.snapshots[0];
+        let scope = crate::resources::Scope::current();
+        let memory = crate::record::build_budget::admit_memory(
+            65536 + tail.rows.len() as u64 * 256, scope.as_ref(),
+        )?;
+        let index = NativeIndex::create_in_ram(template.searcher.schema().clone());
+        let reader: tantivy::IndexReader = index
+            .reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(storage)?;
+        let manifest = Manifest {
+            format: FORMAT,
+            engine: ENGINE.to_owned(),
+            cut: self.cut,
+            fields: (*template.names).clone(),
+            identities: Vec::new(),
+        };
+        let base = Arc::new(Snapshot::from_searcher(
+            reader.searcher(), &manifest, (*template.fields).clone(), 0, memory,
+        )?);
+        let mut rows = Vec::with_capacity(tail.rows.len());
+        for (ordinal, row) in tail.rows.iter().enumerate() {
+            work.charge(1 + row.wire_bytes().div_ceil(64))?;
+            let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+            tail.accepted.push(tail.accepts(ordinal, self.cut.evaluation_time_ms, work)?);
+            let identity = Identity { id: row.record_id.clone(), version: row.version, revision: self.cut.sequence };
+            let reservation = memory::Reservation::new(document, &runtime.config, &row.record_id)?;
+            rows.push(memory::Row::analyze(identity, document, &runtime.config, &runtime.analyzer, reservation).await?);
+        }
+        self.snapshots[0] = runtime::Runtime::with_delta(&base, &rows)?;
+        self.metadata.as_mut().expect("WAL tail pins metadata").selections[0] =
+            LiveSelection::Ordinals(Arc::new((0..rows.len()).collect()));
+        Ok(())
+    }
+
+    pub(in crate::record) fn identity_at(&self, address: usize) -> Option<Cow<'_, Identity>> {
+        let segments = self.snapshots.len();
+        let slot = address.checked_rem(segments)?;
+        let ordinal = address / segments;
+        if let Some(tail) = self.wal_tail.as_ref().filter(|_| slot == 0) {
+            let row = tail.rows.get(ordinal)?;
+            return Some(Cow::Owned(Identity {
+                id: row.record_id.clone(), version: row.version, revision: self.cut.sequence,
+            }));
+        }
+        self.snapshots.get(slot)?
+            .identities.0.get(address / segments).map(Arc::as_ref)
+            .map(Cow::Borrowed)
+    }
+
+    /// Search the captured vector layout. When a WAL overlay replaces the
+    /// mutable segment, score its committed vectors exhaustively.
+    pub(in crate::record) async fn search_vector(
+        &self,
+        query: Embedding,
+        ann_mode: crate::vector_similarity::AnnMode,
+        limit: usize,
+        work: &QueryWork,
+    ) -> Result<ResultObject, RecordError> {
+        use crate::vector::{Inference, Precision, Quantization, SelectedVectorRows, uses_vector_scale};
+        use crate::vector_similarity::{QuerySimd, TurboQuant, similarity_embedding, similarity_embedding_simd};
+
+        let tail = self.wal_tail.as_ref();
+        let metadata = self.metadata.as_ref().expect("pinned vector membership");
+        let root = self.index.read().await;
+        let inference = &root.meta.inference;
+        let Inference::External { dimensions, precision, quantization, similarity } = inference else {
+            return Err(RecordError::Busy);
+        };
+        let ann = ann_mode != crate::vector_similarity::AnnMode::All;
+        if ann && (*precision != Precision::F32 || *quantization != Quantization::None) {
+            return Err(RecordError::Busy);
+        }
+        crate::vector::validate_embedding(inference, &query).map_err(RecordError::Rejected)?;
+        let n = root.segments.len();
+        let width = if *quantization == Quantization::TurboQuantI8 {
+            TurboQuant::next_power_of_two(*dimensions)
+        } else {
+            *dimensions
+        };
+        let units = 1 + width.div_ceil(64);
+        let encoding_units = match quantization {
+            Quantization::None => 0,
+            Quantization::ScalarQuantizationI8 => units,
+            Quantization::TurboQuantI8 => units * (1 + width.ilog2() as usize),
+        };
+        if tail.is_some() {
+            work.charge(units.saturating_mul(n + 1).saturating_add(encoding_units))?;
+        } else if ann {
+            work.charge(2 * dimensions.div_ceil(64) + n.saturating_mul(units))?;
+        }
+        let _memory = crate::record::build_budget::admit_memory(
+            (n * (limit * 256 + width * size_of::<f32>())
+                + tail.map_or(0, |tail| tail.rows.len() * 128
+                    + usize::from(encoding_units > 0) * width * 2 * size_of::<f32>())) as u64,
+            crate::resources::Scope::current().as_ref(),
+        )?;
+        // An affine encoder uses the same bounds that were visible at capture.
+        let query = prepare_vector(
+            &root, query, metadata.vectors.as_ref().map(|vectors| vectors.query_bounds),
+        );
+        let jobs = root.segments.iter().enumerate().skip(usize::from(tail.is_some())).map(|(slot, segment)| {
+            let query = query.clone();
+            let ann_mode = ann_mode.clone();
+            let selected = &metadata.selections[slot];
+            let facets = metadata.facets[slot].as_ref().expect("captured vector facets");
+            let prefix = metadata.vectors.as_ref().map(|vectors| vectors.prefixes[slot]);
+            async move {
+                let contains = |ordinal| selected.contains(&ordinal);
+                let mut scored = segment.vector.search_vector_segment(
+                    Some(query), limit, tail.is_none(), None,
+                    ann_mode, vec![], vec![], Some(work),
+                    Some(SelectedVectorRows { contains: &contains, facets, prefix }),
+                    None,
+                ).await?;
+                for hit in &mut scored.results {
+                    hit.doc_id = hit.doc_id * n + slot;
+                }
+                Ok::<_, RecordError>(scored.results)
+            }
+        });
+        let channels = futures::future::try_join_all(jobs).await?;
+        let Some(tail) = tail else {
+            let mut results = channels.into_iter().flatten().collect::<Vec<_>>();
+            work.charge(results.len())?;
+            let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+            let compare = |a: &SearchHit, b: &SearchHit| {
+                crate::min_heap::rank_with_segments(&shards, b.score, b.doc_id, a.score, a.doc_id)
+            };
+            if ann {
+                crate::search::sort_with_work(&mut results, work, compare)?;
+            } else {
+                results.sort_by(compare);
+            }
+            results.truncate(limit);
+            return Ok(ResultObject { result_count: results.len(), results, ..Default::default() });
+        };
+        let mut hits = Vec::new();
+        for hit in channels.into_iter().flatten() {
+            work.charge(1)?;
+            let key = self.snapshots[hit.doc_id % n].identities.0.get(hit.doc_id / n)
+                .ok_or_else(|| storage("vector candidate outside selected segment"))?;
+            hits.push((hit, key.id.as_str()));
+        }
+        let (query, scale, norm, zero_point, sum_q) = query;
+        let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
+        let scaled = uses_vector_scale(*quantization, *similarity);
+        for (ordinal, row) in tail.rows.iter().enumerate() {
+            work.charge(1)?;
+            if !tail.accepts(ordinal, self.cut.evaluation_time_ms, work)? {
+                continue;
+            }
+            let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
+            let mut best = None;
+            for field in root.schema_map.values().filter(|field| field.index_vector) {
+                let Some(value) = document.get(&field.field) else { continue };
+                work.charge(units + encoding_units)?;
+                let embedding = crate::vector::parse_external_embedding(value, inference).map_err(storage)?;
+                // Each successor is opened empty in the non-affine mode used
+                // by Record writes. Legacy affine vectors stay in sealed files.
+                let (embedding, row_scale, row_norm, row_zero_point, row_sum_q) =
+                    prepare_vector(&root, embedding, None);
+                let scales = scaled.then_some((scale, norm, zero_point, sum_q,
+                    row_scale, row_norm, row_zero_point, row_sum_q));
+                let score = if root.is_simd {
+                    unsafe { similarity_embedding_simd(&query_simd, &embedding, scales, *similarity, *quantization, true) }
+                } else {
+                    similarity_embedding(&query, &embedding, scales, *similarity, *quantization, true)
+                };
+                if !score.is_nan() && score >= f32::MIN && best.is_none_or(|previous| score > previous) {
+                    best = Some(score);
+                }
+            }
+            if let Some(score) = best {
+                hits.push((SearchHit { doc_id: ordinal * n, score, ..Default::default() }, row.record_id.as_str()));
+            }
+        }
+        crate::search::sort_with_work(&mut hits, work, |(a, a_key), (b, b_key)| {
+            crate::min_heap::score_ordering(b.score, a.score).then_with(|| a_key.cmp(b_key))
+        })?;
+        let results = hits.into_iter().take(limit).map(|(hit, _)| hit).collect::<Vec<_>>();
+        Ok(ResultObject { result_count: results.len(), results, ..Default::default() })
+    }
+
+    pub(in crate::record) async fn search(
+        &self,
+        text: String,
+        length: usize,
+        filters: Vec<FacetFilter>,
+    ) -> Result<ResultObject, RecordError> {
+        search_corpus(
+            &self.index, text, None, SearchMode::Lexical, QueryType::Union,
+            0, length, ResultType::TopkCount, vec![], filters, vec![],
+            self.cut, Some(self),
+        ).await
+    }
+}
 
 pub(crate) async fn search(
     index: &VectorIndexArc,
@@ -27,6 +383,34 @@ pub(crate) async fn search(
     sort: Vec<ResultSort>,
     cut: Cut,
 ) -> Result<ResultObject, RecordError> {
+    search_corpus(
+        index, text, vector, mode, query_type, offset, length, result_type,
+        fields, filters, sort, cut, None,
+    ).await
+}
+
+async fn search_corpus(
+    index: &VectorIndexArc,
+    text: String,
+    vector: Option<Embedding>,
+    mode: SearchMode,
+    query_type: QueryType,
+    offset: usize,
+    length: usize,
+    result_type: ResultType,
+    fields: Vec<String>,
+    filters: Vec<FacetFilter>,
+    sort: Vec<ResultSort>,
+    cut: Cut,
+    pinned: Option<&PinnedCorpus>,
+) -> Result<ResultObject, RecordError> {
+    let work = QueryWork::current();
+    if let Some(work) = &work {
+        if !matches!(mode, SearchMode::Lexical) || text.len() > 1024 || text.trim().is_empty() {
+            return Err(RecordError::Rejected("bounded lexical recall requires a nonempty query of at most 1024 bytes".into()));
+        }
+        work.charge(text.len())?;
+    }
     {
         let root = index.read().await;
         let config = &root.segments.first().ok_or_else(|| storage("empty retrieval view"))?.lexical.config;
@@ -48,6 +432,8 @@ pub(crate) async fn search(
                 filters,
                 sort,
                 &mut Vec::new(),
+                None,
+                None,
             )
             .await;
     }
@@ -60,6 +446,7 @@ pub(crate) async fn search(
     let hybrid = !matches!(mode, SearchMode::Lexical);
     let mut vector_result = ResultObject::default();
     let mut vector_counts = Vec::new();
+    let mut vector_matches = Vec::new();
     // Weights control rank contribution, not channel counts or validation.
     if hybrid {
         let vector_mode = match &mode {
@@ -86,6 +473,8 @@ pub(crate) async fn search(
                 filters.clone(),
                 vec![],
                 &mut vector_counts,
+                None,
+                (!filters.is_empty()).then_some(&mut vector_matches),
             )
             .await?;
     }
@@ -105,7 +494,10 @@ pub(crate) async fn search(
 
     // The field layout is fixed for the captured topology. Compile the query
     // before taking component guards, then capture membership and native cuts.
-    let native_fields = first.lexical.snapshot().await?.fields.clone();
+    let native_fields = match pinned {
+        Some(pinned) => pinned.snapshots.first().ok_or_else(|| storage("empty native corpus"))?.fields.clone(),
+        None => first.lexical.snapshot().await?.fields.clone(),
+    };
     let names = config
         .schema
         .iter()
@@ -130,6 +522,14 @@ pub(crate) async fn search(
             true,
         )
         .await;
+    if work.is_some()
+        && (!plan.predicate.downcast_ref::<super::query::Compiled>()
+            .is_some_and(super::query::Compiled::supports_bounded_scoring)
+            || plan.scores.len() != 1
+            || plan.scores.iter().any(|group| group.components.len() != 1))
+    {
+        return Err(RecordError::Rejected("bounded lexical recall supports a single positive analyzed term".into()));
+    }
     let indexed_fields = config
         .schema
         .iter()
@@ -147,7 +547,12 @@ pub(crate) async fn search(
         ..Default::default()
     };
 
-    let shards = futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await;
+    let pinned_metadata = pinned.and_then(|pinned| pinned.metadata.as_ref());
+    let shards = if pinned_metadata.is_some() {
+        Vec::new()
+    } else {
+        futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await
+    };
     if shards.iter().any(|shard| shard.failed) {
         return Err(RecordError::RecoveryRequired);
     }
@@ -159,13 +564,35 @@ pub(crate) async fn search(
         }
         active_shards.push(active);
     }
-    let mut snapshots = Vec::with_capacity(root.segments.len());
-    for segment in &root.segments {
-        snapshots.push(segment.lexical.snapshot().await?);
-    }
+    let current;
+    let snapshots = if let Some(pinned) = pinned {
+        // A fixed reader does not suppress a newly reported runtime failure.
+        for segment in &root.segments {
+            segment.lexical.visible_status()?;
+        }
+        &pinned.snapshots
+    } else {
+        let mut latest = Vec::with_capacity(root.segments.len());
+        for segment in &root.segments {
+            latest.push(segment.lexical.snapshot().await?);
+        }
+        current = latest;
+        &current
+    };
     let views = snapshots.iter().map(Arc::as_ref).collect::<Vec<_>>();
     scoring::validate_bounds(&plan.scores, &boosts, native_fields.len())?;
-    if !hybrid && !browse && !has_positive_terms(&views, &plan.scores)? {
+    let strict = if let Some(metadata) = pinned_metadata {
+        Some(metadata.selections.clone())
+    } else if let Some(work) = &work {
+        work.charge(snapshots.len())?;
+        // An exact-cut consumer may use a published pair or an aligned bounded
+        // tail, but cannot scan the whole corpus to rejoin mismatched identities.
+        Some(capture_aligned(&root.segments, Some(snapshots), &active_shards, Some(work))?
+            .ok_or(RecordError::Busy)?)
+    } else {
+        None
+    };
+    if !hybrid && !browse && !has_positive_terms(&views, &plan.scores, work.as_deref())? {
         scoring::CorpusView::validate_snapshots(&views, cut)?;
         for shard in &shards {
             crate::metadata_filter::validate_filters(&shard.schema_map, &filters)
@@ -174,7 +601,10 @@ pub(crate) async fn search(
         return Ok(result);
     }
 
-    let selections = capture_aligned(&root.segments, &snapshots, &active_shards);
+    let selections = match strict {
+        Some(selections) => Some(selections),
+        None => capture_aligned(&root.segments, Some(snapshots), &active_shards, None)?,
+    };
     let aligned = selections.is_some();
     let mut vectors = BTreeMap::new();
     let _identity_workspace = if aligned {
@@ -195,13 +625,14 @@ pub(crate) async fn search(
         for (slot, (shard, active)) in shards.iter().zip(active_shards).enumerate() {
             let compiled = crate::metadata_filter::compile_filters(shard, &filters)
                 .map_err(RecordError::Rejected)?;
-            let mut facets = FacetReader::new(shard);
+            let mut matches = vector_matches.get_mut(slot).and_then(Option::as_mut);
+            let mut facets = FacetReader::batched(shard, matches.is_some());
             for (local, key) in active.keys.iter().enumerate().filter(|(local, _)| active.is_live(*local)) {
                 let (version, revision) = active.revisions[local];
                 let identity = Identity { id: key.clone(), version, revision };
                 let row = VectorRow {
                     address: local * shards.len() + slot,
-                    passes_filter: !crate::metadata_filter::is_facet_filter(&mut facets, &compiled, local)?,
+                    passes_filter: !FacetMatches::rejects(matches.as_deref_mut(), &mut facets, &shard.facets, &compiled, local)?,
                 };
                 if vectors.insert(identity, row).is_some() {
                     return Err(storage("duplicate live vector revision identity"));
@@ -210,7 +641,7 @@ pub(crate) async fn search(
         }
         Some((memory, buffer))
     };
-    let n = shards.len();
+    let n = root.segments.len();
     let corpus = if let Some(selections) = selections {
         Some(scoring::CorpusView::from_selections(&views, selections, cut)?)
     } else {
@@ -222,7 +653,7 @@ pub(crate) async fn search(
             let idx = match s.field.as_str() {
                 "_id" => usize::MAX,
                 "_score" => usize::MAX - 1,
-                _ => *shards[0].facets_map.get(&s.field)?,
+                _ => *shards.first()?.facets_map.get(&s.field)?,
             };
             Some(ResultSortIndex { idx, order: s.order.clone() })
         })
@@ -231,15 +662,19 @@ pub(crate) async fn search(
     // String-set filter expansion can depend on the metadata dictionary.
     // Reserve its workspace before compiling the predicates.
     let mut compiled = Vec::new();
-    let _filter_workspace = if aligned && !filters.is_empty() {
+    let _filter_workspace = if pinned_metadata.is_none() && aligned && !filters.is_empty() {
         let mut bytes = (shards.len() as u64) * (size_of::<FacetReader<'_>>() as u64);
         for shard in &shards {
-            bytes = bytes.checked_add(crate::metadata_filter::workspace_bytes(shard, &filters)
-                .map_err(RecordError::Rejected)?)
+            let facet_bytes = match &work {
+                Some(work) => crate::metadata_filter::metered_workspace_bytes(shard, &filters, work)?,
+                None => crate::metadata_filter::workspace_bytes(shard, &filters).map_err(RecordError::Rejected)?,
+            };
+            bytes = bytes.checked_add(facet_bytes)
                 .ok_or_else(|| storage("metadata predicate memory overflow"))?;
         }
         let workspace = crate::record::build_budget::admit_memory(bytes, scope.as_ref())?;
         for shard in &shards {
+            if let Some(work) = &work { work.charge(0)?; }
             compiled.push(crate::metadata_filter::compile_filters(shard, &filters)
                 .map_err(RecordError::Rejected)?);
         }
@@ -259,8 +694,13 @@ pub(crate) async fn search(
         // then release component guards before native scoring.
         let mut accepted = FilteredMatches::default();
         let mut facets = shards.iter().map(|shard| FacetReader::new(shard)).collect::<Vec<_>>();
+        let checks = work.as_ref().map(|_| compiled.iter().map(|filters|
+            crate::metadata_filter::filter_work(filters)).collect::<Vec<_>>());
         corpus.as_ref().expect("aligned corpus").visit(plan.predicate.as_ref(), |slot, ordinal, _| {
-            if !crate::metadata_filter::is_facet_filter(&mut facets[slot], &compiled[slot], ordinal)? {
+            if let (Some(work), Some(checks)) = (&work, &checks) {
+                work.charge(checks[slot])?;
+            }
+            if !crate::metadata_filter::is_facet_filter(&mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)? {
                 accepted.insert(ordinal * n + slot, scope.as_ref())?;
             }
             Ok(())
@@ -285,16 +725,33 @@ pub(crate) async fn search(
     let mut facets = if compiled.is_empty() || detached {
         Vec::new()
     } else {
-        shards.iter().map(|shard| FacetReader::new(shard)).collect()
+        shards.iter().enumerate().map(|(slot, shard)| {
+            FacetReader::batched(shard, vector_matches.get(slot).is_some_and(Option::is_some))
+        }).collect()
     };
+    let mut pinned_readers = pinned_metadata.map(|metadata| {
+        metadata.facets.iter().map(|facets| facets.as_ref().map(PinnedFacets::reader)).collect::<Vec<_>>()
+    });
     let accepts = |slot: usize, ordinal: usize, identity: &Identity| {
-        Ok(if !aligned {
+        Ok(if let (Some(metadata), Some(readers)) = (pinned_metadata, pinned_readers.as_mut()) {
+            if let Some(facets) = &metadata.facets[slot] {
+                if let Some(work) = &work {
+                    work.charge(facets.cost)?;
+                }
+                facets.accepts(readers[slot].as_mut().expect("selected facet reader"), ordinal)?
+            } else {
+                pinned.and_then(|corpus| corpus.wal_tail.as_ref())
+                    .and_then(|tail| tail.accepted.get(ordinal).copied())
+                    .ok_or_else(|| storage("WAL candidate outside selected tail"))?
+            }
+        } else if !aligned {
             vectors[identity].passes_filter
         } else if let Some(filtered) = &filtered {
             filtered.addresses.contains(&(ordinal * n + slot))
         } else {
             compiled.is_empty()
-                || !crate::metadata_filter::is_facet_filter(&mut facets[slot], &compiled[slot], ordinal)?
+                || !FacetMatches::rejects(vector_matches.get_mut(slot).and_then(Option::as_mut),
+                    &mut facets[slot], &shards[slot].facets, &compiled[slot], ordinal)?
         })
     };
     let address = |slot: usize, ordinal: usize, identity: &Identity| {
@@ -434,34 +891,49 @@ struct VectorRow {
 // mutable prefix, where either consumer may have published further.
 fn capture_aligned(
     segments: &[RetrievalSegment],
-    snapshots: &[Arc<Snapshot>],
+    snapshots: Option<&[Arc<Snapshot>]>,
     active_shards: &[&crate::active::ActiveStatistics],
-) -> Option<Vec<LiveSelection>> {
+    work: Option<&QueryWork>,
+) -> Result<Option<Vec<LiveSelection>>, RecordError> {
     let mut remaining = runtime::MUTABLE_TAIL_UPDATES;
-    let mut selections = Vec::with_capacity(snapshots.len());
-    for ((segment, snapshot), active) in segments.iter().zip(snapshots).zip(active_shards) {
-        if let Some(live) = segment.visibility.capture(snapshot, active.keys.len()) {
+    let mut selections = Vec::with_capacity(segments.len());
+    for (slot, (segment, active)) in segments.iter().zip(active_shards).enumerate() {
+        let snapshot = snapshots.map(|snapshots| &snapshots[slot]);
+        if work.is_some() && snapshot.is_some_and(|snapshot| snapshot.identities.len() != active.keys.len()) {
+            return Ok(None);
+        }
+        let live = match snapshot {
+            Some(snapshot) => segment.visibility.capture(snapshot, active.keys.len()),
+            None => segment.visibility.capture_vectors(active.keys.len()),
+        };
+        if let Some(live) = live {
             selections.push(LiveSelection::Published(live));
             continue;
         }
-        remaining = remaining.checked_sub(snapshot.identities.len().max(active.keys.len()))?;
-        if !visibility::aligned_prefix(snapshot, active) {
-            return None;
+        let rows = snapshot.map_or(active.keys.len(), |snapshot| snapshot.identities.len().max(active.keys.len()));
+        let Some(next) = remaining.checked_sub(rows) else { return Ok(None); };
+        remaining = next;
+        if let Some(work) = work {
+            // Pair physical identities, then select live metadata ordinals.
+            work.charge(rows * 2)?;
         }
-        let common = snapshot.identities.len().min(active.keys.len());
+        if snapshot.is_some_and(|snapshot| !visibility::aligned_prefix(snapshot, active)) {
+            return Ok(None);
+        }
+        let common = snapshot.map_or(active.keys.len(), |snapshot| snapshot.identities.len().min(active.keys.len()));
         let mut keys = BTreeSet::new();
         let mut selected = BTreeSet::new();
         for (ordinal, key) in active.keys.iter().enumerate().filter(|(ordinal, _)| active.is_live(*ordinal)) {
             if !keys.insert(key) {
-                return None;
+                return Ok(None);
             }
             if ordinal < common {
                 selected.insert(ordinal);
             }
         }
-        selections.push(LiveSelection::Ordinals(selected));
+        selections.push(LiveSelection::Ordinals(Arc::new(selected)));
     }
-    Some(selections)
+    Ok(Some(selections))
 }
 
 #[derive(Default)]
@@ -483,16 +955,26 @@ impl FilteredMatches {
 // Each match of a non-browse predicate needs at least one positive
 // term in a selected field. A dictionary hit is only evidence to keep
 // searching: it may be retired or fail the full Boolean/phrase predicate.
-fn has_positive_terms(snapshots: &[&Snapshot], groups: &[query::ScoreGroup]) -> Result<bool, RecordError> {
+fn has_positive_terms(
+    snapshots: &[&Snapshot],
+    groups: &[query::ScoreGroup],
+    work: Option<&QueryWork>,
+) -> Result<bool, RecordError> {
     for snapshot in snapshots {
         for group in groups {
             for field in &group.match_fields {
                 let term = Term::from_field_text(*field, &group.matched_term);
                 for segment in snapshot.searcher.segment_readers() {
+                    if let Some(work) = work {
+                        work.charge(1)?;
+                    }
                     if segment.inverted_index(*field).map_err(super::native_search_error)?
                         .get_term_info(&term).map_err(super::native_io_error)?.is_some() {
                         return Ok(true);
                     }
+                }
+                if let Some(work) = work {
+                    work.charge(snapshot.overlay.len())?;
                 }
                 if snapshot.overlay.iter().any(|(_, row)| {
                     !row.positions(&snapshot.fields, *field, &group.matched_term).is_empty()

@@ -34,6 +34,10 @@ Windows PowerShell 使用 `.\target\debug\anyseek_server.exe print_master_key=tr
 
 服务凭据通过 `apikey` 请求头用于 Origence／网关到 AnySeek 的全部受保护接口；数据接口另需 `X-AnySeek-Tenant`。`/api/v1/live` 保持公开；如果请求携带 `apikey`，则严格验证该服务凭据，支持宿主在无租户/集合时检查连接。用户认证与权限由上游完成，网关须校验用户对所选租户及服务管理操作的权限。AnySeek 不注册租户，不签发、保存或撤销租户 Key。使用 GET `/api/v1/index` 列出集合。租户命名空间须匹配 `^[a-z0-9][a-z0-9_-]{0,62}$`（支持数字开头的 UUID），集合名须匹配 `^[a-z][a-z0-9_-]{0,62}$`，不转换大小写。Origence 直接传业务 tenant UUID，并以 `ws_<workspace UUID 无连字符>` 作为集合名。默认数据目录位于可执行文件旁的 `anyseek_index`。首次 `index_path` 必须不存在且父目录存在；重启须指向可恢复的 Catalog 根。支持的格式见[存储协议](../../../docs/storage.md)。
 
+独立 HTTP 服务启动时核对 Catalog 并完成未决的创建和恢复。已存在的活动集合在首次获准访问时打开，同一租户、集合及代次的并发请求共享一次 Recovery 打开。某个请求取消后，其余请求继续等待。GET `/api/v1/index` 返回实时统计，也会打开该租户仍处于冷态的集合。冷集合上的打开错误由相应请求返回，后续请求可以重试。
+
+`ANYSEEK_RESIDENT_MEMORY_BYTES` 设定独立 HTTP 服务的驻留淘汰阈值。默认使用 `ANYSEEK_BUILD_SHARED_MEMORY_BYTES` 的 75%，配置值须大于零且不得超过该共享上限。预算按进程已预留的实际字节计算。压力下服务关闭最久未访问的空闲代次，并在关闭及释放内存后重新计算预算。活动请求、已接收写入、后台工作、备份和仍在传输的输出持有代次。预算等待每个准入阶段最多 2 秒，超时返回 `busy`。淘汰仅关闭内存中的代次，Catalog 和持久化数据保留，同代次可通过下一次获准访问重新打开。
+
 | 参数 | 默认值与约束 |
 | --- | --- |
 | `index_path` | `anyseek_index`；相对路径以可执行文件目录为基准 |
@@ -270,17 +274,17 @@ master POST `/api/v1/service-backups`（`{operation_id}`）冻结 catalog、所�
 
 资源通道在读取大 body 前按路由和解码后的已登记 collection 身份选择；未知身份共享服务额度。所有通道先校验服务凭据，数据路由另检查租户头；通道分类不代替上游权限。管理回执查询有独立控制通道，不等待长备份/恢复工作流锁；删除保留生命周期与恢复工作流的原有顺序。恢复/创建、PATCH checkpoint/collection backup/service backup 分别归恢复和后台通道。
 
-| 类别 | 全服务 / 每集合预留字节 | 全服务 / 每集合 I/O 并发 |
+| 类别 | 全服务 / 每集合预留字节 | 全服务 I/O 并发 |
 | --- | --- | --- |
-| FOREGROUND | 2048 / 512 MiB | 8 / 2 |
-| RECOVERY | 512 / 256 MiB | 2 / 1 |
-| BACKGROUND | 4096 / 2048 MiB | 2 / 1 |
-| CONTROL | 144 / 36 MiB | 2 / 1 |
-| PUBLIC | 144 / 144 MiB | 1 / 1 |
+| FOREGROUND | 2048 / 512 MiB | 8 |
+| RECOVERY | 512 / 256 MiB | 2 |
+| BACKGROUND | 4096 / 2048 MiB | 2 |
+| CONTROL | 144 / 36 MiB | 2 |
+| PUBLIC | 144 / 144 MiB | 1 |
 
-部署可设置 `ANYSEEK_{类别}_SLOTS`、`_PER_COLLECTION`、`_BYTES`、`_PER_COLLECTION_BYTES`、`_IO`、`_PER_COLLECTION_IO`，类别取上表大写名称，字节值为十进制字节数。例如 `ANYSEEK_FOREGROUND_PER_COLLECTION=2`。配置必须为正整数、局部不大于全局、每集合字节至少 18 MiB；单类 slots/I/O 不超过 64，前三类 slots 总和不超过 48、CONTROL slots 不超过 8，以保留 catalog 控制余量。非法配置阻止启动。
+部署可设置 `ANYSEEK_{类别}_SLOTS`、`_PER_COLLECTION`、`_BYTES`、`_PER_COLLECTION_BYTES` 和 `_IO`。类别取上表大写名称，字节值为十进制字节数。同一类别的所有集合共用 `_IO`，例如 `ANYSEEK_FOREGROUND_IO=8`。旧的 `ANYSEEK_{类别}_PER_COLLECTION_IO` 启动时会提示迁移并忽略。配置必须为正整数，每集合的请求槽位和字节额度须小于或等于该类全局额度，每集合字节至少 18 MiB。单类 slots 或 I/O 不超过 64，前三类 slots 总和不超过 48，CONTROL slots 不超过 8，以保留 catalog 控制余量。非法配置阻止启动。
 
-30 秒截止时间覆盖认证/身份查找及 handler；准入超时且未启动 handler 时返回 Busy，已接管工作超时仍 outcome_unknown。按 ID 的 GET 和查询在原请求期限内等待发布，直到交付响应。发布失败时以 `recovery_required` 拒绝数据交付。每个 HTTP 请求保守预留 18 MiB body/输出工作区；构建快照/tail、对象下载和 PUT 副本另计。S3 缓冲及累积解码 tail 额度跟随实际所有者（包括迭代器和已取出的条目），owned task 和已交付传输帧保留原请求准入，取消等待不提前退款。JSON 在增长前检查响应上限；I/O 无额外等待队列。已知未发布的资源拒绝可返回 busy，发布结果未知时继续 outcome_unknown/恢复协议，重试原操作身份。此账目不覆盖所有运行态对象、分配器、mmap/OS 缓存或 SDK 内存，不承诺全进程 RSS、系统 I/O 带宽或完整磁盘硬上限。每 authority 对象缓存为 256 MiB / 4096 块；Catalog 始终使用 `metadata.sqlite`；S3 各 collection 共用同库的协调表及其旁的对象缓存。物化索引、备份及多 authority 库场景的总占用仍需整体评估。
+30 秒截止时间覆盖认证/身份查找及 handler；准入超时且未启动 handler 时返回 Busy，已接管工作超时仍 outcome_unknown。按 ID 的 GET 和查询在原请求期限内等待发布，直到交付响应。发布失败时以 `recovery_required` 拒绝数据交付。每个 HTTP 请求保守预留 18 MiB body/输出工作区；构建快照/tail、对象下载和 PUT 副本另计。S3 缓冲及累积解码 tail 额度跟随实际所有者（包括迭代器和已取出的条目），owned task 和已交付传输帧保留原请求准入，取消等待不提前退款。JSON 在增长前检查响应上限。普通 I/O 在通道满时立即 Busy。已接管的原生文件事务可在专用阻塞 worker 上等待额度。已知未发布的资源拒绝可返回 busy，发布结果未知时继续 outcome_unknown/恢复协议，重试原操作身份。此账目不覆盖所有运行态对象、分配器、mmap/OS 缓存或 SDK 内存，不承诺全进程 RSS、系统 I/O 带宽或完整磁盘硬上限。每 authority 对象缓存为 256 MiB / 4096 块；Catalog 始终使用 `metadata.sqlite`；S3 各 collection 共用同库的协调表及其旁的对象缓存。物化索引、备份及多 authority 库场景的总占用仍需整体评估。
 
 Service archive/root 清理是明确的离线操作，不提供删除运行根的接口。系统崩溃、文件系统崩溃、断电矩阵尚未验收；原生进程 kill/exit、故障注入与 fsync 调用不能代替。历史回执安全 GC 和已删除集合代次后台回收已有实现；持续运行容量与组合隔离验收、跨主机协调和分布式仍留在后续阶段；可选向量已实现。
 
@@ -320,6 +324,52 @@ Service archive/root 清理是明确的离线操作，不提供删除运行根�
 检索在捕获时刻过滤 TTL，并在评分后按最新时间重验候选，期间到期可能短页；count_total 是捕获索引的观测数，不是最终时刻精确总数。后台回收前的过期索引仍可能影响 BM25 语料统计。分页跨越最早 TTL 会使 continuation 冲突，需要重启遍历。
 
 `/doc/{record_id}/status` 保留当前技术版本、visible/deleted/expired 状态和 pending_vector_fields。完整边界见[Record 契约](../../../docs/record-model.md)，验证状态见 [路线与验收证据](../../../docs/roadmap.md)。
+
+### 显式实体一跳
+
+服务管理员使用 `POST /api/v1/entity-checkpoints` 为本地无归档集合构建认证实体侧段。使用服务密钥，省略 `X-AnySeek-Tenant`，在 JSON 正文指定 `tenant_id` 和 `collection_id`。成功返回 `indexed_seq`。构建前超时返回 429 `busy`，已准入后超时返回 503 `outcome_unknown`，构建可能继续。集合须由管理员显式启用，常规完整 checkpoint 更换基座后可能需要重建侧段。
+
+可信网关为已授权的隔离集合提供 `X-AnySeek-Tenant`。租户使用 `POST /api/v1/index/{id}/entity/query`，例如 `{"direction":"out","anchor":"app:A","kind":"link","visit_limit":32}`。`out` / `in` 分别沿出边和入边发现一跳。锚点须带命名空间，上限 256 个 UTF-8 字节，类型上限 128 个字节。访问上限为 1 至 256 并受集合候选限制。返回 `visible_seq`、`seeds`、`neighbors`，邻居下有边声明 `declarations` 及成员 `members`，身份均附规范 Record 版本。
+
+请求共享 65,536 个逻辑工作单位、2,048 次定位读和 16 MiB 定位读字节，并使用原截止时间。范围、工作超限或缺少侧段返回 400 `rejected`。原集合代次不可用返回 403 `unauthorized`。交付前发现 TTL 到期、切点或组发布变化、超时时返回 429 `busy`。响应头已发送时，数据帧前仍复核代次、发布和 TTL，失效会终止正文。结果整次交付。
+
+### 显式事件时间窗口
+
+服务管理员用 `POST /api/v1/event-time-checkpoints` 为本地集合构建投影。使用服务密钥，省略 `X-AnySeek-Tenant`，在 JSON 正文指定 `tenant_id` 和 `collection_id`。网关须限制此操作为管理员。构建受现有后台和分区准入约束，成功返回 `indexed_seq`。本地 SDK 的 `build_event_time_projection(tenant, collection)` 由嵌入宿主授权。此构建启用当前认证基座，增量 checkpoint 可沿用该基座，普通完整 checkpoint（包括常规 PATCH）会选用一个不含投影的新基座。重开后可通过同一管理入口再次构建。远端和归档集合不支持此选项。
+
+需要同时启用时间和实体侧段时，依次调用两个管理入口，顺序不限。第二次构建会将两种侧段绑定到同一认证根和 Record 切点。此后任一显式刷新都会共同刷新已选中的两种侧段。若任一侧构建失败，原认证根继续有效。修正或撤回非法声明，或将数据调整到现有构建预算内，再重试失败的入口。普通完整 checkpoint 清除侧段后，可再次调用两个入口恢复。
+
+构建接口不接受 `operation_id`。等待超时发生在后台 job 准入前时返回 429 `busy`，本次请求不会启动构建。已接收后等待超时返回 503 `outcome_unknown`，原构建仍可能继续。SDK 用相同的 `LocalError::code()` 区分。遇到这两种结果，先用事件时间查询检查当前投影；查询成功可能读到旧投影，无法确认本次刷新已经完成。确认仍需要构建时，再显式调用管理入口。这是一次新构建尝试。
+
+租户通过 `POST /api/v1/index/{id}/event-time/query` 读取窗口，或使用 SDK `query_event_time`。示例见 [HTTP 请求](test_api.rest)。`temporal.event` 必须提供非空半开区间的两个 UTC 毫秒端点，可同时使用 `temporal.ingested`、`temporal.valid_at_ms` 和普通 `filter`。结果返回 `visible_seq`、`evaluation_time_ms` 和 `hits`，按事件时间降序、同时间按记录 ID 升序。`length` 为 1 至 128，默认 10。`fields` 只选择存储字段。携带总数、分页、文本、向量、混合或自定义排序参数返回 400。
+
+查询固定同一个已发布规范切点并应用 TTL。投影缺失返回 400 `event_time_unavailable`。尾段超过 128 个变更身份或 2 MiB、基座之后超过 4096 个序号，或候选扫描或正文读取额度用尽时，返回 400 `event_time_budget`，不交付部分窗口。投影缺失或尾段超额时，可用同一管理入口刷新到新认证基座。单次窗口扫描超额时，缩小查询范围。基础扫描最多访问 4096 个候选，且受集合候选上限约束。读取的基座正文累计最多 16 MiB。选根或 TTL 在交付前变化可返回 429 `busy`，使用原请求期限。已认证的投影文件缺损时返回 503 `storage_error`，该集合打开失败。SDK 的 `LocalError::code()` 提供相同错误码。普通 `/query` 继续接受既有时间谓词。
+
+### 时间、全文与向量混排
+
+本地无归档集合在已有认证时间投影时，可在 `POST /api/v1/index/{id}/query` 显式传 `recall.time`。半开 UTC 毫秒窗口只限制时间通道。`filter` 和 `temporal` 限制每个通道，`fields` 只选择允许返回的存储字段。传 `query_vector` 和 `all:true` 可使用原有时间＋精确向量模式，SDK 对应 `query_time_vector`。传文本 `query` 可走时间＋全文，SDK 对应 `query_time_text`。同时传文本、`query_vector` 和 `all:true` 则启用三路。示例见 [HTTP 请求](test_api.rest)。
+
+在 `recall.time` 与 `query_vector` 之外显式传入整数 `nprobe`（1 至 128）可启用 ANN，SDK 对应 `query_time_ann`。可选文本 `query` 启用全文通道。`nprobe` 与任何 `all` 字段同时出现会返回 400。混排 ANN 仅支持外部提供向量、未量化 F32 和余弦相似度的集合。每个已封存 level 探测至多 `nprobe` 个簇，未封存尾段逐条评分。向量排名按实际访问且满足过滤的候选计算，物理分段变化可能改变召回。没有 `recall` 的普通查询沿用原有 ANN 行为。
+
+全文输入上限为 1024 字节，必须得到恰好一个分析后的正向词，包含同词跨字段并集。标点或纯排除等零正向词输入，以及需要多词布尔、排除或短语位置的计划都返回 400。有效词无匹配时，全文通道为空。普通全文接口仍支持这些语法。混排不接受自定义排序或精确总数。`visible_seq` 是经过核对的共同切点，全文要求全文和元数据双水位。混排的 `count_total` 为 null。
+
+各路先保留至多 `offset + length` 条，合计受集合候选上限约束。分页在融合后执行，两路的 `offset + length` 最大 64，三路最大 42。结果 `channels` 报告零基 rank、全文或向量原始分数以及 RRF 贡献。同分按记录 ID 升序。默认等权，带全文或使用 `nprobe` 的混排可传 `rrf.constant`、`time_weight`、`keyword_weight`、`vector_weight`。权重为有限非负数，至少一个参与权重为正。按参与通道计算的最大融合分必须为有限 f32。零权重通道仍在同一切点验证并计费，其候选不贡献分数或排名证据，不计入交付的过期下界。交付下界包含所有正权重通道候选，也包含当前页以外的候选。
+
+各路共享 65,536 个逻辑工作单位、2,048 次范围读和 16 MiB 范围读字节。范围读计入真实请求的页、缓冲块和规范记录正文。精确向量访问所选段中的向量。ANN 计入簇发现、选择与排序、成员访问和评分。全文按段预扣 postings 和评分游标。全文和向量都计入 facet 字典扩展和匹配工作，时间侧 StringSet 预扣比较工作。筛掉的工作也计费。RRF 对最多 128 个通道候选的合并和排序计费，合并至多 8,640 个单位，最多 128 个合并条目进入排序，排序至多 8,128 次比较。请求超限返回 400，切点未齐、交付前过期或超时返回 429 `busy`。混排整体成功或失败。所有交付沿用点读观察到的进程内时间高水位，墙钟回拨不会恢复已观察到期的候选。已发响应头时，过期或超时会终止数据帧。只读超时可直接重试查询，无需操作 ID。
+
+仅启用时间和全文两路时，查询固定提交切点、全文快照、可见记录和元数据前缀。评分、过滤和正文回读使用同一视图，之后成功提交的更新和删除由下一次查询看到。加载已认证 checkpoint 或封存已追平的写入段时，检索视图同时发布共同索引水位和对应段集合。派生缓存合并验证替换的记录值，并保留该水位。索引落后时，查询从已发布水位用有界的已提交 WAL 尾段补到选定切点。尾段从现有 Record 增量读取，并参与 BM25 统计。更新和墓碑遮蔽旧索引行。交付继续检查请求期限、TTL、权限和发布故障。
+
+时间＋向量及时间＋全文＋向量的精确查询固定向量成员、可读范围和元数据，并使用集合配置的精度和量化方式评分。评分和正文回读保持在选定切点，后续普通提交由下一次查询看到。索引落后时，查询从已发布的索引水位补读有界 WAL 尾段，并按相同的方式编码尾段向量。`nprobe` 限制每个已封存 level 探测的簇数，符合过滤条件的未封存向量及 WAL 尾段向量逐条评分。派生缓存合并时，已固定的查询继续使用原视图，旧文件保留到读者释放。
+
+#### 显式四路混排
+
+在同一个本地无归档集合用管理入口构建时间与实体投影。在 `POST /api/v1/index/{id}/query` 的 `recall` 内同时提供 `time` 与 `entity`，并提供单个正向分析词、精确 `query_vector` 和 `all:true`。嵌入式 SDK 使用 `query_time_entity`。实体形状与独立实体端点一致，指定一个 `anchor`、`kind`、`direction` 和 `visit_limit`（最多 256 次合计访问，受集合上限约束）。四路支持精确向量，携带 `nprobe` 返回 400。见 [HTTP 示例](test_api.rest)。
+
+四路混排固定提交切点，索引落后时从已发布水位补读有界 WAL 尾段。后续普通提交由下一次查询看到。
+
+所有通道使用同一认证切点和评估时间。共同 `filter` 与 `temporal` 也约束实体种子、边声明和目标。独立事件窗口只限制时间路。实体目标按 Record ID 排名，多条合格路径为同一版本贡献一次。结果用 `relation`、`stable_adjacency`、零基排名、空原始分数及 RRF 贡献解释实体命中。`rrf.entity_weight` 默认 1，可设为 0。合计窗口 `offset + length` 最多 32，四路共享上述逻辑、范围读次数和字节额度，融合的最坏合并额度为 8,768 个逻辑单位。任何预算用尽均使整个请求失败。
+
+响应交付重新检查集合代次、权限、认证根、组修订、索引拓扑、请求期限及发布故障。未使用固定切点的请求还检查全文和元数据水位。正权重通道的候选即使在页外，也计入交付过期下界。实体候选以其选定种子、声明和目标中最早的 TTL 为准。缺一侧投影返回 `event_time_unavailable`，无法取得完整切点、撤回或准备后到期返回 `busy`。两个投影由现有管理入口刷新。
 
 ### 回执保留边界
 

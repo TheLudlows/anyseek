@@ -32,6 +32,24 @@
 
 已有完整 descriptor 6 和 8 及 S3 恢复保留原有解码契约。本地检索仍按地址预算在内存保留索引位置。组元数据、回执元数据和正文定位符与正文读取分别计量。冷开认证仍可能顺序读取整文件校验摘要。本阶段尚未建立全进程 RSS 或冷开 I/O 上限，见 [#224](https://github.com/TheLudlows/anyseek/issues/224)。
 
+### 可选的实体邻接侧段
+
+本地且未配置自动归档的嵌入式分区可以显式调用 `RecordPartition::build_entity_adjacency`。它从规范文档的 `relations.edges` 数组读取带命名空间的 `from`、`to` 和边 `type`，在同一认证基座内写入正向和反向键及 `RowRef`。侧段默认关闭，通过既有 anchor 文件清单认证，不需要事件时间投影。普通写入继续使用原有校验。不可投影的声明或建段预算不足会拒绝本次可选构建。构建至多接收 8,192 条派生键和 16 MiB 排序预算。
+
+显式构建时间或实体侧段时，若当前认证基座已经选中另一侧段，两者会按各自现有预算，在同一规范切点构建并随同一个根发布。任一构建步骤失败时保留原认证根。修正或撤回不可投影的声明，或让需要投影的数据符合现有构建预算后，可以重试同一个显式入口。
+
+`RecordPartition::capture_entity_adjacency` 固定基座及其后的有界规范尾部。替换和墓碑按声明 Record ID 遮蔽旧边。读取按邻居和声明 ID 排序，最多检查 256 条匹配键，并受集合候选限额约束。达到上限后发现额外匹配时，整次读取拒绝。旧视图持有文件 pin；释放后，既有 GC 才能回收旧包。增量 checkpoint 复用所选基座。普通完整重建可能选中无侧段的新基座，此时需要显式重建。
+
+该入口返回固定切点的边声明候选，供已授权的嵌入式分区调用方使用。
+
+新侧段在同一有序树保存规范 `entity_ids` 成员键。每条 Record 最多声明 32 个带命名空间的 ID。包清单中的成员能力标记区分旧边侧段和具备成员范围的新侧段。旧侧段仍可读取边，成员发现要求显式重建。
+
+固定视图的 `candidate_paths` 从锚点成员、定向边及其邻居成员范围发现候选，回表核对三类声明及规范版本。通过 `seeds()` 和 `neighbors()` 只读借用候选，内存额度随结果持有。
+
+嵌入宿主可为已授权的本地隔离集合调用 `LocalEngine::build_entity_adjacency` 和 `LocalEngine::query_entity_paths`。读取在交付前重新取得同一 Catalog 代次的授权，并在 Record 发布屏障内核对当前基座、切点、组发布和参与结果的 TTL。访问上限覆盖全部范围。发现、规范校验和交付复核共用一个 `QueryWork` 与原截止时间。请求在准入前已到截止时直接返回 `busy`。发布发生变化或到达 TTL 时，整次返回 `busy`。
+
+HTTP 入口复用此读取契约，并在响应头和数据帧交付时复核原代次、发布及 TTL。见[实体一跳 API](../anyseek/src/server/README.md#显式实体一跳)。
+
 ## 权威与数据归属
 
 在 S3 模式下，Record 分区的可变提交协调权威是 SQLite，保存 head/owner epoch、提交和索引水位、不可变引用、有限期幂等协调、对象依赖、pin、退休状态和备份/恢复协调记录。正文、原始向量、索引和 WAL 内容均在对象存储中。分区的本地 Record 日志、payload 和索引是可以重建的缓存；Catalog 与 S3 authority 的 SQLite 元数据是持久权威，不属于缓存。
@@ -105,7 +123,7 @@ SQLite 新增每 partition 一行 `index_builds`，只保存单调 build epoch�
 
 用户权限由上游网关判定，AnySeek 不维护租户凭据、Grant revision 或 Catalog 输出授权许可。已接收的工作仍归 owned task 所有，调用方取消不提前释放屏障。异常工作只关闭后续 Catalog 操作，不建立新的角色/权限系统；Record 数据保护保持独立。
 
-前台、恢复和后台采用分级准入、共享/每集合显式缓冲与 I/O 额度；取消后的 owned task 和传输 Bytes 保留租约。S3 GET 的租约随返回缓冲，而非下载函数返回就结束；PUT 读后验证仍访问远端。能证明 SQLite 发布前的预算拒绝为 Busy，其他不确定错误继续 fenced；既有 reader/build/backup 保护与 GC 闭包不变。默认值与范围见[服务指南](../anyseek/src/server/README.md)，组合隔离验收见[路线](roadmap.md)。
+前台、恢复和后台各有自己的全服务 I/O 额度，同一通道内的集合共享。请求和显式缓冲采用全服务与每集合分级准入。取消后的 owned task 和传输 Bytes 保留租约。S3 GET 的租约随返回缓冲，PUT 读后验证仍访问远端。能证明 SQLite 发布前的预算拒绝为 Busy，其他不确定错误继续 fenced。reader、build 和 backup 持有各自的文件保护，GC 按引用闭包回收。默认值与范围见[服务指南](../anyseek/src/server/README.md)，组合隔离验收见[路线](roadmap.md)。
 
 ## 日志与回执历史保留
 

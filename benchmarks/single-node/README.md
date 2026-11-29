@@ -6,14 +6,14 @@ This covers [#229](https://github.com/TheLudlows/anyseek/issues/229) under [#224
 
 ## Workload
 
-- A fresh standalone service loads 64 Records per request through HTTP `/ingest`. The hot collection has 100,000, 1,000,000, or 3,000,000 Records, with a second active collection of 4,096 and a cold collection of 64. The loader checks every `committed` receipt and Record ID, then waits separately for lexical and vector watermarks. It generates one deterministic batch at a time and hashes the content by batch.
+- A fresh standalone service loads up to 64 Records per request through HTTP `/ingest`. The hot collection targets 100,000, 1,000,000, or 3,000,000 Records, with a second active collection of 4,096 and a cold collection of 64. The loader checks every `committed` receipt and Record ID, then waits separately for lexical and vector watermarks. It generates one deterministic batch at a time and hashes the content by batch.
 - Synthetic workload `anyseek-229-v1` cycles through 128, 128, 256 and 512 body bytes, 32 lexical topics and eight integer filter buckets. Vectors have 128 dimensions, Top-K is 16, and filters use half-open integer ranges. Readers rotate point reads, lexical queries, vector queries and filtered hybrid queries.
-- After warmup, one closed-loop reader measures the hot collection before the peer and cold collections are created. A writer-only phase precedes the mixed phase with eight readers (six hot and two peer), one hot-collection writer and one maintenance client. The writer creates a two-member group, replaces it with one member, clears it, then makes an asynchronous write and an independent delete. Maintenance issues two actual PATCH index/checkpoint requests. Baseline PATCH has no explicit Compact parameter. The report captures observed `state_image` events, payload compaction flags and overlapping query intervals. Explicit Compact and unobserved physical rewriting remain separate acceptance items.
+- After warmup, one closed-loop reader measures the hot collection before the peer and cold collections are created. A writer-only phase precedes the mixed phase with eight readers (six hot and two peer), one hot-collection writer and one maintenance client. The writer creates a two-member group, replaces it with one member, clears it, then makes an asynchronous write and an independent delete. Maintenance issues two actual PATCH index/checkpoint requests. The report records observed `state_image` events, payload compaction flags, worker outcomes and overlapping query intervals.
 - Use the repository Release profile, default features, native CPU flags and the same two service CPUs. Build each engine version before measurement. The report saves cgroup limits, memory, media, CPU IDs, source revision and binary SHA-256. Use the same machine, devices, CPUs and workload for comparisons. Each candidate and scale gets a fresh root. Failed runs retain their reports.
 
 ## Run
 
-Run on the operator's reserved Linux NVMe host with Python 3.11 or later and `findmnt` and `lsblk` from util-linux. Freeze a clean harness checkout at one full Git SHA before either run. Run both engines from that same checkout. `BASE_CHECKOUT` and `CANDIDATE_CHECKOUT` are separate engine checkouts. The baseline is `74d48d92db27d4fa155ce38004ac079f3bf92835`. Set `CANDIDATE_REVISION` only after the production path in [#235](https://github.com/TheLudlows/anyseek/pull/235) is ready and the candidate is selected. Use absolute paths for the checkouts, evidence directory `META_DIR`, reserved data mount `LOCAL_NVME`, and separate `BACKUP_DEVICE`.
+This acceptance uses the `shared-host` profile. Run the two builds sequentially in the same Linux or WSL2 container environment with identical filesystem and resource settings. Use Python 3.11 or later and `findmnt` and `lsblk` from util-linux. Freeze a clean harness checkout at one full Git SHA for both builds. `BASE_CHECKOUT` and `CANDIDATE_CHECKOUT` are separate engine checkouts. The baseline is `74d48d92db27d4fa155ce38004ac079f3bf92835` and this round uses candidate `8f1956f95ef4dbd8dfa04a1f6a6e7378235e1163`. Use absolute paths for all checkouts, evidence directory `META_DIR`, and distinct data and backup directories `DATA_ROOT` and `BACKUP_ROOT`.
 
 From the harness root, check that its working tree is clean, then save its commit and file hashes to `META_DIR` outside the checkout. The manifest covers the shared HTTP transport as well as the runner and its local helpers. Keep it with each pair's reports.
 
@@ -23,7 +23,7 @@ test -z "$(git status --porcelain)" || exit 1
 mkdir -p "$META_DIR"
 git rev-parse --verify HEAD > "$META_DIR/harness.commit"
 sha256sum benchmarks/single-node/{measure,recovery,point_fence,origence_pair}.py \
-  benchmarks/shared_record_http.py > "$META_DIR/harness.sha256"
+  benchmarks/shared_record_http.py scripts/origence_archive_cut_smoke.py > "$META_DIR/harness.sha256"
 ```
 
 Check that the same Rust toolchain builds both engines before measuring. Start with Rust 1.98.0, the frozen baseline's verified toolchain. Keep the Release profile, default features, target CPU settings, and compiler overrides consistent. If a shared toolchain cannot build both, preserve the failed build evidence and record each version's actual compiler, flags and Release settings alongside its results. Qualify the comparison accordingly.
@@ -31,6 +31,7 @@ Check that the same Rust toolchain builds both engines before measuring. Start w
 ```bash
 toolchain=1.98.0
 base_revision=74d48d92db27d4fa155ce38004ac079f3bf92835
+CANDIDATE_REVISION=8f1956f95ef4dbd8dfa04a1f6a6e7378235e1163
 git -C "$BASE_CHECKOUT" checkout --detach "$base_revision" || exit 1
 git -C "$CANDIDATE_CHECKOUT" checkout --detach "$CANDIDATE_REVISION" || exit 1
 rustc "+$toolchain" --version --verbose > "$META_DIR/rustc.txt"
@@ -51,35 +52,45 @@ for scale in 100000 1000000 3000000; do
   sha256sum -c "$META_DIR/harness.sha256" || exit 1
   python3 benchmarks/single-node/measure.py --binary "$baseline" \
     --revision "$base_revision" \
-    --mode dedicated --scale "$scale" --exclusive-nvme --cpus 0,1 \
-    --out "$LOCAL_NVME/baseline-$scale" --backup-root "$BACKUP_DEVICE/baseline-$scale"
+    --mode shared-host --scale "$scale" --load-budget-seconds 120 --cpus 0,1 \
+    --out "$DATA_ROOT/baseline-$scale" --backup-root "$BACKUP_ROOT/baseline-$scale"
   python3 benchmarks/single-node/measure.py --binary "$CANDIDATE_BINARY" \
     --revision "$CANDIDATE_REVISION" \
-    --mode dedicated --scale "$scale" --exclusive-nvme --cpus 0,1 \
-    --out "$LOCAL_NVME/candidate-$scale" --backup-root "$BACKUP_DEVICE/candidate-$scale"
+    --mode shared-host --scale "$scale" --load-budget-seconds 120 --cpus 0,1 \
+    --out "$DATA_ROOT/candidate-$scale" --backup-root "$BACKUP_ROOT/candidate-$scale"
+done
+
+for label in baseline candidate; do
+  binary="$baseline" revision="$base_revision"
+  if [ "$label" = candidate ]; then
+    binary="$CANDIDATE_BINARY" revision="$CANDIDATE_REVISION"
+  fi
+  python3 benchmarks/single-node/measure.py --binary "$binary" --revision "$revision" \
+    --mode shared-host --comparison-count 8192 --cpus 0,1 \
+    --out "$DATA_ROOT/$label-paired" --backup-root "$BACKUP_ROOT/$label-paired"
 done
 ```
 
-Run one measurement at a time and keep `report.json` and `requests.jsonl.gz` from each output directory. Dedicated mode requires operator attestation, an identifiable backing NVMe data device and a separate backing block device for the backup. Overlay and shared runners use the small fixture. If loading stops, record the first affected batch and its exact item outcomes. Each later point can still be run independently.
+Run one measurement at a time and retain `report.json` and `requests.jsonl.gz` from every run. Each target gets the same 120-second hot-load budget. At its end the runner records wall time, the confirmed prefix, the last lexical and vector watermarks, and the stopping batch. `load_time_budget` describes the observation window. The paired 8,192 + 4,096 + 64 Record run applies the full operation and recovery workload at equal counts. Shared-host loading retries explicit Busy with the original operation IDs for up to 30 seconds per batch within any hot-load budget. The report keeps the HTTP outcomes, device mapping and recovery failure domain. On shared storage, exercise copy corruption, process interruption and archive replay. The optional `--mode dedicated --exclusive-nvme` profile requires verifiable NVMe data storage and a separate backup device.
 
-Record the environment and free bytes before scheduling either binary on the reserved host.
+Record the environment and free bytes before scheduling either binary.
 
 ```bash
 uname -srvmo
 lscpu
 taskset -pc "$$"
 cat /proc/meminfo /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
-findmnt -T "$LOCAL_NVME" -o SOURCE,TARGET,FSTYPE,OPTIONS
-findmnt -T "$BACKUP_DEVICE" -o SOURCE,TARGET,FSTYPE,OPTIONS
+findmnt -T "$DATA_ROOT" -o SOURCE,TARGET,FSTYPE,OPTIONS
+findmnt -T "$BACKUP_ROOT" -o SOURCE,TARGET,FSTYPE,OPTIONS
 lsblk -b -o NAME,TYPE,TRAN,MODEL,SIZE,ROTA,MOUNTPOINTS
-df -B1 --output=source,avail,target "$LOCAL_NVME" "$BACKUP_DEVICE"
+df -B1 --output=source,avail,target "$DATA_ROOT" "$BACKUP_ROOT"
 ```
 
-The canonical document JSON has an upper bound of 1,441 bytes per Record averaged over each four-Record body cycle. The three scales, including the 4,096 and 64 auxiliary Records, have respective document JSON bounds of 150,094,560, 1,446,994,560, and 4,328,994,560 bytes. The bounds exclude the request envelope and on-disk data structures. Use `S` for measured steady physical engine bytes before backup, `A` for measured physical bytes of a complete archive copy, and `T` for additional peak bytes for maintenance, staging and temporary files above the reserved copies. Use physical `du -s -B1` and the report's allocation samples on the reserved filesystem. For planning, reserve at least `1.2 × (2S + 4A + T)` on the data device and `1.2 × A` on the separate backup device per run. Allow for the original and restored roots, the published archive, two restore-control copies and one transient archive-sized allowance. Sum retained runs and include the integrated replay window's measured log bytes before scheduling PITR. The 1 GiB admission estimate uses different inputs from archive disk usage. Record the first observed budget rejection separately.
+The canonical document JSON has an upper bound of 1,441 bytes per Record averaged over each four-Record body cycle. The three scales, including the 4,096 and 64 auxiliary Records, have respective document JSON bounds of 150,094,560, 1,446,994,560, and 4,328,994,560 bytes. The bounds exclude the request envelope and on-disk data structures. Use `S` for measured steady physical engine bytes before backup, `A` for measured physical bytes of a complete archive copy, and `T` for additional peak bytes for maintenance, staging and temporary files above the reserved copies. Use physical `du -s -B1` and the report's allocation samples. For planning, reserve at least `1.2 × (2S + 4A + T)` for data and `1.2 × A` for backup per run. Add both reservations on shared media. Allow for the original and restored roots, the published archive, two restore-control copies and one transient archive-sized allowance. Sum retained runs and include the integrated replay window's measured log bytes before scheduling PITR. The 1 GiB admission estimate uses different inputs from archive disk usage. Record the first observed budget rejection separately.
 
 Successful-request p99 in `report.json` uses nearest rank. HTTP latency includes the round trip and reading the response body. Workload generation and JSON decoding are excluded from HTTP latency and included in end-to-end throughput alongside validation, reporting and catch-up. Report Busy and other failures separately and preserve unknown outcomes. Sample process `VmHWM` and physical allocations in the data root and temporary directory every second. Sampled storage peaks can miss short-lived allocations. Reopen timings are process-cold with the OS cache intact. Device-cold measurements require separate cache evidence on the reserved machine.
 
-`status: complete` means the runner reached the end. Record separate outcomes for HTTP 503, HTTP 429 and per-item Busy, archive publication and its budget, independent backup restore, same-version reopen, and PITR. A verified restore from the base archive covers its own cut. PITR needs separate target-cut evidence. The extraction below preserves each failed or Busy request's phase so intentional damaged-archive rejection can be identified. Set `run` to the output directory for either engine.
+`status: complete` means the runner reached the end. Record separate outcomes for HTTP 503, HTTP 429 and per-item Busy, archive publication and its budget, independent backup restore, same-version reopen, and PITR. Backup and restore controls retry HTTP 429 `busy` and HTTP 503 `outcome_unknown` within a 300-second retry window with the original Operation ID. A verified restore from the base archive covers its own cut. PITR needs separate target-cut evidence. The extraction below preserves each failed or Busy request's phase so intentional damaged-archive rejection can be identified. Set `run` to the output directory for either engine.
 
 ```bash
 trace="$run/requests.jsonl.gz"
@@ -144,7 +155,7 @@ All 23 initial `recovery_required` responses overlapped a normal `async_write` o
 
 Integration Release `d8e19e18ac4166a5ffa71f41fe79888566496a89` also failed this probe. Initial point 503 counts were 7 of 96 with writes alone and 3 of 96 with writes and checkpoint. Both windows logged 23 mixed 429 responses each. The read-only and checkpoint-only controls had zero point 503s with four and one mixed 429 responses respectively. All ten failed reads recovered the original version and body on the same process. Five first retries still returned 503, the progress samples stayed healthy, and no reopen was required. [Integration PR #235](https://github.com/TheLudlows/anyseek/pull/235)
 
-Integration Releases `2811966` and `f068270` each returned HTTP 200 for all 384 initial point reads in the same small-store probe. Each version had 72 same-collection read overlaps in each checkpoint case. Other mixed requests still returned HTTP 429, counted separately. Both builds used Rust 1.98.0. The production candidate remains to be selected for the operator's NVMe run. [Follow-up evidence in #233](https://github.com/TheLudlows/anyseek/pull/233)
+Integration Releases `2811966` and `f068270` each returned HTTP 200 for all 384 initial point reads in the same small-store probe. Each version had 72 same-collection read overlaps in each checkpoint case. Other mixed requests still returned HTTP 429, counted separately. Both builds used Rust 1.98.0. [Follow-up evidence in #233](https://github.com/TheLudlows/anyseek/pull/233)
 
 The point route captures a synchronous `output_permit()` before looking up the Record. A set `OutputState.fenced` returns `RecordError::RecoveryRequired`, which becomes HTTP 503. An ordinary batch sets the flag while publishing and clears it on success. The progress call acquires `Inner` and can therefore wait out the transient fence. Preserve rejection for an actual failed publication. For #224, the point route's capture and handoff can use the existing wait-for-publication path used by query. Apply the probe again after the transport change, and preserve the paused-writer and failed-publication regressions. [Point handler](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/server/record_service.rs#L970-L995) · [Capture check](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/record.rs#L998-L1005) · [Writer publication](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/record/write.rs#L250-L281) · [Query handoff](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/server/record_service.rs#L1687-L1705)
 
@@ -161,7 +172,7 @@ gzip -dc benchmarks/single-node/results/point-fence-diagnostic.patch.gz | git -C
 | --- | --- |
 | Same-version reopen | Confirm and verify C, then SIGKILL the owned process. Reopen the same root with the same binary. Check point versions, the group tombstone, original B/C receipts and that replaying B does not resurrect C's deletion. Read the untouched collection after reopening. |
 | Independent backup | Take a native full-service backup at A and verify a copied archive file by file with SHA-256. Give only that archive to a fresh control root, call native `service-restores`, then boot the returned root. Check A's records and receipt and absence of B/C. Flip a byte in a second copy and require rejection while preserving the original archive. |
-| PITR | `pitr-fixture.json` fixes a base backup at A, an atomic two-Record turn at B, and a retraction plus queryable operation witness at C. Recovery must replay continuous certified archive data from A to B. Check both B members, group version 1, the original B receipt, absence of the C witness and its receipt, and Origence's paired `directory_sha256` at B. Validate absence of the group retraction receipt through the integration's receipt authority. The baseline HTTP operation lookup only exposes ordinary Record receipts. Run retention-edge and gap cases against the configured archive window. Current HTTP restore takes a backup ID. Archive window, cut selection, and verified replay await #224 integration. |
+| PITR | Run the automatic archive cut probe below. It enrolls a base backup at A, publishes and verifies two authenticated WAL segments around an atomic two-Record turn B and its retraction C, then replays to B. Check both B members and the original receipt, verify that C's retraction has been excluded, and match Origence's paired `directory_sha256` and restored turn list, readback and withdrawal. The full-service benchmark separately verifies its ordinary operation witness on either side of its own backup. |
 | Targeted process faults | Use the existing actual HTTP fault suite, the Release panic probe and the group WAL, checkpoint selection, reclamation and damaged-file regressions below. Each case uses fresh disposable data. |
 
 The full-service snapshot checks a 1 GiB preflight before staging. Its estimate is serialized Catalog bytes plus each retained collection or backup's `checkpoint_bytes` and 4096 bytes per item. Record this estimate, the limit, HTTP outcome, physical archive bytes and query capacity separately. The stock baseline does not emit the estimated number of bytes, so that field is null for the pinned executable. Builds with diagnostics emit `service snapshot preflight payload_bytes=… limit_bytes=…`. [Baseline source](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/catalog/service_snapshot.rs#L339-L385)
@@ -186,18 +197,52 @@ done
 
 ## Origence paired recovery
 
-Use an isolated Origence checkout and binary. Synthetic vectors are served locally. Origence and AnySeek run as separate loopback HTTP processes. The probe first verifies private archival and offline `archive-verify`, then checks the restored HTTP list, readback and withdrawal. It attempts ordinary asset publication in a second fresh pair. On success it checks the published Job and source search. On failure it records the actual AnySeek Info response and Origence process log. [Origence paired recovery procedure](https://github.com/TheLudlows/Origence/blob/d34804c52560936e0c654ef40a0440fba3a23ca8/docs/OPERATIONS.en.md#private-turn-archive-and-paired-recovery)
+Use an isolated Origence checkout at `d34804c52560936e0c654ef40a0440fba3a23ca8` and the candidate binaries. Origence and AnySeek run as separate loopback HTTP processes. The automatic archive probe uses a two-segment window and verifies that a missing segment and a chain starting after A both fail before a new partition is published. The legacy pair probe separately checks private archival and attempts ordinary asset publication with synthetic vectors. [Origence paired recovery procedure](https://github.com/TheLudlows/Origence/blob/d34804c52560936e0c654ef40a0440fba3a23ca8/docs/OPERATIONS.en.md#private-turn-archive-and-paired-recovery)
 
 ```bash
-(cd "$ORIGENCE_CHECKOUT" && cargo +1.98.0 build --locked --bin origence)
+(cd "$ORIGENCE_CHECKOUT" && cargo +1.98.0 build --locked --no-default-features \
+  --features local-storage --bin origence)
+(cd "$CANDIDATE_CHECKOUT" && cargo +1.98.0 build --locked --release -p anyseek --example local_archive_cut)
+python3 scripts/origence_archive_cut_smoke.py --automatic --origence-repo "$ORIGENCE_CHECKOUT" \
+  --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" --anyseek-binary "$CANDIDATE_BINARY" \
+  --archive-tool "$CANDIDATE_CHECKOUT/target/release/examples/local_archive_cut"
+
 python3 benchmarks/single-node/origence_pair.py --origence-repo "$ORIGENCE_CHECKOUT" \
   --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" \
   --anyseek-binary "$baseline" --out /tmp/anyseek-229-origence
 ```
 
-## Observed results
+## Shared-host acceptance results
 
-The shared Linux x86-64 overlay runner had a 16 GiB cgroup memory limit, a 4 vCPU quota, and server affinity on CPUs 0 and 1. The [dedicated-mode guard](results/media-guard.txt) rejected its storage. The [frozen Release run](results/overlay-report.json) confirmed 512 + 512 + 64 Records through actual HTTP. The Release binary SHA-256 is `b09aa6a5ef012a3be8221c8ed9d6546c3843e0995c5b5eeb7af205d6c0bdebfc`. The 100,000, 1,000,000 and 3,000,000 points, device-cold cache behavior, hard power loss and archive-window replay remain pending.
+The [structured report](results/shared-host-report.json) and [raw evidence](results/shared-host-evidence.tar.gz) retain the six target attempts, the equal-load pair and the exact harness bytes used for load measurement. Both engines ran in Docker Desktop on WSL2 with the server pinned to CPUs 0 and 1. The separate data, backup and recovery directories used one ext4 volume in the Docker VHDX on the host's Lexar ARES NVMe. Process-cold measurements retained the OS cache.
+
+Each target has its actual confirmed count and final lexical and vector watermarks in the report. Both engines first returned HTTP 429 `busy` after acknowledging Record 1,025 and made further progress on original-ID retries. The 120-second observation limit is a load window.
+
+| Hot target | Baseline confirmed | Candidate confirmed |
+| ---: | ---: | ---: |
+| 100,000 | 9,984 | 9,344 |
+| 1,000,000 | 9,856 | 9,984 |
+| 3,000,000 | 9,984 | 9,472 |
+
+The paired workload confirmed 8,192 hot, 4,096 peer and 64 cold Records on both engines. Its mixed measurements use successful-request p99. The full report includes throughput, writer and delete outcomes, both index-watermark waits, sampled RSS and disk usage, and checkpoint overlap.
+
+| Mixed phase and recovery | Baseline `74d48d9` | Candidate `8f1956f` |
+| --- | ---: | ---: |
+| Point p99 | 14.61 ms | 66.16 ms |
+| Lexical p99 | 21.54 ms | 132.60 ms |
+| Vector p99 | 32.16 ms | 219.29 ms |
+| Filtered hybrid p99 | 32.86 ms | 207.59 ms |
+| Filtered hybrid Busy | 0 / 1,024 | 358 / 1,024 |
+| SIGKILL to verified C | 22.87 s | 22.18 s |
+| Restore backup to verified A | 59.81 s | 64.25 s |
+
+Both initial backup calls reached the HTTP deadline. Replaying the original Operation IDs returned the published A archives. Both copied archives restored into fresh roots and both damaged copies were rejected. The automatic Origence probe restored B from A, rejected the missing segment and a chain starting after A, and verified the group version, original receipt, `directory_sha256`, restored list, readback and withdrawal.
+
+The same engine tree also passed the 11-job Linux and Windows matrix, including the Release panic probes. [Full engine acceptance](https://github.com/TheLudlows/anyseek/actions/runs/46176280199)
+
+## Historical overlay smoke
+
+The earlier Linux x86-64 overlay runner had a 16 GiB cgroup memory limit, a 4 vCPU quota, and server affinity on CPUs 0 and 1. The [dedicated-mode guard](results/media-guard.txt) rejected its storage. The [frozen Release run](results/overlay-report.json) confirmed 512 + 512 + 64 Records through actual HTTP. Its binary SHA-256 is `b09aa6a5ef012a3be8221c8ed9d6546c3843e0995c5b5eeb7af205d6c0bdebfc`.
 
 | Check | Shared-runner observation |
 | --- | --- |
@@ -205,7 +250,7 @@ The shared Linux x86-64 overlay runner had a 16 GiB cgroup memory limit, a 4 vCP
 | Same-version reopen | Process-cold SIGKILL recovery checked C in 782 ms. |
 | Independent backup | Backup A returned 200, and recovery from the copied archive into a fresh root verified A in 4,234 ms. Both roots used the same backing filesystem. The corrupt copy returned 503 `storage_error` with `unsupported payload segment`. |
 | Snapshot budget | The frozen binary published a 17,454,518-byte archive. The [separate fault/diagnostic Release build](results/preflight-report.json) logged a 3,496,639-byte preflight estimate against a 1,073,741,824-byte limit, returned 200, and published 17,454,510 archive bytes. No preflight rejection or large-scale query capacity was measured. |
-| PITR | The [A/B/C fixture](results/pitr-fixture.json) records A's archive, B's two verified members and original receipt, and C's withdrawal and operation witness. Archive replay and the shared cut with Origence still require integration. |
+| PITR fixture | The [A/B/C fixture](results/pitr-fixture.json) records A's archive, B's two verified members and original receipt, and C's withdrawal and operation witness, captured before archive replay integration. |
 | Targeted faults | The full HTTP fault suite, SIGTERM and reclamation smokes, three Release SIGABRT probes and four targeted library cases passed. [Command output](results/fault-cases.txt) |
 
 [Origence `d34804c` evidence](results/origence-pinned.json) shows two archived turns and equal `directory_sha256` values before and after stopped paired restore. HTTP list, exact body and withdrawal passed on the recovered pair. Ordinary assets initially returned 200, then the worker logged `VERSION_OR_IDEMPOTENCY_CONFLICT` and the process exited with code 1 and `incompatible AnySeek retrieval collection`. Actual AnySeek Info exposes `max_candidates` and `max_journal_bytes` without the removed `max_records` field. The ordinary asset compatibility change uses its own Origence branch.

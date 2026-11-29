@@ -9,8 +9,8 @@ use crate::{
     clustering::{ClusterHeader, Medoid, ParentMedoid},
     index::{Clustering, Document, FieldType, IS_SYSTEM_LE, VectorSegment, VectorSegmentArc},
     min_heap,
-    search::{ResultObject, FacetFilter, FilterSparse},
-    metadata_filter::{compile_filters, is_facet_filter},
+    search::{ResultObject, FacetFilter, QueryWork},
+    metadata_filter::{FacetMatches, compile_filters},
     utils::decode_bytes_from_base64_string,
     vector_similarity::{
         AnnMode, QuantizedVector, QuerySimd, normalize_f32, normalize_f32_simd, quantize_f32_to_i8,
@@ -250,6 +250,11 @@ impl VectorBlock {
                 return Err(invalid_vector("vector record exceeds read window"));
             }
             file.read_exact_at(start, &mut bytes[..count])?;
+            #[cfg(test)]
+            if let Some(work) = QueryWork::current() {
+                work.vector_visits.vector_ranges.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                work.vector_visits.vector_bytes.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+            }
             self.start = start;
             self.loaded = count;
         }
@@ -263,7 +268,9 @@ impl VectorBlock {
         start: u64,
         stride: usize,
         bound: usize,
+        work: Option<&QueryWork>,
     ) -> Result<VectorLevel, RecordError> {
+        if let Some(work) = work { work.charge(1)?; }
         let read_count = |buffer: &mut Self, offset| -> Result<u32, RecordError> {
             Ok(u32::from_le_bytes(
                 buffer
@@ -278,11 +285,18 @@ impl VectorBlock {
             .checked_add((count as u64 + 1) * 4)
             .filter(|end| *end <= self.file_len && count <= bound.saturating_add(1))
             .ok_or_else(|| vector_io(invalid_vector("invalid vector cluster count")))?;
+        if let Some(work) = work { work.charge(count)?; }
+        #[cfg(test)]
+        if let Some(work) = work {
+            work.vector_visits.levels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            work.vector_visits.header_clusters.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
         // Includes the query's downstream probe heap and selected cluster list.
         let _memory = admit_memory((count as u64) * 128, Scope::current().as_ref())?;
         let mut clusters = Vec::with_capacity(count);
         let mut rows = 0u32;
         for cluster in 0..count {
+            if let Some(work) = work && cluster % 64 == 0 { work.charge(0)?; }
             let child_count = read_count(self, start + ((cluster as u64 + 1) * 4))?;
             clusters.push(ClusterHeader {
                 start_index: rows,
@@ -473,6 +487,29 @@ pub(crate) fn validate_vectors_in_schema<'a>(
     Ok(())
 }
 
+pub(crate) fn normalize_external_cosine(
+    embedding: &mut Embedding,
+    inference: &Inference,
+    similarity: VectorSimilarity,
+    is_simd: bool,
+) {
+    if similarity == VectorSimilarity::Cosine
+        && matches!(inference, Inference::External { .. })
+        && let Embedding::F32(values) = embedding
+    {
+        if is_simd {
+            unsafe { normalize_f32_simd(values); }
+        } else {
+            normalize_f32(values);
+        }
+    }
+}
+
+pub(crate) fn uses_vector_scale(quantization: Quantization, similarity: VectorSimilarity) -> bool {
+    quantization != Quantization::None
+        && (similarity != VectorSimilarity::Cosine || quantization == Quantization::TurboQuantI8)
+}
+
 pub(crate) fn validate_query_vector(inference: &Inference, mode: &crate::search::SearchMode, embedding: Option<&Embedding>) -> Result<(), String> {
     use crate::search::SearchMode;
     match mode {
@@ -527,6 +564,14 @@ pub(crate) struct TopK<'a> {
 }
 
 impl TopK<'_> {
+    fn charge_selection(&self, work: Option<&QueryWork>) -> Result<(), RecordError> {
+        if let Some(work) = work {
+            // push can scan every retained item, plus two rank comparisons.
+            work.charge(self.len + 2)?;
+        }
+        Ok(())
+    }
+
     fn new(
         k: usize,
         similarity_threshold_option: Option<f32>,
@@ -696,18 +741,8 @@ impl VectorSegment {
                             self.vector_precision,
                             self.vector_dimensions_original,
                         ) {
-                            if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
-                                && let Embedding::F32(ref mut fvecs) = embedding
-                            {
-                                if self.is_simd {
-                                    unsafe {
-                                        normalize_f32_simd(fvecs);
-                                    }
-                                } else {
-                                    normalize_f32(fvecs);
-                                }
-                            };
+                            normalize_external_cosine(&mut embedding, &self.meta.inference,
+                                self.vector_similarity, self.is_simd);
 
                             let (scale, norm, zero_point, sum_q) = if (self.quantization
                                 == Quantization::ScalarQuantizationI8
@@ -889,18 +924,8 @@ impl VectorSegment {
                                 *IS_SYSTEM_LE,
                             )
                         {
-                            if self.vector_similarity == VectorSimilarity::Cosine
-                                && matches!(self.meta.inference, Inference::External { .. })
-                                && let Embedding::F32(ref mut fvecs) = embedding
-                            {
-                                if self.is_simd {
-                                    unsafe {
-                                        normalize_f32_simd(fvecs);
-                                    }
-                                } else {
-                                    normalize_f32(fvecs);
-                                }
-                            };
+                            normalize_external_cosine(&mut embedding, &self.meta.inference,
+                                self.vector_similarity, self.is_simd);
 
                             let (scale, norm, zero_point, sum_q) = if (self.quantization
                                 == Quantization::ScalarQuantizationI8
@@ -1123,7 +1148,7 @@ impl VectorSegment {
         for _ in 0..self.vector_levels {
             last = offset;
             let level =
-                buffer.read_level(&self.vector_file, offset, stride, self.indexed_vector_count)?;
+                buffer.read_level(&self.vector_file, offset, stride, self.indexed_vector_count, None)?;
             clusters = clusters
                 .checked_add(level.clusters.len())
                 .ok_or_else(|| vector_io(invalid_vector("vector count overflow")))?;
@@ -1197,6 +1222,7 @@ impl VectorSegment {
                     self.last_level_vector_file_start_pos,
                     vector_size,
                     self.indexed_vector_count,
+                    None,
                 )
                 .map_err(io::Error::other)?;
             self.indexed_cluster_count = self
@@ -1304,7 +1330,45 @@ pub(crate) trait SearchVectorSegment {
         cluster_search: AnnMode,
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
+        work: Option<&QueryWork>,
+        selected: Option<SelectedVectorRows<'_>>,
+        shared_matches: Option<&mut Option<FacetMatches>>,
     ) -> Result<ResultObject, RecordError>;
+}
+
+/// Ordinary appends extend the buffer. A component commit can rewrite its
+/// incomplete level and move buffered vectors into the file.
+#[derive(Clone, Copy)]
+pub(crate) struct VectorPrefix {
+    committed_docs: usize,
+    indexed_vectors: usize,
+    buffered_vectors: usize,
+}
+
+impl VectorPrefix {
+    pub(crate) fn capture(shard: &VectorSegment) -> Self {
+        Self {
+            committed_docs: shard.committed_doc_count,
+            indexed_vectors: shard.indexed_vector_count,
+            buffered_vectors: shard.block_vector_buffer.len(),
+        }
+    }
+
+    fn check(self, shard: &VectorSegment) -> Result<(), RecordError> {
+        if self.committed_docs != shard.committed_doc_count
+            || self.buffered_vectors > shard.block_vector_buffer.len()
+        {
+            return Err(RecordError::Busy);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedVectorRows<'a> {
+    pub(crate) contains: &'a (dyn Fn(usize) -> bool + Sync),
+    pub(crate) facets: &'a crate::metadata_filter::PinnedFacets,
+    pub(crate) prefix: Option<VectorPrefix>,
 }
 
 /// Defines the source of search results, which can be lexical, vector-based, or a hybrid of both.
@@ -1331,24 +1395,34 @@ impl VectorSegment {
         sum_q: i32,
         vector_similarity: &VectorSimilarity,
         field_filter_set: &AHashSet<u16>,
-        facet_filter: &[FilterSparse],
-        facets: &mut FacetReader<'_>,
+        rejects_facet: &mut impl FnMut(usize) -> Result<bool, RecordError>,
         top_k: &mut TopK<'_>,
+        work: Option<(&QueryWork, usize)>,
+        ann_work: Option<&QueryWork>,
+        selected: Option<SelectedVectorRows<'_>>,
+        buffered_vectors: usize,
     ) -> Result<(), RecordError> {
         let level_id = if self.is_last_level_incomplete {
             self.vector_levels - 1
         } else { self.vector_levels };
-        let enable_scale = self.quantization != Quantization::None
-            && (self.vector_similarity != VectorSimilarity::Cosine || self.quantization == Quantization::TurboQuantI8);
+        let enable_scale = uses_vector_scale(self.quantization, self.vector_similarity);
 
         let non_affine = self.max_vector_value == f32::MIN;
 
-        for record in self.block_vector_buffer.iter() {
+        for record in &self.block_vector_buffer[..buffered_vectors] {
+            if let Some((work, row_cost)) = work { work.charge(row_cost)?; }
+            #[cfg(test)]
+            if let Some((work, _)) = work {
+                work.vector_visits.tail_members.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let doc_id = (level_id << 16) | (record.doc_id as usize);
-            if self.is_deleted(doc_id) || is_facet_filter(facets, facet_filter, doc_id)? {
+            if !selected.map_or_else(|| !self.is_deleted(doc_id), |rows| (rows.contains)(doc_id))
+                || rejects_facet(doc_id)? {
                 continue;
             }
             if field_filter_set.is_empty() || field_filter_set.contains(&(record.field_id as u16)) {
+                if let Some(work) = ann_work { work.charge(self.vector_dimensions.div_ceil(64))?; }
+                top_k.charge_selection(ann_work)?;
                 let scale_norm = if enable_scale {
                     Some((
                         scale,
@@ -1409,20 +1483,43 @@ impl SearchVectorSegment for VectorSegmentArc {
         ann_mode: AnnMode,
         field_filter: Vec<String>,
         facet_filter: Vec<FacetFilter>,
+        work: Option<&QueryWork>,
+        selected: Option<SelectedVectorRows<'_>>,
+        shared_matches: Option<&mut Option<FacetMatches>>,
     ) -> Result<ResultObject, RecordError> {
         let mut result_object: ResultObject = Default::default();
 
         let shard_ref = self.read().await;
         if shard_ref.failed { return Err(RecordError::RecoveryRequired); }
-        let facet_filter = match compile_filters(&shard_ref, &facet_filter) {
-            Ok(filters) => filters,
-            Err(error) => return Err(RecordError::Rejected(error)),
+        let prefix = selected.and_then(|rows| rows.prefix);
+        if let Some(prefix) = prefix { prefix.check(&shard_ref)?; }
+        let indexed_vectors = prefix.map_or(shard_ref.indexed_vector_count, |cut| cut.indexed_vectors);
+        let buffered_vectors = prefix.map_or(shard_ref.block_vector_buffer.len(), |cut| cut.buffered_vectors);
+        if let Some(work) = work { work.charge(1)?; }
+        let ann_work = work.filter(|_| ann_mode != AnnMode::All);
+        let _strict_workspace = if let Some(work) = work {
+            let bytes = if selected.is_some() { 0 } else {
+                crate::metadata_filter::metered_workspace_bytes(&shard_ref, &facet_filter, work)?
+            };
+            let bytes = bytes.checked_add((length as u64).saturating_mul(256))
+                .ok_or_else(|| RecordError::Rejected("vector workspace budget overflow".into()))?;
+            Some(admit_memory(bytes, Scope::current().as_ref())?)
+        } else { None };
+        let facet_filter = if selected.is_some() {
+            Vec::new()
+        } else {
+            compile_filters(&shard_ref, &facet_filter).map_err(RecordError::Rejected)?
         };
+        // Reserve each scanned row's full compiled filter cost, including
+        // string ID binary searches even if the row is rejected early.
+        let row_cost = work.map_or(0, |_| 1 + selected.map_or_else(
+            || crate::metadata_filter::filter_work(&facet_filter), |rows| rows.facets.cost,
+        ));
         let mut observed_cluster_count = 0;
 
         let non_affine = shard_ref.max_vector_value == f32::MIN;
 
-        if !shard_ref.is_vector_indexing || shard_ref.indexed_vector_count == 0 {
+        if !shard_ref.is_vector_indexing || indexed_vectors == 0 {
             return Ok(result_object);
         }
 
@@ -1443,6 +1540,9 @@ impl SearchVectorSegment for VectorSegmentArc {
         let vector_similarity = shard_ref.vector_similarity;
         let vector_dimensions = shard_ref.vector_dimensions;
         let (vector_type, vector_size) = shard_ref.vector_layout();
+        if let Some(work) = ann_work {
+            work.charge(length.saturating_add(vector_dimensions.div_ceil(64)))?;
+        }
 
         let query_embedding = query_vector.unwrap();
 
@@ -1460,9 +1560,19 @@ impl SearchVectorSegment for VectorSegmentArc {
         };
         let mut top_k = TopK::new(length, similarity_threshold, vector_similarity, similarity_normalization);
         top_k.keys = shard_ref.active.as_ref().map(|active| active.keys.as_slice());
-        let mut facets = FacetReader::new(&shard_ref);
+        let mut matches = shared_matches.and_then(|matches| {
+            *matches = FacetMatches::new(shard_ref.indexed_doc_count);
+            matches.as_mut()
+        });
+        let mut facets = selected.map_or_else(
+            || FacetReader::batched(&shard_ref, matches.is_some()), |rows| rows.facets.reader(),
+        );
+        let mut rejects_facet = |ordinal| match selected {
+            Some(rows) => rows.facets.accepts(&mut facets, ordinal).map(|accepted| !accepted),
+            None => FacetMatches::rejects(matches.as_deref_mut(), &mut facets, &shard_ref.facets, &facet_filter, ordinal),
+        };
 
-        if include_uncommitted && shard_ref.uncommitted && !shard_ref.block_vector_buffer.is_empty()
+        if include_uncommitted && shard_ref.uncommitted && buffered_vectors > 0
         {
             shard_ref
                 .search_vector_segment_uncommitted(
@@ -1474,9 +1584,12 @@ impl SearchVectorSegment for VectorSegmentArc {
                     query_embedding.4,
                     &vector_similarity,
                     &field_filter_set,
-                    &facet_filter,
-                    &mut facets,
+                    &mut rejects_facet,
                     &mut top_k,
+                    work.map(|work| (work, row_cost)),
+                    ann_work,
+                    selected,
+                    buffered_vectors,
                 )?;
         }
 
@@ -1484,7 +1597,7 @@ impl SearchVectorSegment for VectorSegmentArc {
         let mut buffer = if shard_ref.vector_levels > 0 { Some(VectorBlock::new(&shard_ref.vector_file)?) } else { None };
         for level_id in 0..shard_ref.vector_levels {
             let buffer = buffer.as_mut().expect("published vector levels have a read window");
-            let level = buffer.read_level(&shard_ref.vector_file, offset, vector_size, shard_ref.indexed_vector_count)?;
+            let level = buffer.read_level(&shard_ref.vector_file, offset, vector_size, indexed_vectors, work)?;
             let clusters = &level.clusters;
             let (n_probe, cluster_similarity_threshold) = match ann_mode {
                 AnnMode::All => (clusters.len(), None),
@@ -1495,14 +1608,20 @@ impl SearchVectorSegment for VectorSegmentArc {
                 }
             };
 
-            let enable_scale = shard_ref.quantization != Quantization::None
-                && (shard_ref.vector_similarity != VectorSimilarity::Cosine || shard_ref.quantization == Quantization::TurboQuantI8);
+            let enable_scale = uses_vector_scale(shard_ref.quantization, shard_ref.vector_similarity);
             let selected_clusters: Vec<(u32, u32, f32, ClusterHeader)> = if ann_mode != AnnMode::All
             {
+                if let Some(work) = ann_work { work.charge(n_probe)?; }
                 let mut top_k_medoid =
                     TopK::new(n_probe, cluster_similarity_threshold, vector_similarity, similarity_normalization);
                 for (cluster_id, cluster) in clusters.iter().enumerate() {
                     if cluster.child_count == 0 { continue; }
+                    if let Some(work) = ann_work { work.charge(1 + vector_dimensions.div_ceil(64))?; }
+                    top_k_medoid.charge_selection(ann_work)?;
+                    #[cfg(test)]
+                    if let Some(work) = work {
+                        work.vector_visits.medoids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let medoid_offset = level.rows_start + u64::from(cluster.start_index) * vector_size as u64;
                     let medoid_record = read_record(
                         buffer.read(&shard_ref.vector_file, medoid_offset, vector_size).map_err(vector_io)?,
@@ -1557,8 +1676,16 @@ impl SearchVectorSegment for VectorSegmentArc {
                     );
                 }
 
-                top_k_medoid.items[..top_k_medoid.len]
-                    .sort_by(|a, b| min_heap::rank_ordering(b.score, b.doc_id, a.score, a.doc_id));
+                let medoids = &mut top_k_medoid.items[..top_k_medoid.len];
+                let compare = |a: &Item, b: &Item| min_heap::rank_ordering(b.score, b.doc_id, a.score, a.doc_id);
+                if let Some(work) = ann_work {
+                    #[cfg(test)]
+                    work.vector_visits.remaining_after_medoids.store(work.remaining(), std::sync::atomic::Ordering::Relaxed);
+                    crate::search::sort_with_work(medoids, work, compare)?;
+                    work.charge(medoids.len())?;
+                } else {
+                    medoids.sort_by(compare);
+                }
 
                 let num_cluster = top_k_medoid.len;
 
@@ -1581,6 +1708,10 @@ impl SearchVectorSegment for VectorSegmentArc {
             };
 
             observed_cluster_count += selected_clusters.len();
+            #[cfg(test)]
+            if let Some(work) = work {
+                work.vector_visits.clusters.fetch_add(selected_clusters.len(), std::sync::atomic::Ordering::Relaxed);
+            }
 
             let _zero_hit_count = 0;
             for (cluster_id, _level_id2, cluster_score, cluster) in selected_clusters.iter() {
@@ -1590,6 +1721,11 @@ impl SearchVectorSegment for VectorSegmentArc {
 
                 unsafe {
                     for i in 0..cluster_vectors_count {
+                        if let Some(work) = work { work.charge(row_cost)?; }
+                        #[cfg(test)]
+                        if let Some(work) = work {
+                            work.vector_visits.sealed_members.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let record = read_record(
                             buffer.read(&shard_ref.vector_file, cluster_offset + i as u64 * vector_size as u64, vector_size).map_err(vector_io)?,
                             vector_dimensions,
@@ -1597,8 +1733,8 @@ impl SearchVectorSegment for VectorSegmentArc {
                         );
 
                         let doc_id = (level_id << 16) | (record.header.doc_id as usize);
-                        if shard_ref.is_deleted(doc_id)
-                            || is_facet_filter(&mut facets, &facet_filter, doc_id)?
+                        if !selected.map_or_else(|| !shard_ref.is_deleted(doc_id), |rows| (rows.contains)(doc_id))
+                            || rejects_facet(doc_id)?
                         {
                             continue;
                         }
@@ -1606,6 +1742,8 @@ impl SearchVectorSegment for VectorSegmentArc {
                         if field_filter_set.is_empty()
                             || field_filter_set.contains(&(record.header.field_id as u16))
                         {
+                            if let Some(work) = ann_work { work.charge(vector_dimensions.div_ceil(64))?; }
+                            top_k.charge_selection(ann_work)?;
                             let scale_norm = if enable_scale {
                                 Some((
                                     query_embedding.1,
@@ -1642,7 +1780,7 @@ impl SearchVectorSegment for VectorSegmentArc {
 
                             let doc_id = (level_id << 16) | (record.header.doc_id as usize);
 
-                            if !shard_ref.is_deleted(doc_id)
+                            if selected.is_some() || !shard_ref.is_deleted(doc_id)
                             {
                                 top_k.push(
                                     doc_id,
@@ -1662,7 +1800,15 @@ impl SearchVectorSegment for VectorSegmentArc {
             offset = level.end;
         }
 
-        top_k.items[..top_k.len].sort_by(|a, b| shard_ref.rank(b.score, b.doc_id, a.score, a.doc_id));
+        if let Some(work) = work { work.charge(0)?; }
+        let compare = |a: &Item, b: &Item| shard_ref.rank(b.score, b.doc_id, a.score, a.doc_id);
+        let items = &mut top_k.items[..top_k.len];
+        if let Some(work) = ann_work {
+            crate::search::sort_with_work(items, work, compare)?;
+            work.charge(items.len())?;
+        } else {
+            items.sort_by(compare);
+        }
 
         for item in top_k.items[..top_k.len].iter() {
             let result = min_heap::Result {

@@ -42,6 +42,10 @@ pub(crate) fn single_memory_limit() -> io::Result<u64> {
     Ok(memory_limits()?.single)
 }
 
+pub(crate) fn shared_memory_usage() -> io::Result<(u64, u64)> {
+    Ok((MEMORY.load(Ordering::Acquire), memory_limits()?.shared))
+}
+
 fn exceeded() -> io::Error {
     io::Error::other("record build resource budget exceeded")
 }
@@ -328,6 +332,7 @@ impl File {
         let _io = io_admission()?;
         #[cfg(windows)]
         let _cursor = self.lock_cursor()?;
+        crate::search::QueryWork::charge_read(buf.len())?;
         super::platform::read_exact_at(&self.inner, offset, buf)
     }
 
@@ -376,6 +381,11 @@ impl Read for File {
     }
 }
 impl Seek for File {
+    fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
+        (&*self).seek(p)
+    }
+}
+impl Seek for &File {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
         #[cfg(windows)]
         let _cursor = self.lock_cursor()?;
@@ -489,8 +499,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("blocks");
         fs::write(&path, b"abcdefghijkl").unwrap();
-        let mut file = File::open(path).unwrap();
-        file.seek(SeekFrom::Start(1)).unwrap();
+        let file = File::options().read(true).write(true).open(path).unwrap();
+        (&file).seek(SeekFrom::Start(1)).unwrap();
         std::thread::scope(|threads| {
             for (offset, expected) in [(3, b"def"), (6, b"ghi"), (9, b"jkl")] {
                 let file = &file;
@@ -505,11 +515,16 @@ mod tests {
             let mut sequential = [0; 2];
             (&file).read_exact(&mut sequential).unwrap();
             assert_eq!(&sequential, b"bc");
+            assert_eq!((&file).stream_position().unwrap(), 3);
+            (&file).seek(SeekFrom::End(0)).unwrap();
+            (&file).write_all(b"mn").unwrap();
         });
         let mut bytes = [0; 2];
-        assert_eq!(file.read_exact_at(11, &mut bytes).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        file.read_exact_at(12, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"mn");
+        assert_eq!(file.read_exact_at(13, &mut bytes).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(file.read_exact_at(u64::MAX, &mut bytes).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(file.stream_position().unwrap(), 3);
+        assert_eq!((&file).stream_position().unwrap(), 14);
     }
 
     #[test]

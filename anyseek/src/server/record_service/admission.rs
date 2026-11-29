@@ -4,6 +4,13 @@ use anyseek::resources::Lane;
 use axum::{extract::{FromRequestParts, MatchedPath}, http::Method};
 use std::io::Write;
 
+#[derive(Clone)]
+pub(super) struct RoutedCollection {
+    pub tenant: String,
+    pub id: String,
+    pub generation: Option<u64>,
+}
+
 pub(super) struct OutputBytes {
     pub bytes: Bytes,
     pub _scope: ResourceScope,
@@ -38,7 +45,7 @@ fn classify(path: &str, method: &Method) -> Lane {
     if !path.starts_with("/api/v1/") || path == "/api/v1/live" { return Lane::Public; }
     match (path, method) {
         ("/api/v1/index", &Method::POST) | ("/api/v1/restore" | "/api/v1/service-restores", &Method::POST) => Lane::Recovery,
-        ("/api/v1/service-backups" | "/api/v1/index/{id}/backup", &Method::POST)
+        ("/api/v1/service-backups" | "/api/v1/index/{id}/backup" | EVENT_TIME_CHECKPOINT_PATH | entity::CHECKPOINT_PATH, &Method::POST)
             | ("/api/v1/index/{id}", &Method::PATCH) | ("/api/v1/backups/{id}", &Method::DELETE) => Lane::Background,
         ("/api/v1/index/{id}", &Method::DELETE) | ("/api/v1/backups", &Method::GET)
             | ("/api/v1/catalog/operation/{epoch}/{nonce}", &Method::GET) => Lane::Control,
@@ -54,8 +61,14 @@ pub(super) async fn request(service: &Service, request: axum::extract::Request) 
     let mut tenant=None;
     if lane != Lane::Public || (path == "/api/v1/live" && parts.headers.contains_key("apikey")) {
         let principal=service.authenticate_credentials(&parts.headers).await?;
+        if path == EVENT_TIME_CHECKPOINT_PATH && principal != MASTER {
+            return Err(Error(StatusCode::FORBIDDEN, "unauthorized", "event-time checkpoints require service administration".into()));
+        }
+        if path == entity::CHECKPOINT_PATH && principal != MASTER {
+            return Err(Error(StatusCode::FORBIDDEN, "unauthorized", "entity checkpoints require service administration".into()));
+        }
         let global = matches!(path.as_str(), "/api/v1/live" | "/api/v1/backups" | "/api/v1/backups/{id}"
-            | "/api/v1/service-backups" | "/api/v1/service-restores"
+            | "/api/v1/service-backups" | "/api/v1/service-restores" | EVENT_TIME_CHECKPOINT_PATH | entity::CHECKPOINT_PATH
             | "/api/v1/catalog/operation/{epoch}/{nonce}");
         if !global && principal == MASTER {
             return Err(bad("X-AnySeek-Tenant is required for tenant data requests"));
@@ -68,10 +81,20 @@ pub(super) async fn request(service: &Service, request: axum::extract::Request) 
         let Path(params) = Path::<BTreeMap<String, String>>::from_request_parts(&mut parts, &()).await.map_err(bad)?;
         if let Some(id) = params.get("id") {
             anyseek::catalog::validate_name(id)?;
-            let id=format!("{}/{id}",tenant.as_deref().ok_or_else(||Error(StatusCode::FORBIDDEN,"unauthorized","X-AnySeek-Tenant required".into()))?);
-            // Axum performs exactly the same percent decoding used by handlers.
-            // Unknown/user supplied identities do not grow the resource registry.
-            if let Some((id, _)) = service.records.read().await.range(format!("{id}/")..format!("{id}0")).next_back() { subject = format!("collection:{id}"); }
+            let tenant = tenant.ok_or_else(||Error(StatusCode::FORBIDDEN,"unauthorized","X-AnySeek-Tenant required".into()))?;
+            // Admit a known cold collection under the same qualified subject
+            // as a resident one. Unknown IDs still share the service budget.
+            #[cfg(test)]
+            service.cold.test.preflight.wait().await;
+            let generation = match service.catalog.collection_entry(&tenant, id).await {
+                Ok(entry) => {
+                    subject = format!("collection:{}", entry.scope());
+                    Some(entry.generation)
+                }
+                Err(CatalogError::Unauthorized) => None,
+                Err(error) => return Err(error.into()),
+            };
+            parts.extensions.insert(RoutedCollection { tenant, id: id.clone(), generation });
         }
     }
     let scope = service.resources.admit(subject, lane, (MAX_BODY + MAX_RESPONSE) as u64)
