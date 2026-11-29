@@ -110,7 +110,7 @@ Lock order is global snapshot barrier â†’ Tenant/Collection execution barrier â†
 
 Upstream authorizes users. AnySeek stores no tenant credential, Grant revision, or Catalog output authorization permit. Accepted work remains owned and caller cancellation does not release barriers early. Faults fence subsequent Catalog operations without creating a roles system. Record data protection remains independent.
 
-Foreground, recovery, and background lanes use tiered admission with shared and per-collection buffer and I/O reservations. Owned work after cancellation and transport Bytes retain leases. S3 GET leases follow the returned buffer and do not end when download returns. PUT readback is remote. A proved pre-SQLite budget refusal is Busy. Other uncertain errors stay fenced. Existing reader/build/backup protection and GC closure remain. See [service guide](../anyseek/src/server/README.en.md) for limits and [roadmap](roadmap.en.md) for combined isolation acceptance.
+Foreground, recovery, and background each have a service-wide I/O limit shared by all collections in the lane. Request slots and explicit buffers have service-wide and per-collection limits. Owned work after cancellation and transport Bytes retain leases. S3 GET leases follow the returned buffer. PUT readback is remote. A proved pre-SQLite budget refusal is Busy. Other uncertain errors stay fenced. Readers, builds, and backups protect their files, and GC follows reference closure. See [service guide](../anyseek/src/server/README.en.md) for limits and [roadmap](roadmap.en.md) for combined isolation acceptance.
 
 ## Log and receipt history retention
 

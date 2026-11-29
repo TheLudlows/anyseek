@@ -1840,7 +1840,7 @@ pub(crate) mod tests {
             .admit("journal-contention".into(), crate::resources::Lane::Background, 0).unwrap();
         let p = scope.clone().run(RecordPartition::create(&location, config())).await.unwrap();
         let request = write("contended-frame", "a", "alpha", ExpectedVersion::Absent);
-        let held = crate::resources::hold_io_for_test(&scope).await;
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         let release = async { tokio::time::sleep(std::time::Duration::from_millis(20)).await; drop(held); };
         let operation = scope.clone().run(p.write(request.clone()));
         let (_, receipt) = tokio::time::timeout(std::time::Duration::from_secs(5), async { tokio::join!(release, operation) }).await.unwrap();
@@ -4125,7 +4125,7 @@ pub(crate) mod tests {
         use crate::storage::object_log::TailError;
         let scope = Arc::new(crate::resources::Governor::default())
             .admit("typed-refusal".into(), crate::resources::Lane::Background, 0).unwrap();
-        let _held = scope.io().unwrap();
+        let _held: Vec<_> = std::iter::from_fn(|| scope.io().ok()).collect();
         assert!(matches!(RemoteCommitError::from(TailError::Admission(scope.io().err().unwrap())), RemoteCommitError::Busy));
         let backend = object_store::Error::Generic { store: "test-backend", source: Box::new(scope.io().err().unwrap()) };
         assert!(matches!(RemoteCommitError::from(TailError::ObjectStore(backend)), RemoteCommitError::Unknown(_)));
@@ -4153,7 +4153,7 @@ pub(crate) mod tests {
         let before = backend.list(None).try_collect::<Vec<_>>().await.unwrap().len();
         let scope = Arc::new(crate::resources::Governor::default())
             .admit("quota-record".into(), crate::resources::Lane::Background, 0).unwrap();
-        let held = scope.io().unwrap();
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         let request = write("quota-retry", "a", "alpha", ExpectedVersion::Absent);
         assert!(matches!(scope.clone().run(p.write(request.clone())).await, Err(RecordError::Busy)));
         assert_eq!(backend.list(None).try_collect::<Vec<_>>().await.unwrap().len(), before);

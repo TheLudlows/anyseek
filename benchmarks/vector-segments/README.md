@@ -62,4 +62,4 @@ ANYSEEK_FOREGROUND_PER_COLLECTION_IO=8 python3 benchmarks/vector-segments/compar
   --matrix --pairs 5 --trace --output /tmp/segment-filter-io
 ```
 
-这个示例使用相同的每集合 I/O 上限 8，便于量出四路并发的成功查询。要观察默认准入，去掉该环境变量。可选的 `--trace` 另启进程用 `strace` 统计两类组件文件的调用、请求字节、返回字节和文件映射。同文件非连续地址是调用顺序的统计。并发时的重复范围包括跨请求重复。跟踪和无跟踪计时独立执行。
+这个历史对照为 #227 当时的两版使用相同的每集合 I/O 上限 8，便于量出四路并发的成功查询。当前版本用 `ANYSEEK_FOREGROUND_IO` 设置全服务前台 I/O 上限。可选的 `--trace` 另启进程用 `strace` 统计两类组件文件的调用、请求字节、返回字节和文件映射。同文件非连续地址是调用顺序的统计。并发时的重复范围包括跨请求重复。跟踪和无跟踪计时独立执行。

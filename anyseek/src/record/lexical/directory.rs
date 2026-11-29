@@ -781,7 +781,7 @@ mod tests {
             .run_sync(|| BudgetDirectory::open_selected(root.path(), 8))
             .unwrap();
         let handle = directory.get_file_handle(Path::new("postings")).unwrap();
-        let held = scope.io().unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| scope.io().ok()).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
         let work = Arc::new(QueryWork::new(1, 1, 4, deadline));
         let worker_work = work.clone();
@@ -813,11 +813,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_workers_serialize_single_subject_io_capacity() {
+    async fn native_workers_wait_for_shared_lane_io_capacity() {
         let root = Temp::new();
         fs::create_dir(&root.0).unwrap();
         let governor = Arc::new(resources::Governor::default());
-        let scope = governor.admit("native-io".into(), resources::Lane::Foreground, 0).unwrap();
+        let scope = governor.admit("native-io".into(), resources::Lane::Background, 0).unwrap();
         let directory = scope.run(async { BudgetDirectory::persistent(&root.0, 1024, 8, 0).unwrap() }).await;
         directory.atomic_write(Path::new("a"), b"content").unwrap();
         std::thread::scope(|threads| {
