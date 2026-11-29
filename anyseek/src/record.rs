@@ -1662,9 +1662,7 @@ impl RecordPartition {
         let partition=self.clone();
         crate::resources::spawn(async move {
             let _permit=permit;
-            let result=partition.query_independent(query, fields.as_deref(), request_id.as_deref()).await;
-            partition.kick_maintenance().await;
-            result
+            partition.query_independent(query, fields.as_deref(), request_id.as_deref()).await
         }).await.map_err(storage)?
     }
     /// Iterate active records by stable identity. Changing the logical position

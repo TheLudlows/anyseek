@@ -304,6 +304,9 @@ impl RecordPartition {
     ) -> Result<RecordSearch, RecordError> {
         let (handle, evaluation, has_ttl, output_revision, root, group_publication_revision) = {
             let mut inner = self.inner.lock().await;
+            // Retry deferred maintenance during capture so a validated result
+            // can leave the query worker without queuing for Inner again.
+            self.schedule_maintenance(&mut inner);
             inner.observe_time()?;
             if !inner.healthy || self.indexes.error().is_some()
             {
@@ -978,18 +981,18 @@ mod tests {
         std::fs::write(root.join(gate), b"pause").unwrap();
         let owner = p.clone();
         let query = tokio::spawn(async move {
-            owner.query_independent(RecordQuery {
+            owner.query(RecordQuery {
                 temporal: None, text: "alpha".into(), vector: None, mode: SearchMode::Lexical,
                 query_type: QueryType::Union, offset: 0, length: 10, result_type: ResultType::TopkCount,
                 fields: vec![], filters: vec![], sort: vec![],
-            }, None, None).await
+            }).await
         });
         entered(&root, gate).await;
         let guard = p.inner.lock().await;
         let mut expected = guard.statistics().unwrap();
         std::fs::remove_file(root.join(gate)).unwrap();
         let found = tokio::time::timeout(std::time::Duration::from_secs(3), query)
-            .await.expect("unchanged readback waited for Inner").unwrap().unwrap();
+            .await.expect("query could not return a validated result while Inner was held").unwrap().unwrap();
         assert!(found.evaluation_time_ms >= expected.evaluation_time_ms);
         expected.evaluation_time_ms = found.evaluation_time_ms;
         assert_eq!(found.statistics, expected);
