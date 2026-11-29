@@ -632,7 +632,7 @@ mod tests {
         let cursor = journal.log.stream_position().unwrap();
         let scope = std::sync::Arc::new(crate::resources::Governor::default())
             .admit("cut-reader".into(), crate::resources::Lane::Background, 0).unwrap();
-        let held = scope.io().unwrap();
+        let held: Vec<_> = std::iter::from_fn(|| scope.io().ok()).collect();
         let mut bytes = vec![0; cut.end as usize];
         let error = scope.clone().run_sync(|| journal.read_cut_chunk(cut, 0, &mut bytes)).unwrap_err();
         assert!(error.get_ref().is_some_and(|error| error.is::<crate::resources::Busy>()));

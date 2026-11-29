@@ -86,7 +86,7 @@ mod tests {
         drop(package_pins::Pin::acquire(&[path.join("owner")]).unwrap());
         drop(p);
         let scope = Arc::new(crate::resources::Governor::default()).admit("reclaim-test".into(),crate::resources::Lane::Background,0).unwrap();
-        let held = crate::resources::hold_io_for_test(&scope).await;
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         assert_eq!(scope.clone().run(RecordPartition::reclaim_deleted_files(&path,0)).await,Err(RecordError::Busy));
         assert!(path.exists(), "I/O admission must precede root detachment");
         drop(held);

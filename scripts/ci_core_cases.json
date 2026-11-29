@@ -77,6 +77,7 @@
   "resources::tests::native_io_wait_preserves_scope_and_allows_async_holder_to_release",
   "resources::tests::native_io_cancellation_wakes_without_refunding_another_owner",
   "resources::tests::native_io_permanent_refusals_never_wait",
+  "resources::tests::io_and_bytes_are_independently_bounded_and_classed",
   "record::lexical::runtime::tests::external_io_contention_waits_off_executor_and_commits_once",
   "record::lexical::runtime::tests::cancelled_flush_retains_runtime_pin_until_blocking_owner_finishes",
   "record::lexical::runtime::tests::drop_cancels_native_io_wait_without_waiting_for_external_holder",

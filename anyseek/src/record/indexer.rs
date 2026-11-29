@@ -678,7 +678,7 @@ mod tests {
         assert!(admission.await.unwrap().is_some());
         }
         // Saturation already present at entry still refuses before any handoff.
-        let held = crate::resources::hold_io_for_test(&scope).await;
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         assert!(matches!(scope.clone().run(anchor::NativeReuse::admit(&inner)).await, Err(RecordError::Busy)));
         assert!(inner.healthy);
         drop(held); drop(inner);
@@ -706,7 +706,7 @@ mod tests {
         p.inner.lock().await.index.join_materializers().await.unwrap();
         // Model an independently owned native worker's permit after ACK. The
         // checkpoint must wait without holding another permit or mutating head.
-        let held=crate::resources::hold_io_for_test(&scope).await;
+        let held=crate::resources::saturate_io_for_test(&scope).await;
         std::fs::remove_file(pause).unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!job.is_finished(),"private {stage} phase must wait for temporary I/O ownership");
@@ -754,7 +754,7 @@ mod tests {
                 true
             }).await.unwrap();
             if !reached { panic!("checkpoint ended before I/O pause: {:?}", task.await); }
-            let held = crate::resources::hold_io_for_test(&scope).await;
+            let held = crate::resources::saturate_io_for_test(&scope).await;
             std::fs::remove_file(root.join(".test-journal-io-pause")).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(!task.is_finished(), "generation must wait before touching its first file");
@@ -1098,6 +1098,7 @@ async fn cancelled_checkpoint_retains_writer_and_io_until_blocking_transaction_f
     p.write(write("checkpoint", "row", "alpha", ExpectedVersion::Absent)).await.unwrap();
     let scope = Arc::new(crate::resources::Governor::default())
         .admit("checkpoint-blocking".into(), crate::resources::Lane::Background, 0).unwrap();
+    let _other_io = scope.io().unwrap();
     let marker = root.join(".test-blocking-journal-pause");
     std::fs::write(&marker, b"pause").unwrap();
     let caller = { let p = p.clone(); let scope = scope.clone();

@@ -44,7 +44,7 @@ async fn vector_io_waits_before_identity_and_metadata_growth() {
     // Force capacity growth with one row rather than a 65K-row workload.
     let metadata = std::path::PathBuf::from(index.read().await.index_path_string.clone()).join("metadata.bin");
     std::fs::OpenOptions::new().write(true).open(&metadata).unwrap().set_len(1).unwrap();
-    let held = scope.io().unwrap(); let cursors = Arc::new(Cursors::default());
+    let held = crate::resources::saturate_io_for_test(&scope).await; let cursors = Arc::new(Cursors::default());
     let queued = scope.clone().run(async { input(&config) }).await;
     let bytes = queued._memory.bytes();
     let remaining = scope.bytes(2048 * 1024 * 1024 - bytes).unwrap();
@@ -72,7 +72,7 @@ async fn component_commit_waits_then_finishes_vector_and_descriptor_under_one_lo
     let component = index.read().await.segments[0].vector.clone();
     let path = std::path::PathBuf::from(index.read().await.index_path_string.clone());
     let before = std::fs::read(path.join("component.json")).unwrap();
-    let held = scope.io().unwrap();
+    let held = crate::resources::saturate_io_for_test(&scope).await;
     let mut pending = Box::pin(scope.clone().run(index.commit()));
     assert!(tokio::time::timeout(std::time::Duration::from_millis(20),&mut pending).await.is_err());
     assert_eq!(before,std::fs::read(path.join("component.json")).unwrap());
@@ -173,7 +173,7 @@ async fn successor_component_creation_waits_before_touching_candidate_and_keeps_
     let (root,index,config,engine,scope) = fixture().await;
     let candidate = root.path().join("successor");
     let schema = retrieval_schema(&config);
-    let held = scope.io().unwrap();
+    let held = crate::resources::saturate_io_for_test(&scope).await;
     let mut create = Box::pin(scope.clone().run(crate::component::create_index(
         &candidate,config.index.clone(),&schema,&config)));
     assert!(tokio::time::timeout(std::time::Duration::from_millis(20),&mut create).await.is_err());
@@ -296,7 +296,7 @@ async fn component_credits_transfer_under_full_memory_and_cancel_without_leaks()
     let before_cancel=crate::storage::build_budget::used_memory_for_test();
     let credit={let shard=component.read().await;ComponentCredit::new(&shard,&document,"cancel").unwrap()};
     let queued=Input::vector_with_credit(&config,lexical::Identity{id:"cancel".into(),version:1,revision:2},1,&document,Some(credit)).unwrap();
-    let io=scope.io().unwrap();
+    let io=crate::resources::saturate_io_for_test(&scope).await;
     let mut waiting=Box::pin(scope.clone().run(engine.append(queued,&cursors)));
     assert!(tokio::time::timeout(std::time::Duration::from_millis(20),&mut waiting).await.is_err());
     drop(waiting);drop(io);
@@ -397,7 +397,7 @@ async fn component_admission_without_shard_read_while_real_io_waits() {
         document:Some(serde_json::from_value(serde_json::json!({"vector":[2.0,0.0],"number":42,"payload":"not projected"})).unwrap()),
         temporal:Default::default(),ingested_at_ms:123,expired_at_ms:None};
     let queued=input(&config);let cursors=Arc::new(Cursors::default());
-    let io=scope.io().unwrap();
+    let io=crate::resources::saturate_io_for_test(&scope).await;
     let mut waiting=Box::pin(scope.clone().run(engine.append(queued,&cursors)));
     assert!(tokio::time::timeout(std::time::Duration::from_millis(20),&mut waiting).await.is_err());
     assert!(component.try_read().is_err(),"actual vector writer holds shard across I/O admission");

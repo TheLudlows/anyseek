@@ -863,12 +863,12 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 while !pause.with_extension("started").exists(){tokio::task::yield_now().await;}
             }).await.unwrap();
-            let held=scope.journal_io().await.unwrap();
+            let held = crate::resources::saturate_io_for_test(&scope).await;
             std::fs::remove_file(pause).unwrap();
             let backup=p.create_s3_backup("wait-io",100,1024*1024);
             tokio::pin!(backup);
             assert!(tokio::time::timeout(std::time::Duration::from_millis(30),&mut backup).await.is_err(),
-                "backup waits for its materializer instead of competing for the occupied I/O slot");
+                "backup must wait for its materializer while the shared I/O pool is full");
             drop(held);
             let (json,seq,_)=tokio::time::timeout(std::time::Duration::from_secs(10),&mut backup).await.unwrap().unwrap();
             assert_eq!(seq,receipt.seq);
@@ -1337,7 +1337,7 @@ mod tests {
         let governor = Arc::new(Governor::default());
         let scope = governor.admit("a".into(), Lane::Foreground, 0).unwrap();
         let request = write("resource-refused", "a", "alpha", ExpectedVersion::Absent);
-        let first = scope.io().unwrap(); let second = scope.io().unwrap();
+        let held = crate::resources::saturate_io_for_test(&scope).await;
         assert!(matches!(scope.clone().run(p.write(request.clone())).await, Err(RecordError::Busy)));
         assert_eq!(p.statistics().await.unwrap().visible_seq, 0);
         assert!(p.operation(&request.operation_id).await.unwrap().is_none());
@@ -1346,7 +1346,7 @@ mod tests {
             let remote = inner.remote.as_ref().unwrap();
             assert_eq!(remote.authority.lock().await.read_head("source").unwrap().unwrap().committed_seq, 0);
         }
-        drop(first);drop(second);
+        drop(held);
         let receipt = scope.clone().run(p.write(request.clone())).await.unwrap();
         assert_eq!(receipt.seq, 1);
         assert_eq!(scope.run(p.write(request)).await.unwrap(), receipt);
@@ -1424,13 +1424,13 @@ mod tests {
         p.compact_journal().await.unwrap();
         p.write(write("tail","tail","alpha",ExpectedVersion::Absent)).await.unwrap();
         // Explicit compaction now uses the owned background lane. Saturate its
-        // per-subject I/O allowance, retaining the same refusal/fencing oracle.
+        // shared I/O pool to exercise refusal before accessing remote state.
         let governor=Arc::new(Governor::default());let scope=governor.admit("seal".into(),Lane::Background,0).unwrap();
-        let one=scope.io().unwrap();
+        let held=crate::resources::saturate_io_for_test(&scope).await;
         let result=scope.run(p.compact_journal()).await;
         assert!(matches!(result,Err(RecordError::Busy)),"{result:?}");
         assert!(p.inner.lock().await.healthy);assert_eq!(p.statistics().await.unwrap().visible_seq,2);
-        drop(one);
+        drop(held);
         p.write(write("after-busy","third","alpha",ExpectedVersion::Absent)).await.unwrap();
         let tip={let inner=p.inner.lock().await;let remote=inner.remote.as_ref().unwrap();let head=remote.authority.lock().await.read_head("source").unwrap().unwrap();head.wal_tip.unwrap()};
         use object_store::ObjectStore;

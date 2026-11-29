@@ -498,7 +498,7 @@ async fn complete_service_snapshot_drains_owned_lifecycle_work_and_excludes_queu
 #[tokio::test]
 async fn service_backup_waits_for_io_during_retained_record_validation() {
     use crate::record::{RecordPartition, RecordWrite};
-    use crate::resources::{Governor, Lane, hold_io_for_test};
+    use crate::resources::{Governor, Lane, saturate_io_for_test};
 
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("service");
@@ -535,7 +535,7 @@ async fn service_backup_waits_for_io_during_retained_record_validation() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }).await.unwrap();
-    let io = tokio::time::timeout(Duration::from_secs(10), hold_io_for_test(&scope)).await.unwrap();
+    let io = tokio::time::timeout(Duration::from_secs(10), saturate_io_for_test(&scope)).await.unwrap();
     std::fs::remove_file(marker).unwrap();
     let early = tokio::time::timeout(Duration::from_millis(100), &mut backup).await;
     assert!(early.is_err(), "the same backup must wait for the file transaction, got {early:?}");
@@ -551,7 +551,7 @@ async fn service_backup_waits_for_io_during_retained_record_validation() {
 #[tokio::test]
 async fn service_backup_uses_sealed_cut_under_io_pressure() {
     use crate::record::{RecordPartition, RecordWrite};
-    use crate::resources::{Governor, Lane, hold_io_for_test};
+    use crate::resources::{Governor, Lane, saturate_io_for_test};
 
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("service");
@@ -580,7 +580,7 @@ async fn service_backup_uses_sealed_cut_under_io_pressure() {
     let scope = Arc::new(Governor::default())
         .admit("service".into(), Lane::Background, 0)
         .unwrap();
-    let io = hold_io_for_test(&scope).await;
+    let io = saturate_io_for_test(&scope).await;
     let mut backup = {
         let archive = archive.clone();
         let records = BTreeMap::from([(entry.scope(), partition.clone())]);

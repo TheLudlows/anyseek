@@ -123,7 +123,7 @@ SQLite 新增每 partition 一行 `index_builds`，只保存单调 build epoch�
 
 用户权限由上游网关判定，AnySeek 不维护租户凭据、Grant revision 或 Catalog 输出授权许可。已接收的工作仍归 owned task 所有，调用方取消不提前释放屏障。异常工作只关闭后续 Catalog 操作，不建立新的角色/权限系统；Record 数据保护保持独立。
 
-前台、恢复和后台采用分级准入、共享/每集合显式缓冲与 I/O 额度；取消后的 owned task 和传输 Bytes 保留租约。S3 GET 的租约随返回缓冲，而非下载函数返回就结束；PUT 读后验证仍访问远端。能证明 SQLite 发布前的预算拒绝为 Busy，其他不确定错误继续 fenced；既有 reader/build/backup 保护与 GC 闭包不变。默认值与范围见[服务指南](../anyseek/src/server/README.md)，组合隔离验收见[路线](roadmap.md)。
+前台、恢复和后台各有自己的全服务 I/O 额度，同一通道内的集合共享。请求和显式缓冲采用全服务与每集合分级准入。取消后的 owned task 和传输 Bytes 保留租约。S3 GET 的租约随返回缓冲，PUT 读后验证仍访问远端。能证明 SQLite 发布前的预算拒绝为 Busy，其他不确定错误继续 fenced。reader、build 和 backup 持有各自的文件保护，GC 按引用闭包回收。默认值与范围见[服务指南](../anyseek/src/server/README.md)，组合隔离验收见[路线](roadmap.md)。
 
 ## 日志与回执历史保留
 

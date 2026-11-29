@@ -54,7 +54,8 @@ impl MemoryReservation {
         let added = self.scoped.as_ref().map(|lease| {
             lease.amount.bytes.checked_add(bytes)
                 .ok_or_else(|| Busy::new("class=byte_overflow"))?;
-            lease.governor.reserve(&lease.subject, lease.lane, Usage { bytes, ..Usage::default() })
+            let subject = lease.subject.as_deref().expect("memory admission retains its subject");
+            lease.governor.reserve(subject, lease.lane, Usage { bytes, ..Usage::default() })
         }).transpose().map_err(MemoryError::Scoped)?;
         self.memory.grow(bytes).map_err(MemoryError::Process)?;
         if let (Some(lease), Some(mut added)) = (&mut self.scoped, added) {
