@@ -180,6 +180,8 @@ Ordinary full-text, vector, and hybrid queries can fix `visible_seq` for local c
 
 Ordinary queries recheck the collection generation, publication state, and request deadline before HTTP headers, the body frame, and local SDK return. A deleted or recreated collection invalidates the original generation with `unauthorized`. Publication failures return `recovery_required`. A delivery timeout returns `output_timeout`. If headers are already sent, a failed delivery check terminates the body. Service credentials are checked at admission, and upstream services authorize users.
 
+Cold recovery can rebuild indexed records into a single initial segment that exceeds the mutable segment budget. That segment uses live readback validation until the first rotation publishes a common index prefix.
+
 Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the Record receipt for synchronous and asynchronous writes. Absence or expiry does not prove that an operation never committed. See `commit_writes` and `committed_progress` in [service internals](../../../docs/development.en.md#service-internals).
 
 ## Runnable HTTP examples

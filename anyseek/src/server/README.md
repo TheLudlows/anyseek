@@ -180,6 +180,8 @@ curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant
 
 普通查询在 HTTP 响应头、正文数据帧以及本地 SDK 返回结果前复查原集合代次、发布状态和请求期限。集合删除或同名重建会使原代次返回 `unauthorized`。发布失败返回 `recovery_required`。交付超时返回 `output_timeout`。响应头已发出时，交付检查失败会终止正文。服务凭据在准入时验证，上游负责用户权限。
 
+冷恢复可能把已索引记录重建到一个超出可变段预算的初始索引。首次轮转发布共同索引前缀前，该索引使用实时回读校验。
+
 同步写入和异步导入统一通过 `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` 查询 Record 业务回执。缺席或过期不能证明先前未提交。实现对应 `commit_writes` 和 `committed_progress`，见[服务内部模块](../../../docs/development.md#服务内部模块)。
 
 ## 可直接执行的 HTTP 示例

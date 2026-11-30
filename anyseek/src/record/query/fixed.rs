@@ -1,5 +1,5 @@
 use super::*;
-use crate::record::lexical::runtime_query::{PinnedCorpus, WalTail};
+use crate::record::lexical::runtime_query::{MAX_OVERLAY_ROWS, PinnedCorpus, WalTail};
 
 /// The selected record directory and committed rows at the query cut.
 pub(super) struct FixedQuery {
@@ -34,7 +34,14 @@ impl FixedQuery {
         }
         let base = records.sealed_base();
         let segment_count = handle.index.read().await.segments.len();
-        let index_seq = match (base, &inner.anchor, inner.index.frozen_through()) {
+        let frozen = inner.index.frozen_through();
+        // A cold rebuild can place more than one tail's worth of indexed
+        // ordinals in the initial segment. The aligned mutable read path is
+        // bounded until the first rotation publishes a frozen prefix.
+        if frozen.is_none() && inner.ordinals.len() > MAX_OVERLAY_ROWS {
+            return Ok(None);
+        }
+        let index_seq = match (base, &inner.anchor, frozen) {
             (Some(base), Some(anchor), Some(sequence)) => {
                 let certified = anchor.checkpoint_state()?;
                 if certified.seq > sequence
