@@ -399,8 +399,9 @@ impl RecordPartition {
             })
         }).await.map_err(storage)??;
         let mut result = result.map_err(|error| observe_busy(request_id, "scoring", error))?;
+        let wal = fixed.as_ref().map(|view| &view.corpus).filter(|corpus| corpus.uses_wal_tail());
         let candidates = handle
-            .candidates_at_cut(std::mem::take(&mut result.results), fixed.as_ref().map(|view| &view.corpus))
+            .candidates_at_cut(std::mem::take(&mut result.results), wal)
             .await?;
         #[cfg(test)]
         pause(&root, ".test-query-candidates-pause").await?;
@@ -414,7 +415,8 @@ impl RecordPartition {
             if records.len() != selected {
                 return Err(observe_busy(request_id, "readback", RecordError::Busy));
             }
-            trace_readback(request_id, "fixed", "committed_tail");
+            let reason = if wal.is_some() { "committed_tail" } else { "caught_up" };
+            trace_readback(request_id, "fixed", reason);
             (view.statistics.visible_seq, records, Readback::Validated(view.statistics.clone()))
         } else {
             let mut inner = self.inner.lock().await;
@@ -733,26 +735,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_replacement_rejects_overlapping_queries_but_keeps_complete_results() {
+    async fn group_replacement_respects_captured_query_view() {
         fn ids(result: &RecordSearch) -> BTreeSet<String> {
             result.hits.iter().map(|hit| hit.record.record_id.clone()).collect()
         }
-        for gate in [".test-query-scoring-pause", ".test-query-candidates-pause", ".test-blocking-readback-pause"] {
+        for (gate, sealed) in [
+            (".test-query-scoring-pause", false),
+            (".test-query-candidates-pause", false),
+            (".test-query-scoring-pause", true),
+            (".test-blocking-readback-pause", true),
+        ] {
             for mode in [
                 SearchMode::Lexical,
                 SearchMode::Vector { similarity_threshold: None, ann_mode: crate::vector_similarity::AnnMode::All },
                 SearchMode::Hybrid { similarity_threshold: None, ann_mode: crate::vector_similarity::AnnMode::All, rrf: Default::default() },
             ] {
-                let sealed = gate == ".test-blocking-readback-pause";
                 if sealed && !matches!(mode, SearchMode::Lexical) {
                     continue;
                 }
                 let temporary = tempfile::tempdir().unwrap();
                 let root = temporary.path().join("records");
                 let p = RecordPartition::create(&root, config()).await.unwrap();
-                p.replace_group(replacement("old", 0, &["a", "b", "c"], "alpha old")).await.unwrap();
-                if sealed {
+                let group_in_tail = sealed && gate == ".test-query-scoring-pause";
+                if group_in_tail {
+                    p.write(write("base", "base", "unrelated", ExpectedVersion::Absent)).await.unwrap();
                     p.compact_journal().await.unwrap();
+                }
+                p.replace_group(replacement("old", 0, &["a", "b", "c"], "alpha old")).await.unwrap();
+                if sealed && !group_in_tail {
+                    p.compact_journal().await.unwrap();
+                }
+                if sealed {
+                    let progress = p.committed_progress().await;
+                    assert_eq!(Some(progress.lexical_seq), progress.committed_seq);
+                    assert_eq!(Some(progress.vector_seq), progress.committed_seq);
                 }
                 let query = || RecordQuery { temporal: None, text: "alpha".into(),
                     vector: Some(Embedding::F32(vec![1.0, 0.0])), mode: mode.clone(),
@@ -770,8 +786,16 @@ mod tests {
                     .await.expect("replacement must finish while retrieval is paused").unwrap();
                 std::fs::remove_file(root.join(gate)).unwrap();
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
-                    .await.expect("query must return a bounded retryable result").unwrap();
-                assert!(matches!(result, Err(RecordError::Busy)), "cross-generation query must not return partial success");
+                    .await.expect("query must finish after group publication").unwrap();
+                if sealed {
+                    let fixed = result.unwrap();
+                    assert_eq!(fixed.visible_seq, complete_old.visible_seq);
+                    assert_eq!(fixed.count_total, 3);
+                    assert_eq!(ids(&fixed), ids(&complete_old));
+                    assert!(fixed.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "alpha old"));
+                } else {
+                    assert!(matches!(result, Err(RecordError::Busy)), "cross-generation query must not return partial success");
+                }
                 let fresh = p.query(query()).await.unwrap();
                 assert_eq!(ids(&fresh), BTreeSet::from(["a".into(), "d".into()]));
                 assert_eq!(fresh.count_total, 2);
@@ -1146,11 +1170,17 @@ mod tests {
         let root = temporary.path().join("records");
         let p = RecordPartition::create(&root, config()).await.unwrap();
 
+        let mut ttl_record = write("c", "c", "alpha intact", ExpectedVersion::Absent);
+        let now = p.inner.lock().await.observe_time().unwrap();
+        ttl_record.temporal = Some(TemporalMetadata {
+            expire_at_ms: Some(now + 60_000),
+            ..Default::default()
+        });
         p
             .commit_writes(vec![
                 write("a", "a", "alpha", ExpectedVersion::Absent),
                 write("b", "b", "alpha", ExpectedVersion::Absent),
-                write("c", "c", "alpha intact", ExpectedVersion::Absent),
+                ttl_record,
             ])
             .await
             .unwrap();

@@ -24,15 +24,13 @@ impl FixedLexical {
         use std::sync::atomic::Ordering::Acquire;
         let cut = inner.state.seq;
         let records = &inner.state.records;
-        // Limit the first fixed-cut path to a lagging local index with a
-        // certified base and ordering over captured identities and scores.
+        // Select local indexes with a certified base and ordering over
+        // captured identities and scores.
         if !matches!(query.mode, SearchMode::Lexical)
             || inner.remote.is_some()
             || inner.archive.is_some()
             || records.live_ttl_count() != 0
             || query.sort.iter().any(|sort| !matches!(sort.field.as_str(), "_id" | "_score"))
-            || (partition.indexes.lexical.load(Acquire) == cut
-                && partition.indexes.vector.load(Acquire) == cut)
         {
             return Ok(None);
         }
@@ -43,8 +41,12 @@ impl FixedLexical {
         ) else {
             return Ok(None);
         };
+        let caught_up = partition.indexes.lexical.load(Acquire) == cut
+            && partition.indexes.vector.load(Acquire) == cut;
         let certified = anchor.checkpoint_state()?;
-        if !(certified.seq <= index_seq && index_seq < cut)
+        if certified.seq > index_seq
+            || index_seq > cut
+            || (!caught_up && index_seq == cut)
             || !certified.records.sealed_base().is_some_and(|owner| Arc::ptr_eq(owner, base))
         {
             return Ok(None);
@@ -60,22 +62,27 @@ impl FixedLexical {
             let Some(bytes) = bytes else {
                 return Ok(None);
             };
-            let buffers = recent.len() * size_of::<state_memory::Shared<Record>>() * 2;
+            let copies = if caught_up { 1 } else { 2 };
+            let buffers = recent.len() * size_of::<state_memory::Shared<Record>>() * copies;
             let memory = build_budget::admit_memory(
                 (bytes + buffers) as u64,
                 crate::resources::Scope::current().as_ref(),
             )?;
             (recent.values().cloned().collect(), memory)
         };
-        let segment_count = handle.index.read().await.segments.len();
-        let tail = WalTail::capture(
-            inner,
-            index_seq,
-            segment_count,
-            query.filters.clone(),
-            time_filters.to_vec(),
-            None,
-        )?;
+        let tail = if caught_up {
+            None
+        } else {
+            let segment_count = handle.index.read().await.segments.len();
+            Some(WalTail::capture(
+                inner,
+                index_seq,
+                segment_count,
+                query.filters.clone(),
+                time_filters.to_vec(),
+                None,
+            )?)
+        };
         let filters: Vec<_> = query.filters.iter().chain(time_filters).cloned().collect();
         let corpus = PinnedCorpus::capture(
             &handle.index,
@@ -84,11 +91,14 @@ impl FixedLexical {
                 evaluation_time_ms: inner.evaluation_time_ms,
             },
             Some((&filters, None)),
-            Some(tail),
+            tail,
             true,
             false,
         )
         .await?;
+        if corpus.live_count() != Some(inner.locations.len()) {
+            return Err(RecordError::Busy);
+        }
         Ok(Some(Self {
             corpus,
             statistics: inner.statistics()?,

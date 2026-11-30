@@ -166,7 +166,7 @@
   "record::query::tests::candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone",
   "record::query::tests::readback_waits_for_group_outcome_without_joining_partition_queue",
   "record::query::tests::unchanged_readback_finishes_while_partition_guard_is_held",
-  "record::query::tests::group_replacement_rejects_overlapping_queries_but_keeps_complete_results",
+  "record::query::tests::group_replacement_respects_captured_query_view",
   "record::tests::record_cancelled_query_retains_lock_until_shard_task_releases_mmaps",
   "record::query::tests::independent_lexical_order_joins_by_revision",
   "record::query::tests::captured_candidates_survive_cache_rebuild_with_new_physical_rows",

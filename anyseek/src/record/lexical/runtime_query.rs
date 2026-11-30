@@ -166,6 +166,14 @@ impl PinnedCorpus {
         self.metadata.is_some()
     }
 
+    pub(in crate::record) fn live_count(&self) -> Option<usize> {
+        let first_indexed = usize::from(self.wal_tail.is_some());
+        self.metadata.as_ref().map(|metadata| {
+            metadata.selections.iter().skip(first_indexed).map(LiveSelection::len).sum::<usize>()
+                + self.wal_tail.as_ref().map_or(0, |tail| tail.rows.len())
+        })
+    }
+
     pub(in crate::record) fn uses_wal_tail(&self) -> bool {
         self.wal_tail.is_some()
     }
