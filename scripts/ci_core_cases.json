@@ -187,7 +187,7 @@
   "record::view::tests::rejected_rotation_preserves_live_addresses_and_statistics",
   "record::view::tests::real_record_writes_and_deletes_span_two_frozen_shards_and_tail",
   "record::view::merge::tests::merge_install_discards_concurrent_updates_and_deletes",
-  "record::view::merge::tests::readback_observes_physical_statistics_after_same_sequence_merge",
+  "record::view::merge::tests::readback_statistics_follow_the_selected_view_after_same_sequence_merge",
   "record::view::merge::tests::old_reader_retirement_survives_merge_rotation_and_second_merge",
   "record::lexical::runtime_query::candidate_tests::captured_order_matches_guarded_order_for_id_and_score",
   "record::view::merge::tests::merge_keeps_unconsumed_tail_addresses_and_live_tokens",

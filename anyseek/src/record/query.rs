@@ -616,6 +616,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             p.write(row(id, id, "alpha beta", ExpectedVersion::Absent, 1)).await.unwrap();
         }
+        p.write(write("missing-bucket", "e", "alpha beta", ExpectedVersion::Absent)).await.unwrap();
         p.replace_group(replacement("old-group", 0, &["g1", "g2"], "group original"))
             .await.unwrap();
         if sealed {
@@ -671,6 +672,22 @@ mod tests {
         let phrase = p.query(phrase).await.unwrap();
         assert_eq!(phrase.count_total, 1);
         assert_eq!(phrase.hits[0].record.record_id, "d");
+        let sorted = || {
+            let mut query = query();
+            query.offset = 0;
+            query.length = 4;
+            query.filters.clear();
+            query.sort = vec![
+                ResultSort { field: "bucket".into(), order: SortOrder::Descending },
+                ResultSort { field: "_id".into(), order: SortOrder::Descending },
+            ];
+            query
+        };
+        let ranked = |result: RecordSearch| {
+            assert_eq!(result.count_total, 4);
+            result.hits.iter().map(|hit| hit.record.record_id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ranked(p.query(sorted()).await.unwrap()), ["b", "d", "a", "e"]);
 
         let gate = ".test-query-scoring-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
@@ -695,6 +712,7 @@ mod tests {
         let caught_up = p.query(query()).await.unwrap();
         assert_eq!(caught_up.count_total, lagging.count_total);
         assert_eq!(caught_up.hits[0].record.record_id, lagging.hits[0].record.record_id);
+        assert_eq!(ranked(p.query(sorted()).await.unwrap()), ["b", "d", "a", "e"]);
         p.finish_service_shutdown().await.unwrap();
     }
 

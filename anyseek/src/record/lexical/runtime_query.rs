@@ -9,7 +9,7 @@ use crate::{
     min_heap::Result as SearchHit,
     search::{
         ChannelExplanation, FacetFilter, QueryType, QueryWork, ResultObject, ResultSort, ResultSortIndex,
-        ResultType, RrfOptions, SearchMode, SortOrder, prepare_vector, rrf_contribution,
+        ResultType, RrfOptions, SearchMode, prepare_vector, rrf_contribution,
     },
     vector::{Embedding, SearchVectorSegment},
 };
@@ -588,16 +588,20 @@ async fn search_corpus(
     };
 
     let pinned_metadata = pinned.and_then(|pinned| pinned.metadata.as_ref());
-    let shards = if pinned_metadata.is_some() {
+    let wal_tail = pinned.and_then(|pinned| pinned.wal_tail.as_ref());
+    let first_indexed = usize::from(wal_tail.is_some());
+    let has_field_sort = sort.iter().any(|field| !matches!(field.field.as_str(), "_id" | "_score"));
+    let count_only = !hybrid && result_type == ResultType::Count;
+    let shards = if pinned_metadata.is_some() && (!has_field_sort || count_only) {
         Vec::new()
     } else {
-        futures::future::join_all(root.segments.iter().map(|segment| segment.vector.read())).await
+        futures::future::join_all(root.segments[first_indexed..].iter().map(|segment| segment.vector.read())).await
     };
     if shards.iter().any(|shard| shard.failed) {
         return Err(RecordError::RecoveryRequired);
     }
     let mut active_shards = Vec::with_capacity(shards.len());
-    for shard in &shards {
+    for shard in shards.iter().filter(|_| pinned_metadata.is_none()) {
         let active = shard.active.as_ref().ok_or_else(|| storage("native metadata statistics absent"))?;
         if active.revisions.len() != active.keys.len() {
             return Err(storage("vector revision identities missing"));
@@ -687,18 +691,22 @@ async fn search_corpus(
     } else {
         None
     };
+    let facet_fields = if has_field_sort {
+        config.schema.iter().filter(|field| field.facet).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let sorts = sort
         .iter()
         .filter_map(|s| {
             let idx = match s.field.as_str() {
                 "_id" => usize::MAX,
                 "_score" => usize::MAX - 1,
-                _ => *shards.first()?.facets_map.get(&s.field)?,
+                _ => facet_fields.iter().position(|field| field.field == s.field)?,
             };
             Some(ResultSortIndex { idx, order: s.order.clone() })
         })
         .collect::<Vec<_>>();
-    let count_only = !hybrid && result_type == ResultType::Count;
     // String-set filter expansion can depend on the metadata dictionary.
     // Reserve its workspace before compiling the predicates.
     let mut compiled = Vec::new();
@@ -727,7 +735,7 @@ async fn search_corpus(
     let detached = if count_only {
         compiled.is_empty()
     } else {
-        !hybrid && sort.iter().all(|s| matches!(s.field.as_str(), "_id" | "_score"))
+        !hybrid && !has_field_sort
     };
     let filtered = if detached && !compiled.is_empty() {
         // Inspect metadata only for posting matches while the component is guarded,
@@ -804,8 +812,8 @@ async fn search_corpus(
         return Ok(result);
     }
     let order = |a: &Candidate<'_>, b: &Candidate<'_>| {
-        if detached {
-            captured_ordering(&sorts, b.hit, b.key, a.hit, a.key)
+        if detached || pinned_metadata.is_some() {
+            captured_ordering(&sorts, b, a)
         } else {
             crate::min_heap::result_ordering_root(&shards, browse, &sorts, b.hit, &b.metadata, a.hit, &a.metadata)
         }
@@ -845,8 +853,15 @@ async fn search_corpus(
                 ..Default::default()
             };
             let key = views[slot].identities[ordinal].id.as_str();
-            let metadata = if detached { Default::default() }
-                else { crate::min_heap::prepare_sort_key(&shards, &sorts, doc_id)? };
+            let metadata = if detached {
+                Default::default()
+            } else if let Some(tail) = wal_tail.filter(|_| slot == 0) {
+                let document = tail.rows[ordinal].document.as_ref()
+                    .ok_or_else(|| storage("WAL live row has no document"))?;
+                crate::min_heap::prepare_document_sort_key(document, &facet_fields, &sorts)?
+            } else {
+                crate::min_heap::prepare_segment_sort_key(&shards[doc_id % n - first_indexed], &sorts, doc_id / n)?
+            };
             Candidate { hit, key, metadata, order: &order }.retain(&mut candidates, limit);
             Ok(())
         },
@@ -1028,29 +1043,13 @@ fn has_positive_terms(
     Ok(false)
 }
 
-// Same greater-is-better contract as result_ordering_root, restricted to
-// Record's stable ID and score sorts. Prepared facet keys require component guards.
-fn captured_ordering(
-    sorts: &[ResultSortIndex],
-    a: SearchHit,
-    a_key: &str,
-    b: SearchHit,
-    b_key: &str,
-) -> Ordering {
-    for sort in sorts {
-        if sort.idx == usize::MAX {
-            return if sort.order == SortOrder::Descending { a_key.cmp(b_key) }
-                else { b_key.cmp(a_key) };
-        }
-        debug_assert_eq!(sort.idx, usize::MAX - 1);
-        let order = if sort.order == SortOrder::Descending {
-            crate::min_heap::score_ordering(a.score, b.score)
-        } else { crate::min_heap::score_ordering(b.score, a.score) };
-        if !order.is_eq() { return order; }
-    }
-    crate::min_heap::score_ordering(a.score, b.score)
-        .then_with(|| b_key.cmp(a_key))
-        .then_with(|| b.doc_id.cmp(&a.doc_id))
+// Use the captured Record IDs and a shared sort comparison, including when
+// some candidates come from WAL and have no ordinal in the mutable index.
+fn captured_ordering(sorts: &[ResultSortIndex], a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
+    crate::min_heap::explicit_ordering(sorts, a.hit, &a.metadata, b.hit, &b.metadata, || a.key.cmp(b.key))
+        .unwrap_or_else(|| crate::min_heap::score_ordering(a.hit.score, b.hit.score)
+            .then_with(|| b.key.cmp(a.key))
+            .then_with(|| b.hit.doc_id.cmp(&a.hit.doc_id)))
 }
 
 // An empty selection preserves each channel's default fields. Hybrid selections
@@ -1119,6 +1118,7 @@ impl<'a> Candidate<'a> {
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
+    use crate::search::SortOrder;
 
     #[tokio::test]
     async fn aligned_lexical_misses_and_hits_skip_corpus_admission() {
@@ -1191,7 +1191,9 @@ mod candidate_tests {
                                 let a = crate::min_heap::Result { doc_id: a_id, score: a_score, ..Default::default() };
                                 let b = crate::min_heap::Result { doc_id: b_id, score: b_score, ..Default::default() };
                                 for empty in [false, true] {
-                                    assert_eq!(captured_ordering(&sorts, a, keys[&a_id], b, keys[&b_id]),
+                                    let a_candidate = Candidate { hit: a, key: keys[&a_id], metadata: Default::default(), order: &|_, _| Ordering::Equal };
+                                    let b_candidate = Candidate { hit: b, key: keys[&b_id], metadata: Default::default(), order: &|_, _| Ordering::Equal };
+                                    assert_eq!(captured_ordering(&sorts, &a_candidate, &b_candidate),
                                         crate::min_heap::result_ordering_root(&shards, empty, &sorts, a, &Default::default(), b, &Default::default()),
                                         "{ordering:?} descending={descending} a={a:?} b={b:?}");
                                 }

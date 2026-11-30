@@ -174,7 +174,7 @@ curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant
 
 `GET /api/v1/index/{id}/ingest` 返回 committed_seq、lexical_seq、vector_seq、index_error 和 recovery_required。查询依赖已发布索引时，检查所需消费者水位至少达到该 receipt.seq，并处理 index_error 与 recovery_required。各索引水位可以不同。恢复必需时 committed_seq 为 null。
 
-本地无归档集合的普通全文查询可以固定 `visible_seq`，包括尚未生成认证封存基座的新建集合。两路索引追平时，从固定的索引视图评分。索引落后时，从已发布的索引前缀与已提交尾段共同评分，新建集合只有一个可变写入段时从已提交尾段评分。评分和回读使用同一切点，之后成功的普通组替换由下一次查询看到。该路径适用于无活跃 TTL、按分数或 `_id` 排序的请求。自认证基座或集合创建以来的记录增量最多固定 128 个变更身份和 2 MiB。满足这些条件时，已确认的新增、更新和删除可以在索引消费者追平前参与全文查询。
+本地无归档集合的普通全文查询可以固定 `visible_seq`，包括尚未生成认证封存基座的新建集合。两路索引追平时，从固定的索引视图评分。索引落后时，从已发布的索引前缀与已提交尾段共同评分，新建集合只有一个可变写入段时从已提交尾段评分。评分、字段排序和回读使用同一切点，之后成功的普通组替换由下一次查询看到。该路径适用于无活跃 TTL 的集合。自认证基座或集合创建以来的记录增量最多固定 128 个变更身份和 2 MiB。满足这些条件时，已确认的新增、更新和删除可以在索引消费者追平前参与全文查询。
 
 同步写入和异步导入统一通过 `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` 查询 Record 业务回执。缺席或过期不能证明先前未提交。实现对应 `commit_writes` 和 `committed_progress`，见[服务内部模块](../../../docs/development.md#服务内部模块)。
 

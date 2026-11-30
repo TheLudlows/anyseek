@@ -24,12 +24,11 @@ impl FixedLexical {
         use std::sync::atomic::Ordering::Acquire;
         let cut = inner.state.seq;
         let records = &inner.state.records;
-        // Select local indexes and ordering over captured identities and scores.
+        // Select local indexes with a bounded committed suffix.
         if !matches!(query.mode, SearchMode::Lexical)
             || inner.remote.is_some()
             || inner.archive.is_some()
             || records.live_ttl_count() != 0
-            || query.sort.iter().any(|sort| !matches!(sort.field.as_str(), "_id" | "_score"))
         {
             return Ok(None);
         }

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "vb")]
 use crate::vector::ResultSource;
 use crate::{
-    index::{FieldType, VectorSegment},
+    index::{Document, FieldType, SchemaField, VectorSegment},
     record::{build_budget::admit_memory, RecordError},
     resources::{MemoryReservation, Scope},
     search::{ResultSortIndex, SortOrder},
@@ -110,8 +110,71 @@ pub(crate) fn prepare_sort_key<'a>(
     if !has_metadata(sorts) {
         return Ok(SortKey::default());
     }
-    let shard = &segments[doc_id % segments.len()];
-    let ordinal = doc_id / segments.len();
+    prepare_segment_sort_key(&segments[doc_id % segments.len()], sorts, doc_id / segments.len())
+}
+
+pub(crate) fn prepare_segment_sort_key<'a>(
+    shard: &'a VectorSegment,
+    sorts: &[ResultSortIndex],
+    ordinal: usize,
+) -> std::result::Result<SortKey<'a>, RecordError> {
+    prepare_facet_sort_key(sorts, |index| {
+        let facet = &shard.facets[index];
+        let bytes = shard.read_facet(ordinal, facet)?;
+        if bytes[crate::component::field_width(&facet.field_type) - 1] == 0 {
+            return Ok(None);
+        }
+        let value = match facet.field_type {
+            FieldType::Int | FieldType::Timestamp => FacetValue::Integer(read_i64(&bytes, 0)),
+            FieldType::Float => FacetValue::Float(valid_float(Some(read_f64(&bytes, 0)))?),
+            FieldType::String | FieldType::StringSet => {
+                let (_, values) = facet.values.get_index(read_u32(&bytes, 0) as usize)
+                    .ok_or_else(|| RecordError::Storage("invalid metadata dictionary index".into()))?;
+                FacetValue::String(values.first().map(String::as_str))
+            }
+            _ => FacetValue::Present,
+        };
+        Ok(Some(value))
+    })
+}
+
+pub(crate) fn prepare_document_sort_key<'a>(
+    document: &'a Document,
+    fields: &[&SchemaField],
+    sorts: &[ResultSortIndex],
+) -> std::result::Result<SortKey<'a>, RecordError> {
+    prepare_facet_sort_key(sorts, |index| {
+        let field = fields[index];
+        let Some(value) = document.get(&field.field).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let value = match field.field_type {
+            FieldType::Int | FieldType::Timestamp => FacetValue::Integer(value.as_i64()
+                .ok_or_else(|| RecordError::Storage("invalid metadata integer".into()))?),
+            FieldType::Float => FacetValue::Float(valid_float(value.as_f64())?),
+            FieldType::String => FacetValue::String(Some(value.as_str()
+                .ok_or_else(|| RecordError::Storage("invalid metadata string".into()))?)),
+            FieldType::StringSet => FacetValue::String(value.as_array()
+                .ok_or_else(|| RecordError::Storage("invalid metadata string set".into()))?
+                .iter().filter_map(serde_json::Value::as_str).min()),
+            _ => FacetValue::Present,
+        };
+        Ok(Some(value))
+    })
+}
+
+fn valid_float(value: Option<f64>) -> std::result::Result<f64, RecordError> {
+    value.filter(|value| value.is_finite())
+        .ok_or_else(|| RecordError::Storage("invalid metadata float".into()))
+}
+
+fn prepare_facet_sort_key<'a>(
+    sorts: &[ResultSortIndex],
+    mut read: impl FnMut(usize) -> std::result::Result<Option<FacetValue<'a>>, RecordError>,
+) -> std::result::Result<SortKey<'a>, RecordError> {
+    if !has_metadata(sorts) {
+        return Ok(SortKey::default());
+    }
     let fields_to_read = sorts.iter().take_while(|field| field.idx != usize::MAX);
     let count = fields_to_read.clone().count();
     let bytes = size_of::<Option<FacetValue>>()
@@ -120,39 +183,7 @@ pub(crate) fn prepare_sort_key<'a>(
     let memory = admit_memory(bytes as u64, Scope::current().as_ref())?;
     let mut fields = Vec::with_capacity(count);
     for sort in fields_to_read {
-        let value = if sort.idx >= usize::MAX - 1 {
-            None
-        } else {
-            let facet = &shard.facets[sort.idx];
-            let bytes = shard.read_facet(ordinal, facet)?;
-            let present = bytes[crate::component::field_width(&facet.field_type) - 1] != 0;
-            if present {
-                match facet.field_type {
-                    FieldType::Int | FieldType::Timestamp => {
-                        Some(FacetValue::Integer(read_i64(&bytes, 0)))
-                    }
-                    FieldType::Float => {
-                        let value = read_f64(&bytes, 0);
-                        if !value.is_finite() {
-                            return Err(RecordError::Storage("invalid metadata float".into()));
-                        }
-                        Some(FacetValue::Float(value))
-                    }
-                    FieldType::String | FieldType::StringSet => {
-                        let (_, values) = facet
-                            .values
-                            .get_index(read_u32(&bytes, 0) as usize)
-                            .ok_or_else(|| {
-                                RecordError::Storage("invalid metadata dictionary index".into())
-                            })?;
-                        Some(FacetValue::String(values.first().map(String::as_str)))
-                    }
-                    _ => Some(FacetValue::Present),
-                }
-            } else {
-                None
-            }
-        };
+        let value = if sort.idx >= usize::MAX - 1 { None } else { read(sort.idx)? };
         fields.push(value);
     }
     Ok(SortKey {
@@ -197,33 +228,41 @@ pub(crate) fn result_ordering_root(
     result2: Result,
     key2: &SortKey<'_>,
 ) -> core::cmp::Ordering {
-    let segment_count = segments.len();
-    let slot1 = result1.doc_id % segment_count;
-    let doc_id1 = result1.doc_id / segment_count;
-    let shard1 = &segments[slot1];
+    let record_ids = || segments.iter().all(|shard| shard.active.is_some());
+    if let Some(order) = explicit_ordering(result_sort, result1, key1, result2, key2, || {
+        if record_ids() {
+            let n = segments.len();
+            let a = &segments[result1.doc_id % n].active.as_ref().unwrap().keys[result1.doc_id / n];
+            let b = &segments[result2.doc_id % n].active.as_ref().unwrap().keys[result2.doc_id / n];
+            a.cmp(b)
+        } else {
+            result1.doc_id.cmp(&result2.doc_id)
+        }
+    }) {
+        return order;
+    }
+    if record_ids() {
+        return rank_with_segments(segments, result1.score, result1.doc_id, result2.score, result2.doc_id);
+    }
+    if empty_query && result_sort.is_empty() {
+        result1.doc_id.cmp(&result2.doc_id)
+    } else {
+        rank_ordering(result1.score, result1.doc_id, result2.score, result2.doc_id)
+    }
+}
 
-    let slot2 = result2.doc_id % segment_count;
-    let doc_id2 = result2.doc_id / segment_count;
-    let shard2 = &segments[slot2];
-
+pub(crate) fn explicit_ordering(
+    result_sort: &[ResultSortIndex],
+    result1: Result,
+    key1: &SortKey<'_>,
+    result2: Result,
+    key2: &SortKey<'_>,
+    compare_ids: impl FnOnce() -> core::cmp::Ordering,
+) -> Option<core::cmp::Ordering> {
     for (index, field) in result_sort.iter().enumerate() {
         if field.idx == usize::MAX {
-            if segments.iter().all(|shard| shard.active.is_some()) {
-                let first = &shard1.active.as_ref().unwrap().keys[doc_id1];
-                let second = &shard2.active.as_ref().unwrap().keys[doc_id2];
-                return if field.order == SortOrder::Descending {
-                    first.cmp(second)
-                } else {
-                    second.cmp(first)
-                };
-            }
-            let order = if field.order == SortOrder::Descending {
-                result1.doc_id.cmp(&result2.doc_id)
-            } else {
-                result2.doc_id.cmp(&result1.doc_id)
-            };
-
-            return order;
+            let order = compare_ids();
+            return Some(if field.order == SortOrder::Descending { order } else { order.reverse() });
         }
 
         if field.idx == usize::MAX - 1 {
@@ -234,7 +273,7 @@ pub(crate) fn result_ordering_root(
             };
 
             if !order.is_eq() {
-                return order;
+                return Some(order);
             }
             continue;
         }
@@ -243,8 +282,8 @@ pub(crate) fn result_ordering_root(
         use core::cmp::Ordering;
         let order = match (&key1.fields[index], &key2.fields[index]) {
             // Present values rank before null/missing in either direction.
-            (Some(_), None) => return Ordering::Greater,
-            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Some(Ordering::Greater),
+            (None, Some(_)) => return Some(Ordering::Less),
             (None, None) => continue,
             (Some(Integer(a)), Some(Integer(b))) => a.cmp(b),
             (Some(Float(a)), Some(Float(b))) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
@@ -253,28 +292,15 @@ pub(crate) fn result_ordering_root(
             _ => unreachable!("facet sort keys use the shared schema"),
         };
         if !order.is_eq() {
-            return if field.order == SortOrder::Descending {
+            return Some(if field.order == SortOrder::Descending {
                 order
             } else {
                 order.reverse()
-            };
+            });
         }
     }
 
-    if segments.iter().all(|shard| shard.active.is_some()) {
-        return rank_with_segments(
-            segments,
-            result1.score,
-            result1.doc_id,
-            result2.score,
-            result2.doc_id,
-        );
-    }
-    if empty_query && result_sort.is_empty() {
-        result1.doc_id.cmp(&result2.doc_id)
-    } else {
-        rank_ordering(result1.score, result1.doc_id, result2.score, result2.doc_id)
-    }
+    None
 }
 
 #[cfg(test)]
