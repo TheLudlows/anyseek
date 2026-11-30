@@ -73,22 +73,14 @@ async fn assert_readback_statistics_after_merge(fixed: bool) {
     let root = temporary.path().join("records");
     let p = seeded(&root).await;
     update_delete(&p).await;
-    if !fixed {
-        let mut expiring = write("expiry", "extra", "unrelated", ExpectedVersion::Absent);
-        let now = p.inner.lock().await.observe_time().unwrap();
-        expiring.temporal = Some(TemporalMetadata {
-            expire_at_ms: Some(now + 60_000),
-            ..Default::default()
-        });
-        p.write(expiring).await.unwrap();
-    }
     let (sources, candidate) = prepare(&p).await;
     let before = p.statistics().await.unwrap();
     let gate = ".test-blocking-readback-pause";
     std::fs::write(root.join(gate), b"pause").unwrap();
     let owner = p.clone();
+    let (vector, mode) = if fixed { (None, SearchMode::Lexical) } else { query::legacy_keyword_search() };
     let query = tokio::spawn(async move {
-        owner.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await
+        owner.search("alpha".into(), vector, mode, vec![], 10).await
     });
     entered(&root, gate).await;
     install(&p, &sources, candidate).await;

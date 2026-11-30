@@ -49,7 +49,7 @@ pub(crate) struct ReadTimeFence {
     pub(super) clock: Arc<dyn super::temporal::Clock>,
     pub(super) observed: super::temporal::ObservedTime,
     pub(super) certified_floor: u64,
-    pub(super) deadline: tokio::time::Instant,
+    pub(super) deadline: Option<tokio::time::Instant>,
     pub(super) expires: Option<u64>,
     pub(super) monotonic_expiry: Option<tokio::time::Instant>,
 }
@@ -57,7 +57,9 @@ pub(crate) struct ReadTimeFence {
 impl ReadTimeFence {
     pub(super) fn check(&self) -> Result<(), RecordError> {
         let now = tokio::time::Instant::now();
-        if now >= self.deadline || self.monotonic_expiry.is_some_and(|expiry| now >= expiry) {
+        if self.deadline.is_some_and(|deadline| now >= deadline)
+            || self.monotonic_expiry.is_some_and(|expiry| now >= expiry)
+        {
             return Err(RecordError::Busy);
         }
         if let Some(expiry) = self.expires {

@@ -10,7 +10,15 @@ pub(super) struct FixedLexical {
     base: Option<Arc<state_rows::Base>>,
     suffix: Vec<state_memory::Shared<Record>>,
     output: DataOutputPermit,
+    expiry: Option<Expiry>,
     _memory: crate::resources::MemoryReservation,
+}
+
+struct Expiry {
+    clock: Arc<dyn temporal::Clock>,
+    observed: temporal::ObservedTime,
+    certified_floor: u64,
+    observed_at: tokio::time::Instant,
 }
 
 impl FixedLexical {
@@ -20,6 +28,7 @@ impl FixedLexical {
         handle: &Handle,
         query: &RecordQuery,
         time_filters: &[FacetFilter],
+        observed_at: tokio::time::Instant,
     ) -> Result<Option<Self>, RecordError> {
         use std::sync::atomic::Ordering::Acquire;
         let cut = inner.state.seq;
@@ -28,7 +37,6 @@ impl FixedLexical {
         if !matches!(query.mode, SearchMode::Lexical)
             || inner.remote.is_some()
             || inner.archive.is_some()
-            || records.live_ttl_count() != 0
         {
             return Ok(None);
         }
@@ -55,6 +63,12 @@ impl FixedLexical {
         if index_seq > cut || (!caught_up && index_seq == cut) {
             return Ok(None);
         }
+        let expiry = (records.live_ttl_count() != 0).then(|| Expiry {
+            clock: inner.clock.clone(),
+            observed: inner.observed_time.clone(),
+            certified_floor: inner.state.time_watermark_ms,
+            observed_at,
+        });
         let (suffix, memory) = {
             let recent = records.recent_rows()?;
             if recent.len() > MAX_OVERLAY_ROWS {
@@ -110,6 +124,7 @@ impl FixedLexical {
             output: partition
                 .output_permit()?
                 .with_publication_wait(Arc::downgrade(&partition.inner)),
+            expiry,
             _memory: memory,
         }))
     }
@@ -121,15 +136,49 @@ impl FixedLexical {
     pub(super) async fn deliver(
         self,
         partition: &RecordPartition,
-        result: RecordSearch,
-    ) -> Result<RecordSearch, RecordError> {
+        mut result: RecordSearch,
+    ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
         self.output
             .deliver_after_publication(|| {
                 if partition.indexes.error().is_some() {
                     return Err(RecordError::RecoveryRequired);
                 }
-                Ok(result)
+                let fence = self.expiry.map(|expiry| expiry.revalidate(&mut result))
+                    .transpose()?.flatten();
+                Ok((result, fence))
             })
             .await?
+    }
+}
+
+impl Expiry {
+    fn revalidate(self, result: &mut RecordSearch) -> Result<Option<output::ReadTimeFence>, RecordError> {
+        if !result.hits.iter().any(|hit| hit.record.temporal.expire_at_ms.is_some()) {
+            return Ok(None);
+        }
+        let evaluation = self.observed.advance(temporal::checked_time(self.clock.as_ref(), self.certified_floor)?);
+        let now = tokio::time::Instant::now();
+        let at_cut = result.statistics.evaluation_time_ms;
+        let monotonic = |expiry: u64| self.observed_at.checked_add(
+            std::time::Duration::from_millis(expiry.saturating_sub(at_cut)),
+        );
+        let mut earliest = None;
+        result.hits.retain(|hit| {
+            let Some(expiry) = hit.record.temporal.expire_at_ms else { return true };
+            if evaluation >= expiry || monotonic(expiry).is_some_and(|deadline| now >= deadline) {
+                return false;
+            }
+            earliest = Some(earliest.map_or(expiry, |old: u64| old.min(expiry)));
+            true
+        });
+        result.evaluation_time_ms = evaluation;
+        Ok(earliest.map(|expiry| output::ReadTimeFence {
+            monotonic_expiry: monotonic(expiry),
+            clock: self.clock,
+            observed: self.observed,
+            certified_floor: self.certified_floor,
+            deadline: None,
+            expires: Some(expiry),
+        }))
     }
 }

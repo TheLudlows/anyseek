@@ -174,7 +174,7 @@ curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant
 
 `GET /api/v1/index/{id}/ingest` 返回 committed_seq、lexical_seq、vector_seq、index_error 和 recovery_required。查询依赖已发布索引时，检查所需消费者水位至少达到该 receipt.seq，并处理 index_error 与 recovery_required。各索引水位可以不同。恢复必需时 committed_seq 为 null。
 
-本地无归档集合的普通全文查询可以固定 `visible_seq`，包括尚未生成认证封存基座的新建集合。两路索引追平时，从固定的索引视图评分。索引落后时，从已发布的索引前缀与已提交尾段共同评分，新建集合只有一个可变写入段时从已提交尾段评分。评分、字段排序和回读使用同一切点，之后成功的普通组替换由下一次查询看到。该路径适用于无活跃 TTL 的集合。自认证基座或集合创建以来的记录增量最多固定 128 个变更身份和 2 MiB。满足这些条件时，已确认的新增、更新和删除可以在索引消费者追平前参与全文查询。
+本地无归档集合的普通全文查询可以固定 `visible_seq`，包括尚未生成认证封存基座的新建集合。两路索引追平时，从固定的索引视图评分。索引落后时，从已发布的索引前缀与已提交尾段共同评分，新建集合只有一个可变写入段时从已提交尾段评分。评分、字段排序和回读使用同一切点，之后成功的普通组替换由下一次查询看到。含 TTL 的查询也使用这个视图，并在交付前复查到期时间。自认证基座或集合创建以来的记录增量最多固定 128 个变更身份和 2 MiB。满足这些条件时，已确认的新增、更新和删除可以在索引消费者追平前参与全文查询。
 
 同步写入和异步导入统一通过 `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` 查询 Record 业务回执。缺席或过期不能证明先前未提交。实现对应 `commit_writes` 和 `committed_progress`，见[服务内部模块](../../../docs/development.md#服务内部模块)。
 
@@ -326,7 +326,7 @@ Service archive/root 清理是明确的离线操作，不提供删除运行根�
 
 本进程观察时间不回退。重启仅保留已持久化的写入/维护水位；尚未回收的到期正文可能因墙钟回退跨过 deadline 而重新可见。大幅时间偏差返回 clock_uncertain。正文还可存在于 WAL 和备份中，TTL 不承诺隐私删除。
 
-检索在捕获时刻过滤 TTL，并在评分后按最新时间重验候选，期间到期可能短页；count_total 是捕获索引的观测数，不是最终时刻精确总数。后台回收前的过期索引仍可能影响 BM25 语料统计。分页跨越最早 TTL 会使 continuation 冲突，需要重启遍历。
+检索在捕获时刻过滤 TTL，并在评分后按最新时间重验候选。记录在此期间到期可能使返回页变短，`count_total` 仍反映捕获时的匹配数，固定视图的 `statistics` 也对应捕获时刻。如果固定全文响应准备好后命中又到期，HTTP 和本地 SDK 会阻止该响应继续交付。后台回收前的过期索引仍可能影响 BM25 语料统计。分页跨越最早 TTL 会使 continuation 冲突，需要重启遍历。
 
 `/doc/{record_id}/status` 保留当前技术版本、visible/deleted/expired 状态和 pending_vector_fields。完整边界见[Record 契约](../../../docs/record-model.md)，验证状态见 [路线与验收证据](../../../docs/roadmap.md)。
 

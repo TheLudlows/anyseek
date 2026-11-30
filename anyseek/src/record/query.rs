@@ -304,13 +304,14 @@ impl RecordPartition {
         mut query: RecordQuery,
         output_fields: Option<&[String]>,
         request_id: Option<&str>,
-    ) -> Result<RecordSearch, RecordError> {
+    ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
         let time_filters;
-        let (handle, evaluation, has_ttl, output_revision, root, group_publication_revision, mut fixed) = {
+        let (handle, evaluation, output_revision, root, group_publication_revision, mut fixed) = {
             let mut inner = self.inner.lock().await;
             // Retry deferred maintenance during capture so a validated result
             // can leave the query worker without queuing for Inner again.
             self.schedule_maintenance(&mut inner);
+            let observed_at = tokio::time::Instant::now();
             inner.observe_time()?;
             if !inner.healthy || self.indexes.error().is_some()
             {
@@ -319,13 +320,16 @@ impl RecordPartition {
             validate(&query, &inner.config)?;
             let handle = inner.index.capture_query(query.length).await
                 .map_err(|error| observe_busy(request_id, "capture", error))?;
-            time_filters = query.temporal.take().map(temporal::filters).transpose()?.unwrap_or_default();
-            let fixed = fixed::FixedLexical::capture(self, &inner, &handle, &query, &time_filters).await
+            let mut filters = query.temporal.take().map(temporal::filters).transpose()?.unwrap_or_default();
+            if inner.state.records.live_ttl_count() != 0 {
+                filters.push(temporal::expiry_filter(inner.evaluation_time_ms));
+            }
+            time_filters = filters;
+            let fixed = fixed::FixedLexical::capture(self, &inner, &handle, &query, &time_filters, observed_at).await
                 .map_err(|error| observe_busy(request_id, "capture", error))?;
             (
                 handle,
                 inner.evaluation_time_ms,
-                inner.state.records.live_ttl_count()>0,
                 self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()?,
                 inner.journal.root().to_owned(),
                 inner.state.group_publication_revision(),
@@ -334,7 +338,6 @@ impl RecordPartition {
         };
         #[cfg(test)]
         pause(&root, ".test-query-scoring-pause").await?;
-        if has_ttl {query.filters.push(temporal::expiry_filter(evaluation));}
         query.filters.extend(time_filters);
         let channel = match &query.mode {
             SearchMode::Lexical => Some(if query.text.trim().is_empty() {
@@ -491,7 +494,7 @@ impl RecordPartition {
         };
         match fixed {
             Some(view) => view.deliver(self, output).await,
-            None => Ok(output),
+            None => Ok((output, None)),
         }
     }
 
@@ -923,7 +926,7 @@ mod tests {
         let query = || RecordQuery { temporal:None, text:"alpha".into(), vector:None,
             mode:SearchMode::Lexical, query_type:QueryType::Union, offset:0, length:10,
             result_type:ResultType::TopkCount, fields:vec![], filters:vec![], sort:vec![] };
-        let projected = scope.clone().run(p.query_output(query(), Some(vec!["body".into()]), None)).await.unwrap();
+        let projected = scope.clone().run(p.query_output(query(), Some(vec!["body".into()]))).await.unwrap();
         assert_eq!(projected.count_total, 1);
         assert_eq!(projected.hits[0].record.document.as_ref().unwrap().len(), 1);
         assert_eq!(projected.hits[0].record.document.as_ref().unwrap()["body"], "alpha");
@@ -1024,43 +1027,75 @@ mod tests {
 
     #[tokio::test]
     async fn candidate_deadline_is_rechecked_after_readback_without_persistence() {
+        for lagging in [false, true] {
+            assert_candidate_deadline_is_rechecked(lagging).await;
+        }
+    }
+
+    async fn assert_candidate_deadline_is_rechecked(lagging: bool) {
+        use std::time::Duration;
         struct Clock(std::sync::atomic::AtomicU64);
         impl temporal::Clock for Clock {fn now_ms(&self)->Result<u64,RecordError>{Ok(self.0.load(std::sync::atomic::Ordering::SeqCst))}}
         let temporary=tempfile::tempdir().unwrap();let root=temporary.path().join("records");
         let p=RecordPartition::create(&root,config()).await.unwrap();
         let clock=Arc::new(Clock(std::sync::atomic::AtomicU64::new(1000)));
         p.inner.lock().await.set_clock(clock.clone());
-        let mut request=write("a","a","alpha",ExpectedVersion::Absent);
-        request.temporal=Some(TemporalMetadata{expire_at_ms:Some(1100),..Default::default()});
-        p.write(request).await.unwrap();
-        p.compact_journal().await.unwrap();
-        {
-            let inner = p.inner.lock().await;
-            assert_eq!(inner.state.records.live_ttl_count(), 1);
-            assert!(!inner.state.records.may_have_due_ttl(inner.evaluation_time_ms));
-            assert_eq!(inner.statistics().unwrap().active_records, 1, "future TTL uses the cheap count");
+        let expiring = |id, expire_at_ms| {
+            let mut request = write(id, id, "alpha", ExpectedVersion::Absent);
+            request.temporal = Some(TemporalMetadata { expire_at_ms, ..Default::default() });
+            request
+        };
+        let writes = vec![expiring("a", Some(61_000)), expiring("b", Some(31_000)), expiring("c", None)];
+        let lanes = ["lexical", "vector"];
+        if lagging {
+            for lane in lanes {
+                std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+            }
+            let batch = p.commit_writes(writes).await.unwrap();
+            assert!(batch.results.iter().all(|item| matches!(item, CommittedItem::Committed(_))));
+            let progress = p.committed_progress().await;
+            assert_eq!((progress.lexical_seq, progress.vector_seq), (0, 0));
+        } else {
+            for request in writes { p.write(request).await.unwrap(); }
+            p.compact_journal().await.unwrap();
         }
+        // Keep background reclamation out of this test. TTL filtering itself
+        // must leave the committed sequence and durable rows untouched.
+        let writer = p.writer.lock().await;
+        clock.0.store(31_000, std::sync::atomic::Ordering::SeqCst);
         let before = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
-        assert_eq!(before.statistics.active_records, 1);
-        assert_eq!(before.hits.len(), 1);
+        assert_eq!(before.visible_seq, 3);
+        assert_eq!(before.statistics.active_records, 2);
+        assert_eq!(before.count_total, 2);
+        assert_eq!(before.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["a", "c"]));
         let gate=".test-blocking-readback-pause";std::fs::write(root.join(gate),b"pause").unwrap();
         let pending={let p=p.clone();tokio::spawn(async move {p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await})};
         entered(&root,gate).await;
-        // Model encoding/upload: writer is held, but Inner remains available.
-        let writer = p.writer.lock().await;
-        clock.0.store(1100,std::sync::atomic::Ordering::SeqCst);
+        clock.0.store(61_000,std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_file(root.join(gate)).unwrap();
-        let result=tokio::time::timeout(std::time::Duration::from_secs(3),pending)
+        let result=tokio::time::timeout(Duration::from_secs(3),pending)
             .await.expect("final TTL revalidation must not wait for writer").unwrap().unwrap();
-        assert!(result.hits.is_empty());
-        assert_eq!(result.statistics.active_records,0);
+        assert_eq!(result.evaluation_time_ms, 61_000);
+        assert_eq!(result.visible_seq, 3);
+        assert_eq!(result.count_total, 2);
+        assert_eq!(result.statistics.active_records, 2);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].record.record_id, "c");
+        assert_eq!(p.statistics().await.unwrap().active_records, 1);
         let inner = p.inner.lock().await;
-        assert_eq!(inner.state.seq,1,"deadline revalidation is read-only");
+        assert_eq!(inner.state.seq,3,"deadline revalidation is read-only");
         assert_eq!(inner.state.time_watermark_ms,1000);
         assert!(inner.state.records.load("a").unwrap().unwrap().document.is_some());
         assert!(inner.state.records.load("a").unwrap().unwrap().expired_at_ms.is_none());
         drop(inner);
+        if lagging {
+            for lane in lanes {
+                std::fs::remove_file(root.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+            }
+        }
         drop(writer);
+        super::super::tests::settle_maintenance(&p).await;
+        p.finish_service_shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1103,18 +1138,12 @@ mod tests {
         let p = RecordPartition::create(&root, config()).await.unwrap();
         let mut initial = write("initial", "a", "alpha", ExpectedVersion::Absent);
         initial.document.as_mut().unwrap().shift_remove("vector");
-        if !fixed {
-            let now = p.inner.lock().await.observe_time().unwrap();
-            initial.temporal = Some(TemporalMetadata {
-                expire_at_ms: Some(now + 60_000),
-                ..Default::default()
-            });
-        }
         p.write(initial).await.unwrap();
         let gate = ".test-query-candidates-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
+        let (vector, mode) = if fixed { (None, SearchMode::Lexical) } else { legacy_keyword_search() };
         let pending = { let p = p.clone(); tokio::spawn(async move {
-            p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await
+            p.search("alpha".into(), vector, mode, vec![], 10).await
         }) };
         entered(&root, gate).await;
         let mut patch = write("patch", "a", "", ExpectedVersion::Match(1));
@@ -1225,17 +1254,11 @@ mod tests {
         let root = temporary.path().join("records");
         let p = RecordPartition::create(&root, config()).await.unwrap();
 
-        let mut ttl_record = write("c", "c", "alpha intact", ExpectedVersion::Absent);
-        let now = p.inner.lock().await.observe_time().unwrap();
-        ttl_record.temporal = Some(TemporalMetadata {
-            expire_at_ms: Some(now + 60_000),
-            ..Default::default()
-        });
         p
             .commit_writes(vec![
                 write("a", "a", "alpha", ExpectedVersion::Absent),
                 write("b", "b", "alpha", ExpectedVersion::Absent),
-                ttl_record,
+                write("c", "c", "alpha intact", ExpectedVersion::Absent),
             ])
             .await
             .unwrap();
@@ -1245,8 +1268,9 @@ mod tests {
         std::fs::write(root.join(gate), b"pause").unwrap();
         let pending = {
             let p = p.clone();
+            let (vector, mode) = legacy_keyword_search();
             tokio::spawn(async move {
-                p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10)
+                p.search("alpha".into(), vector, mode, vec![], 10)
                     .await
             })
         };
@@ -1297,6 +1321,20 @@ pub(super) fn blocking_pause(root: &Path, name: &str) -> Result<(), RecordError>
 }
 
 #[cfg(test)]
+pub(super) fn legacy_keyword_search() -> (Option<Embedding>, SearchMode) {
+    // Hybrid still uses current-record revalidation. An orthogonal vector
+    // and zero vector weight make the fixtures' keywords select their hits.
+    (
+        Some(Embedding::F32(vec![0.0, 1.0])),
+        SearchMode::Hybrid {
+            similarity_threshold: Some(1.0),
+            ann_mode: crate::vector_similarity::AnnMode::All,
+            rrf: crate::search::RrfOptions { vector_weight: 0.0, ..Default::default() },
+        },
+    )
+}
+
+#[cfg(test)]
 #[tokio::test(flavor = "current_thread")]
 async fn blocking_scoring_keeps_single_thread_timer_and_small_task_responsive() {
     use super::tests::{config, write};
@@ -1322,7 +1360,7 @@ async fn blocking_scoring_keeps_single_thread_timer_and_small_task_responsive() 
         assert!(!task.is_finished());
     }).await.unwrap();
     std::fs::remove_file(marker).unwrap();
-    assert_eq!(task.await.unwrap().unwrap().hits.len(), 1);
+    assert_eq!(task.await.unwrap().unwrap().0.hits.len(), 1);
 }
 
 #[cfg(test)]

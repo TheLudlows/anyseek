@@ -1190,6 +1190,45 @@ async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() 
 }
 
 #[tokio::test]
+async fn ordinary_query_handoff_rejects_a_hit_that_expired_after_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let service = open(&tmp.path().join("catalog")).await;
+    let app = router(service.clone());
+    stop_periodic_sweep(&service).await;
+    let sdk = local::LocalEngine::from_test_service(service.clone());
+    create_mixed_collection(&app).await;
+    let p = service.record("tenant", "window").await.unwrap();
+    let (clock, now) = anyseek::record::tests::test_clock(&p).await;
+    let expiry = now + 60_000;
+    write_mixed(&app, vec![mixed_row("expire", "expires", Some(expiry))]).await;
+    let request = json!({"query":"expires", "fields":["body"]});
+    let ready = namespace_response(&app, "POST", MIXED_QUERY, "tenant", Some(request.clone())).await;
+    assert_eq!(ready.status(), StatusCode::OK);
+    let sdk_result = sdk.query("tenant", "window", serde_json::from_value(request.clone()).unwrap()).await.unwrap();
+    assert_eq!(sdk_result.hits()[0].record.record_id, "expires");
+    let (prepared, data) = super::query_collection(
+        &service, "tenant".into(), "window".into(), serde_json::from_value(request.clone()).unwrap(), diagnostics::new_id(),
+    ).await.unwrap();
+    assert_eq!(prepared.unwrap().hits().len(), 1);
+
+    clock.set(expiry + 1);
+    assert!(sdk.get("tenant", "window", "expires").await.unwrap().is_none());
+    clock.set(expiry - 1_000);
+    assert!(matches!(data.deliver_after_publication(|| ()).await, Err(RecordError::Busy)));
+    let mut body = ready.into_body();
+    use http_body::Body as _;
+    let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+    assert!(matches!(frame, Some(Err(_))), "prepared HTTP data must not expose the expired hit");
+    assert!(std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.is_none());
+    let after = sdk.query("tenant", "window", serde_json::from_value(request).unwrap()).await.unwrap();
+    assert!(after.hits().is_empty());
+    assert_eq!(after.count_total(), Some(0));
+    assert_eq!(p.committed_progress().await.committed_seq, Some(1));
+    drop((body, p, sdk, app));
+    service.shutdown().wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn event_time_vector_stringset_work_counts_tail_and_sealed_tags() {
     let tmp = tempfile::tempdir().unwrap();
     let service = open(&tmp.path().join("catalog")).await;

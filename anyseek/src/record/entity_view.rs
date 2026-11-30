@@ -254,7 +254,8 @@ impl EntityFrameOutput {
 
     pub(crate) async fn pin(&self) -> Result<EntityFrameGuard<'_>, RecordError> {
         let owner = self.owner.upgrade().ok_or(RecordError::RecoveryRequired)?;
-        let inner = timeout_at(self.time.deadline, owner.lock_owned())
+        let deadline = self.time.deadline.ok_or_else(|| storage("entity delivery deadline is missing"))?;
+        let inner = timeout_at(deadline, owner.lock_owned())
             .await
             .map_err(|_| RecordError::Busy)?;
         Ok(EntityFrameGuard {
@@ -445,7 +446,7 @@ impl PreparedEntityPaths {
                         clock: inner.clock.clone(),
                         observed: inner.observed_time.clone(),
                         certified_floor: inner.state.time_watermark_ms,
-                        deadline: self.deadline,
+                        deadline: Some(self.deadline),
                         expires,
                         monotonic_expiry,
                     },

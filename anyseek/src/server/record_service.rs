@@ -2104,22 +2104,26 @@ async fn query_collection(
         let vector=request.query_vector.as_ref().map(|value|anyseek::vector::parse_external_embedding(value,&entry.config.index.inference)).transpose().map_err(bad)?;
         let query=RecordQuery{temporal:request.temporal.clone(),text:request.query_string.clone(),vector,mode,query_type:request.query_type(),offset:request.offset,length:request.length,result_type:request.result_type(),fields:request.field_filter,filters:request.facet_filter,sort:request.result_sort};
         let fields = stored_fields(&entry, &request.fields);
-        let result=p.query_output(query, Some(fields), Some(&request_id)).await?;
+        let (result, expiry) = p.query_with_delivery(query, Some(fields), Some(&request_id)).await?;
         let analysis = entry.config.analysis_contract()?;
         let progress = p.committed_progress().await;
         let diagnostics = diagnostics::QueryDiagnostics::new(request_id, diagnostic_mode, start.elapsed(), analysis.fingerprint, entry.config.embedding_space_id.as_deref(), progress);
         // Serialize directly from the admitted result. A serde_json::Value here
         // would duplicate every selected field before response encoding.
-        Ok::<_,Error>(QueryResponse {
+        Ok::<_,Error>((QueryResponse {
             original_query: request.query_string.clone(), query: request.query_string,
             time:start.elapsed().as_nanos(), offset:request.offset, length:request.length,
             count:result.hits.len(), count_total:request.count.then_some(result.count_total),
             query_terms:result.query_terms, hits:result.hits, visible_seq:result.visible_seq,
             evaluation_time_ms:result.evaluation_time_ms, statistics:result.statistics,
             diagnostics,
-        })
+        }, expiry))
     }).await?;
-    Ok((result, data))
+    match result {
+        Ok((response, Some(expiry))) => Ok((Ok(response), data.with_time_fence(expiry))),
+        Ok((response, None)) => Ok((Ok(response), data)),
+        Err(error) => Ok((Err(error), data)),
+    }
 }
 
 /// Results and index progress for a scoped record query.

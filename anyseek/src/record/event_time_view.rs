@@ -1397,7 +1397,7 @@ impl View {
             clock: self.clock.clone(),
             observed: self.observed_time.clone(),
             certified_floor: self.certified_floor,
-            deadline,
+            deadline: Some(deadline),
             expires,
             monotonic_expiry: expires.and_then(|expiry| {
                 self.observed_at

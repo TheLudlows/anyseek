@@ -289,28 +289,20 @@ mod tests {
         for (release_inner, fixed_view) in [(true, false), (false, false), (false, true)] {
             let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");
             let p=RecordPartition::create(&root,config()).await.unwrap();
-            let mut seed = write("seed", "seed", "seed", ExpectedVersion::Absent);
-            if !fixed_view {
-                // Exercise the legacy readback path while active TTL still
-                // needs the current partition guard.
-                let now = p.inner.lock().await.observe_time().unwrap();
-                seed.temporal = Some(crate::record::TemporalMetadata {
-                    expire_at_ms: Some(now + 60_000),
-                    ..Default::default()
-                });
-            }
-            p.write(seed).await.unwrap();
+            p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
             let native=p.inner.lock().await.index.test_index().read().await.segments[0].lexical.clone();
             native.join_visible().await.unwrap(); // Writer capacity already admitted.
             let pause=native.package_path().join(".test-visible-pause");std::fs::write(&pause,b"pause").unwrap();
             let receipt=p.write(write("suffix","a","alpha",ExpectedVersion::Absent)).await.unwrap();
             let gate=root.join(".test-query-candidates-pause");std::fs::write(&gate,b"pause").unwrap();
+            let (vector, mode) = if fixed_view { (None, crate::search::SearchMode::Lexical) }
+                else { crate::record::query::legacy_keyword_search() };
             let owner=p.clone();let query=tokio::spawn(async move {
                 owner.query_independent(crate::record::RecordQuery {
-                    text:"no_such_term".into(),vector:None,mode:crate::search::SearchMode::Lexical,
+                    text:"no_such_term".into(),vector,mode,
                     query_type:crate::search::QueryType::Intersection,offset:0,length:100,
                     result_type:crate::search::ResultType::TopkCount,fields:vec![],filters:vec![],sort:vec![],temporal:None,
-                },None,None).await
+                },None,None).await.map(|(result, _)| result)
             });
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 while !root.join(".test-query-candidates-pause-entered").exists(){tokio::time::sleep(std::time::Duration::from_millis(1)).await;}
