@@ -6,8 +6,7 @@ import {
   newIdentity,
   newOperationId,
 } from "./api.ts";
-import { sendIngest } from "./ingest.ts";
-import { beginWriteAttempt, finishWriteAttempt, clearPendingWrites, type PendingWrites } from "./pending-writes.ts";
+import { beginWriteAttempt, finishWriteAttempt, clearPendingWrites, type PendingWrites, type WriteOutcome } from "./pending-writes.ts";
 export type { PendingWrites } from "./pending-writes.ts";
 import type { Json } from "./types.ts";
 
@@ -89,27 +88,68 @@ export async function sendWrites(
 ) {
   if (pending.owner !== owner)
     throw new Error(t("保留的写入属于另一连接，请切回原租户处理。"));
-  if (pending.delivery === "ingest") return sendIngest(pending, key, progress);
-  for (let i = pending.completed; i < pending.requests.length; i++) {
-    const batch = [pending.requests[i]];
+  if (pending.embedding && pending.requests.some((request) => !request.embedded))
+    throw new Error(t("请先完成向量生成，再提交写入。"));
+  const remaining = pending.requests.filter((request) => request.outcome !== "committed");
+  const encoder = new TextEncoder();
+  for (let offset = 0; offset < remaining.length;) {
+    const batch: typeof remaining = [];
+    let bytes = '{"writes":[]}'.length;
+    while (offset < remaining.length && batch.length < 64) {
+      const request = remaining[offset];
+      const size = encoder.encode(request.body).length + Number(batch.length > 0);
+      if (bytes + size > 2 * 1024 * 1024) {
+        if (batch.length === 0)
+          throw new Error(t("单条写入超过 2 MiB，请处理保留请求后拆分导入。"));
+        break;
+      }
+      batch.push(request);
+      bytes += size;
+      offset++;
+    }
     const unknownBefore = beginWriteAttempt(pending, batch);
+    let results: WriteResult[];
     try {
-      const response = await api<{ results?: { code: string; status?: number; message?: string; receipt?: unknown }[] }>(
+      const response = await api<{ results?: WriteResult[] }>(
         key,
         collectionPath(pending.collection) + "/batch",
-        '{"writes":[' + pending.requests[i].body + "]}",
+        '{"writes":[' + batch.map((request) => request.body).join(",") + "]}",
       );
-      const result = response?.results?.length === 1 ? response.results[0] : undefined;
-      if (result?.code !== "applied" || !result.receipt)
-        throw new ApiError(result?.message || "Write was not confirmed", result?.status, result?.code);
+      if (!Array.isArray(response?.results) || response.results.length !== batch.length)
+        throw new Error(t("写入回执身份或格式不匹配，请保留原请求重试。"));
+      results = response.results;
+      for (const [index, row] of results.entries()) {
+        const { operation_id, record_id } = JSON.parse(batch[index].body);
+        if (typeof row?.code !== "string" || row.operation_id?.epoch !== operation_id.epoch
+          || row.operation_id?.nonce !== operation_id.nonce
+          || (row.code === "applied" ? row.receipt?.record_id !== record_id : row.receipt !== undefined))
+          throw new Error(t("写入回执身份或格式不匹配，请保留原请求重试。"));
+      }
     } catch (error) {
-      const outcome = error instanceof ApiError && ["rejected", "conflict"].includes(error.code)
-        ? "rejected" : error instanceof ApiError && ["busy", "not_attempted"].includes(error.code) ? "not_attempted" : "unknown";
-      finishWriteAttempt(pending, batch, unknownBefore, [outcome]);
+      const outcome = error instanceof ApiError ? failedOutcome(error.code) : "unknown";
+      finishWriteAttempt(pending, batch, unknownBefore, batch.map(() => outcome));
       throw error;
     }
-    finishWriteAttempt(pending, batch, unknownBefore, ["committed"]);
+    finishWriteAttempt(pending, batch, unknownBefore,
+      results.map((row) => row.code === "applied" ? "committed" : failedOutcome(row.code)));
     progress(pending.completed);
+    const failed = results.find((row) => row.code !== "applied");
+    if (failed)
+      throw new ApiError(failed.message || t("写入未全部确认，请重试保留的请求。"), failed.status, failed.code);
   }
   clearPendingWrites();
+}
+
+type WriteResult = {
+  code: string;
+  operation_id: ReturnType<typeof newOperationId>;
+  receipt?: { record_id: string };
+  message?: string;
+  status?: number;
+};
+
+function failedOutcome(code: string): WriteOutcome {
+  if (["rejected", "conflict", "operation_expired"].includes(code)) return "rejected";
+  if (["busy", "not_attempted"].includes(code)) return "not_attempted";
+  return "unknown";
 }

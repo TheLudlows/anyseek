@@ -93,10 +93,10 @@ def main():
                     (partition / f'.test-{lane}-consumer-pause').write_text('pause')
                 command = {'operation_id': operation_id(), 'record_id': 'accepted', 'expected': 'Absent',
                            'document': {'body': 'alpha'}}
-                payload = json.dumps({'records': [command]}).encode()
+                payload = json.dumps({'writes': [command]}).encode()
                 hold_keepalive()
                 with socket.create_connection(('127.0.0.1', port), timeout=5) as connection:
-                    connection.sendall((f'POST /api/v1/index/shutdown/ingest HTTP/1.1\r\nHost: localhost\r\n'
+                    connection.sendall((f'POST /api/v1/index/shutdown/batch HTTP/1.1\r\nHost: localhost\r\n'
                                         f'apikey: {key}\r\nX-AnySeek-Tenant: test\r\nContent-Type: application/json\r\n'
                                         f'Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n').encode() + payload)
                     until(lambda: pause.with_suffix('.started').exists(), 'write was not admitted')
@@ -122,7 +122,7 @@ def main():
                 start()
                 receipt = client.operation_status('shutdown', command['operation_id'])['receipt']
                 assert receipt['seq'] == 1, receipt
-                assert client.ingest('shutdown', [command])['results'][0]['receipt'] == receipt
+                assert client.batch('shutdown', {'writes': [command]})['results'][0]['receipt'] == receipt
                 assert client.query('shutdown', {'query': 'alpha'})['count_total'] == 1
                 hold_keepalive()
                 stop()

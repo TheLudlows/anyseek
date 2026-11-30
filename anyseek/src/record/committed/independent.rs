@@ -1,6 +1,5 @@
 //! Ordered independent writes. HTTP maps these decisions to rows.
 use super::*;
-use futures::FutureExt;
 
 /// One independent-write result, in input order.
 #[derive(Debug)]
@@ -15,12 +14,10 @@ pub enum IndependentItem {
 }
 
 impl RecordPartition {
-    /// Execute 1..100 independent writes with the bounded 64-command kernel.
-    /// Known-unattempted inputs may fall back to scalar execution on admission
-    /// pressure. Unknown inputs are never retried. One owner retains every
-    /// request and any caller resource context until completion, even if the caller leaves.
-    /// Incoming storage is transferred from the caller; additional planner
-    /// copies are charged separately before allocation.
+    /// Execute 1..100 independent writes through the partition's commit queue.
+    /// Known-unattempted inputs may retry in smaller windows after backpressure.
+    /// Unknown inputs are never retried. The owned request retains its resource
+    /// context and original inputs through every window after caller cancellation.
     pub async fn write_independent_batch(
         &self,
         requests: Vec<RecordWrite>,
@@ -51,19 +48,23 @@ fn stops_batch(error: &RecordError) -> bool {
 }
 
 async fn attempt(partition: &RecordPartition, requests: &[RecordWrite], delivery: IndexDelivery) -> Result<CommittedBatch, RecordError> {
-    // Keep the existing 64-input/4 MiB group admission before any attempt.
-    // A refused group may still contain individually admissible commands.
-    request_bytes(requests)?;
-    std::panic::AssertUnwindSafe(execute_owned(partition, requests, delivery))
-        .catch_unwind().await
-        .map_err(|_| RecordError::OutcomeUnknown("Record batch owner unwound".into()))
+    enqueue(partition.clone(), Cow::Borrowed(requests), delivery).await
 }
 
-async fn single(partition: &RecordPartition, request: &RecordWrite, delivery: IndexDelivery) -> Result<WriteReceipt, RecordError> {
+fn uncertain_publication(stop: &Option<RecordError>) -> bool {
+    matches!(stop, Some(RecordError::OutcomeUnknown(_) | RecordError::DurablePending(_)))
+}
+
+async fn single(
+    partition: &RecordPartition,
+    request: &RecordWrite,
+    delivery: IndexDelivery,
+) -> Result<Option<WriteReceipt>, RecordError> {
     let mut batch = attempt(partition, std::slice::from_ref(request), delivery).await?;
     match batch.results.pop() {
-        Some(CommittedItem::Committed(receipt)) => Ok(receipt),
+        Some(CommittedItem::Committed(receipt)) => Ok(Some(receipt)),
         Some(CommittedItem::Rejected(error)) => Err(error),
+        Some(CommittedItem::NotAttempted) if uncertain_publication(&batch.stop) => Ok(None),
         _ => Err(batch.stop.unwrap_or_else(|| storage("single write produced no decision"))),
     }
 }
@@ -86,6 +87,9 @@ async fn run(partition: &RecordPartition, requests: &[RecordWrite], delivery: In
             Err(error) => (chunk.iter().map(|_| CommittedItem::OutcomeUnknown).collect(), Some(error)),
         };
         let interrupted = stop.as_ref().is_some_and(stops_batch);
+        // An earlier request in the same publication can own the uncertain
+        // result. Preserve the queue's explicit not-attempted positions.
+        let uncertain = uncertain_publication(&stop);
         let regroup = matches!(stop, Some(RecordError::Busy));
         let mut stop_reported = false;
         let mut remaining = items.into_iter();
@@ -98,14 +102,23 @@ async fn run(partition: &RecordPartition, requests: &[RecordWrite], delivery: In
                     stop_reported = true;
                     Some(Err(stop.clone().unwrap_or_else(|| RecordError::OutcomeUnknown("batch execution exited".into()))))
                 }
-                CommittedItem::NotAttempted if interrupted && !stop_reported => {
+                CommittedItem::NotAttempted if interrupted && !stop_reported && !uncertain => {
                     stop_reported = true;
                     Some(Err(stop.clone().unwrap()))
                 }
                 CommittedItem::NotAttempted if stopped || interrupted => None,
                 // Busy is local to this input. Later deletions or smaller writes
                 // must still get their own admission decision.
-                CommittedItem::NotAttempted => Some(single(partition, &requests[offset], delivery).await),
+                CommittedItem::NotAttempted => {
+                    match single(partition, &requests[offset], delivery).await {
+                        Ok(Some(receipt)) => Some(Ok(receipt)),
+                        Ok(None) => {
+                            stopped = true;
+                            None
+                        }
+                        Err(error) => Some(Err(error)),
+                    }
+                }
             };
             let progressed = result.as_ref().is_some_and(Result::is_ok);
             rows.push(match result {
@@ -297,11 +310,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while p.admission.available_permits() == permits { tokio::task::yield_now().await; }
         }).await.unwrap();
-        assert_eq!(Arc::strong_count(&p.inner), 3, "caller and exactly one batch owner");
+        assert_eq!(p.committed_admitted(), 64);
         lifecycle.stop();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        assert_eq!(Arc::strong_count(&p.inner), 2);
+        assert_eq!(p.committed_admitted(), 64);
         assert!(tokio::time::timeout(Duration::from_millis(20), lifecycle.drained()).await.is_err());
         drop(writer);
         tokio::time::timeout(Duration::from_secs(30), lifecycle.drained()).await.unwrap();

@@ -29,7 +29,7 @@ The Catalog uses four tables in `metadata.sqlite` for collections, backup owners
 
 ## Writes and queries
 
-For a local collection with archiving disabled, `/batch`, `/ingest`, and group replacement share one success condition. Writes admit queryable tail capacity before persisting the WAL. They publish the commit position and its canonical records before returning a receipt. Full-text and vector consumers catch up independently. Batch writes and ingest confirm items individually, and group replacement publishes all members through one WAL decision. [Record contract](record-model.en.md#identity-versions-and-retries)
+For a local collection with archiving disabled, `/batch` and group replacement share one success condition. Writes admit queryable tail capacity before persisting the WAL. They publish the commit position and its canonical records before returning a receipt. Full-text and vector consumers catch up independently. Batch writes confirm items individually, and group replacement publishes all members through one WAL decision. [Record contract](record-model.en.md#identity-versions-and-retries)
 
 Ordinary writes reserve capacity for canonical values, containers, full-text publication workspace, and vector/metadata components before WAL. PreparedBatch binds to the actual writer/Inner lock identity. Planning retains only this batch's successful prefix and target records. Recovery and maintenance still validate fully. See the [ordinary-write commit anchor](record-model.en.md#commit-anchor-for-ordinary-writes) for the complete proof.
 

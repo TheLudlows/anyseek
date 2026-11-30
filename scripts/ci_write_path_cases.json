@@ -67,7 +67,7 @@
   "server::record_service::tests::service_data_fence_preserves_persistence_errors",
   "server::record_service::tests::service_query_and_point_headers_and_body_wait_for_publication",
   "server::record_service::tests::service_publication_waits_share_original_request_deadline",
-  "server::record_service::tests::shutdown_refuses_new_roots_but_finishes_admitted_ingest_and_consumers",
+  "server::record_service::tests::shutdown_refuses_new_roots_but_finishes_admitted_batch_and_consumers",
   "server::record_service::tests::shutdown_keeps_cancelled_owned_write_and_allows_wait_retry",
   "server::record_service::tests::shutdown_failed_owner_keeps_root_until_process_exit",
   "server::record_service::tests::shutdown_waits_for_transport_owners_and_reuses_completion",

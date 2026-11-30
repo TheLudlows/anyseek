@@ -997,56 +997,7 @@ async fn info(
     protected_data(value.map_err(Into::into), Some(data))
 }
 // Committed non-atomic ingestion; derived indexes are asynchronous.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IngestRequest { records: Vec<RecordWrite> }
-async fn ingest(State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes) -> Result<Response, Error> {
-    let value: Value = parse(&bytes)?;
-    if !value.get("records").and_then(Value::as_array).is_some_and(|records| records.iter().all(|record|
-        record.as_object().is_some_and(|r| r.contains_key("document") || r.get("vector_patch").is_some_and(Value::is_object)))) {
-        return Err(bad("each ingest record requires explicit document or vector_patch"));
-    }
-    let request: IngestRequest = serde_json::from_value(value).map_err(bad)?;
-    let key = s.authenticate(&headers).await?;
-    let gate = s.write_gate.clone().read_owned().await;
-    let partition = s.record(&key, &id).await?;
-    let operations: Vec<_> = request.records.iter().map(|r| r.operation_id.clone()).collect();
-    #[cfg(feature = "fault-injection")]
-    let pause_collection = id.clone();
-    let result = s.catalog.authorized_generation(key, id, partition.generation, move |_| async move {
-        let _gate = gate;
-        #[cfg(feature = "fault-injection")]
-        pause_authorized_for_test(&pause_collection).await?;
-        partition.commit_writes(request.records).await
-    }).await?;
-    use anyseek::record::{CommittedBatch, CommittedItem};
-    let batch = match result {
-        Ok(batch) => batch,
-        Err(error @ (RecordError::Rejected(_) | RecordError::Conflict(_) | RecordError::OperationExpired)) => return protected(Err::<Value,_>(error.into())),
-        Err(error) => {
-            let unknown = matches!(error, RecordError::OutcomeUnknown(_));
-            CommittedBatch { results: operations.iter().map(|_| if unknown {CommittedItem::OutcomeUnknown} else {CommittedItem::NotAttempted}).collect(), stop: Some(error) }
-        }
-    };
-    let stop = batch.stop.map(Error::from);
-    let status = stop.as_ref().map_or(StatusCode::OK, |e| e.0);
-    let rows: Vec<_> = operations.into_iter().zip(batch.results).map(|(operation_id, item)| {
-        let mut row = json!({"operation_id":operation_id,"expires_at":operation_id.expires_at_unix_seconds()});
-        match item {
-            CommittedItem::Committed(receipt) => { row["code"]=json!("committed"); row["receipt"]=json!(receipt); }
-            CommittedItem::Rejected(error) => { let error=Error::from(error); row["code"]=json!("rejected"); row["error"]=json!({"code":error.1,"message":error.2}); }
-            CommittedItem::OutcomeUnknown => row["code"]=json!("outcome_unknown"),
-            CommittedItem::NotAttempted => row["code"]=json!("not_attempted"),
-        }
-        row
-    }).collect();
-    let body=json!({"atomic":false,"searchability":"asynchronous","results":rows,
-        "error":stop.map(|error|json!({"code":error.1,"message":error.2}))});
-    let mut response = response(body)?;
-    *response.status_mut() = status;
-    Ok(response)
-}
-async fn ingest_progress(State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Response, Error> {
+async fn index_progress(State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Response, Error> {
     let key = s.authenticate(&headers).await?;
     let partition = s.record(&key, &id).await?;
     let data = DataOutputPermit::residency_only(partition.residency.clone());
@@ -2365,7 +2316,7 @@ pub fn router(service: Arc<Service>) -> Router {
             get(info).patch(checkpoint).delete(delete_collection),
         )
         .route("/api/v1/index/{id}/doc/{record_id}", get(read))
-        .route("/api/v1/index/{id}/ingest", get(ingest_progress).post(ingest))
+        .route("/api/v1/index/{id}/ingest", get(index_progress))
         .route("/api/v1/index/{id}/query", post(query))
         .route(EVENT_TIME_QUERY_PATH, post(event_time_query))
         .route(EVENT_TIME_CHECKPOINT_PATH, post(event_time_checkpoint))
@@ -2479,7 +2430,7 @@ mod tests {
         (service,path,headers)
     }
     #[tokio::test]
-    async fn shutdown_refuses_new_roots_but_finishes_admitted_ingest_and_consumers() {
+    async fn shutdown_refuses_new_roots_but_finishes_admitted_batch_and_consumers() {
         use tower::ServiceExt;
         let (service, path, headers) = setup().await;
         let app = router(service.clone());
@@ -2490,7 +2441,7 @@ mod tests {
             std::fs::write(partition_path.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
         }
         let operation = OperationId::new("shutdown-admitted".into());
-        let write = json!({"records":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha"}}]});
+        let write = json!({"writes":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha"}}]});
         let (started, admitted) = tokio::sync::oneshot::channel();
         let (release, blocked) = tokio::sync::oneshot::channel();
         let body = Body::from_stream(futures::stream::once(async move {
@@ -2498,14 +2449,14 @@ mod tests {
             blocked.await.unwrap();
             Ok::<_,std::io::Error>(Bytes::from(serde_json::to_vec(&write).unwrap()))
         }));
-        let request = axum::http::Request::builder().method("POST").uri("/api/v1/index/c/ingest")
+        let request = axum::http::Request::builder().method("POST").uri("/api/v1/index/c/batch")
             .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(body).unwrap();
         let caller = tokio::spawn(app.clone().oneshot(request));
         admitted.await.unwrap(); // Authenticated root accepted, no command enqueued yet.
         service.stop_accepting();
         let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let observed = read.clone();
-        let denied = axum::http::Request::builder().method("POST").uri("/api/v1/index/c/ingest")
+        let denied = axum::http::Request::builder().method("POST").uri("/api/v1/index/c/batch")
             .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant")
             .body(Body::from_stream(futures::stream::once(async move {
                 observed.store(true,std::sync::atomic::Ordering::Release);
@@ -2525,7 +2476,7 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(20),shutdown.wait()).await.is_err());
         assert!(Service::open_http(&path,std::num::NonZeroUsize::new(200).unwrap(), "anyseek-unit-test-secret").await.is_err());
         let body:Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap()).unwrap();
-        assert_eq!(body["results"][0]["code"],"committed");
+        assert_eq!(body["results"][0]["code"],"applied");
         #[cfg(feature="fault-injection")]
         {
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
@@ -2556,11 +2507,11 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = tokio::sync::oneshot::channel();
         let operation = OperationId::new("shutdown-cancelled".into());
-        let body = serde_json::to_vec(&json!({"records":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha"}}]})).unwrap();
+        let body = serde_json::to_vec(&json!({"writes":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha"}}]})).unwrap();
         let caller = tokio::spawn(activity.run(owned(async move {
             started.send(()).unwrap();
             blocked.await.unwrap();
-            ingest(State(owner),headers,Path("c".into()),body.into()).await
+            batch(State(owner),headers,Path("c".into()),body.into()).await
         })));
         ready.await.unwrap();
         caller.abort(); let _ = caller.await;
@@ -2845,7 +2796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_http_replaces_replays_clears_and_preserves_independent_routes() {
+    async fn group_http_replaces_replays_clears_and_preserves_independent_writes() {
         let (service,path,headers)=setup().await;
         let app=router(service.clone());let key=headers["apikey"].to_str().unwrap();
         let id="guide / 章节";
@@ -2873,25 +2824,22 @@ mod tests {
         drop(sdk);
         let (status,current)=tenant_api(&app,"GET",uri,key,None).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(current,json!({"group_id":id,"group_version":2}));
-        for (route,array) in [("batch","writes"),("ingest","records")] {
-            let write=json!({"operation_id":OperationId::new(format!("owned-{route}")),"record_id":"a","expected":"Any","document":{"body":"must not replace member"}});
-            let (_,result)=tenant_api(&app,"POST",&format!("/api/v1/index/c/{route}"),key,Some(json!({array:[write]}))).await;
-            let item=&result["results"][0];
-            assert!(item.get("receipt").is_none());
-            assert_eq!(if route=="batch" {&item["code"]} else {&item["error"]["code"]},"conflict");
-        }
+        let write=json!({"operation_id":OperationId::new("owned".into()),"record_id":"a","expected":"Any","document":{"body":"must not replace member"}});
+        let (status,result)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[write]}))).await;
+        assert_eq!(status,StatusCode::OK);
+        let item=&result["results"][0];
+        assert!(item.get("receipt").is_none());
+        assert_eq!(item["code"],"conflict");
         let (status,clear)=tenant_api(&app,"POST","/api/v1/index/c/group/replace",key,Some(request("group-clear",2,&[]))).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(clear["receipt"]["record_count"],0);
         assert_eq!(tenant_api(&app,"GET",uri,key,None).await.1["group_version"],3);
         assert_eq!(partition.statistics().await.unwrap().retained_operations,3);
-        for (route,array) in [("batch","writes"),("ingest","records")] {
-            let value=json!({array:[{"operation_id":OperationId::new(route.into()),"record_id":route,"expected":"Absent","document":{"body":"alpha"}}]});
-            let (status,result)=tenant_api(&app,"POST",&format!("/api/v1/index/c/{route}"),key,Some(value)).await;
-            assert_eq!(status,StatusCode::OK);assert_eq!(result["atomic"],false);
-            let item=&result["results"][0];
-            assert_eq!(item["code"],if route=="batch" {"applied"}else{"committed"},"{result}");
-            assert_eq!(item["receipt"]["record_id"],route);
-        }
+        let value=json!({"writes":[{"operation_id":OperationId::new("standalone".into()),"record_id":"standalone","expected":"Absent","document":{"body":"alpha"}}]});
+        let (status,result)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(value)).await;
+        assert_eq!(status,StatusCode::OK);assert_eq!(result["atomic"],false);
+        let item=&result["results"][0];
+        assert_eq!(item["code"],"applied","{result}");
+        assert_eq!(item["receipt"]["record_id"],"standalone");
         drop(partition);drop(app);service.shutdown().wait().await.unwrap();std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
@@ -2962,34 +2910,28 @@ mod tests {
         drop(partition);drop(app);service.shutdown().wait().await.unwrap();std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
-    async fn committed_ingest_engine_boundary_keeps_plain_metadata() {
+    async fn batch_engine_boundary_keeps_plain_metadata() {
         let (service,path,headers)=setup().await;
         let app=router(service.clone());let key=headers["apikey"].to_str().unwrap();
         let partition=service.record("tenant","c").await.unwrap();
         #[cfg(feature="fault-injection")]
         let consumer_root=path.join(service.catalog.collection_entry("tenant","c").await.unwrap().directory());
-        let mut replay_request:Option<RecordWrite>=None;
-        for (route,array,id) in [("batch","writes","a"),("ingest","records","b")] {
-            #[cfg(feature="fault-injection")]
-            if route=="ingest" {
-                for lane in ["lexical","vector"] {
-                    std::fs::write(consumer_root.join(format!(".test-{lane}-consumer-pause")),b"pause").unwrap();
-                }
-            }
-            let write=json!({"operation_id":OperationId::new(format!("plain-{id}")),"record_id":id,"expected":"Absent",
-                "document":{"body":"alpha","document_id":"upstream","chunk_index":3,"source_id":"s","source_version":7,"system":{"kind":"source"}}});
-            if route=="ingest" {replay_request=Some(serde_json::from_value(write.clone()).unwrap());}
-            let mut value=json!({});value[array]=json!([write]);
-            let (status,_)=tenant_api(&app,"POST",&format!("/api/v1/index/c/{route}"),key,Some(value)).await;
-            assert_eq!(status,StatusCode::OK);
-            for system in [Value::Null,json!({"kind":"source"}),json!({"kind":"derived","evidence_refs":[]})] {
-                let rejected=json!({"operation_id":OperationId::new(format!("business-{route}")),"record_id":"rejected","expected":"Absent","document":{"body":"not committed"},"system":system});
-                let mut value=json!({});value[array]=json!([rejected]);
-                let (status,_)=tenant_api(&app,"POST",&format!("/api/v1/index/c/{route}"),key,Some(value)).await;
-                assert_eq!(status,StatusCode::BAD_REQUEST);
-            }
+        #[cfg(feature="fault-injection")]
+        for lane in ["lexical","vector"] {
+            std::fs::write(consumer_root.join(format!(".test-{lane}-consumer-pause")),b"pause").unwrap();
         }
-        assert_eq!(partition.committed_progress().await.committed_seq,Some(2));
+        let write=json!({"operation_id":OperationId::new("plain-metadata".into()),"record_id":"a","expected":"Absent",
+            "document":{"body":"alpha","document_id":"upstream","chunk_index":3,"source_id":"s","source_version":7,"system":{"kind":"source"}}});
+        let replay_request: RecordWrite = serde_json::from_value(write.clone()).unwrap();
+        let (status,result)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[write]}))).await;
+        assert_eq!(status,StatusCode::OK);
+        assert_eq!(result["results"][0]["code"],"applied");
+        for system in [Value::Null,json!({"kind":"source"}),json!({"kind":"derived","evidence_refs":[]})] {
+            let rejected=json!({"operation_id":OperationId::new("business-metadata".into()),"record_id":"rejected","expected":"Absent","document":{"body":"not committed"},"system":system});
+            let (status,_)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[rejected]}))).await;
+            assert_eq!(status,StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(partition.committed_progress().await.committed_seq,Some(1));
         let original=partition.get("a").await.unwrap().unwrap();
         assert_eq!(original.document.unwrap()["source_version"],7);
         let schema=openapi_document();
@@ -3007,12 +2949,10 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }).await.expect("both owned consumers entered the pause");
-        // Ingest acknowledges durability, not consumer completion. Replay the
-        // identical request synchronously to join both publication consumers;
-        // no new operation or checkpoint is needed.
-        let owner=partition.clone();let request=replay_request.unwrap();
+        // The low-level synchronous replay joins both publication consumers.
+        let owner=partition.clone();
         #[allow(unused_mut)]
-        let mut replay=tokio::spawn(async move {owner.write(request).await});
+        let mut replay=tokio::spawn(async move {owner.write(replay_request).await});
         #[cfg(feature="fault-injection")]
         {
             let blocked=tokio::time::timeout(std::time::Duration::from_millis(50),&mut replay).await.is_err();
@@ -3020,8 +2960,8 @@ mod tests {
             assert!(blocked,"synchronous replay must join the paused consumers");
         }
         let receipt=tokio::time::timeout(std::time::Duration::from_secs(10),replay).await.unwrap().unwrap().unwrap();
-        assert_eq!((receipt.seq,receipt.version),(2,1));
-        assert_eq!(partition.committed_progress().await.committed_seq,Some(2));
+        assert_eq!((receipt.seq,receipt.version),(1,1));
+        assert_eq!(partition.committed_progress().await.committed_seq,Some(1));
         // Publication can precede private materialization and native writer exit.
         // Drain all service owners before removing their directory.
         drop(partition);drop(app);
@@ -3161,9 +3101,7 @@ mod tests {
         let original=json!({"operation_id":OperationId::new("ordinary".into()),"record_id":"r","expected":"Absent","document":{"body":"alpha"}});
         assert_eq!(tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[original]}))).await.0,StatusCode::OK);
         let removed=json!({"operation_id":OperationId::new("removed".into()),"record_id":"r","expected":{"Match":1},"document":null,"generation":{"action":"abort","generation_id":"g"}});
-        for (endpoint,body) in [("batch",json!({"writes":[removed.clone()]})),("ingest",json!({"records":[removed]}))] {
-            assert_eq!(tenant_api(&app,"POST",&format!("/api/v1/index/c/{endpoint}"),key,Some(body)).await.0,StatusCode::BAD_REQUEST);
-        }
+        assert_eq!(tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[removed]}))).await.0,StatusCode::BAD_REQUEST);
         let response=app.clone().oneshot(axum::http::Request::builder().uri("/api/v1/index/c/doc/r/generation").header("apikey",key).header(TENANT_HEADER,"tenant").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::NOT_FOUND);drop(response);
         let partition=service.record("tenant","c").await.unwrap();
@@ -3242,25 +3180,25 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
-    async fn committed_ingest_http_receipts_rejections_and_lookup() {
+    async fn batch_http_receipts_rejections_and_lookup() {
         use tower::ServiceExt;
         let (service,path,headers)=setup().await; let app=router(service.clone());
         let operation=OperationId::new("committed-http".into());
-        let body=json!({"records":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha async"}}]});
-        let make=|value:&Value| axum::http::Request::builder().method("POST").uri("/api/v1/index/c/ingest")
+        let body=json!({"writes":[{"operation_id":operation,"record_id":"r","expected":"Absent","document":{"body":"alpha async"}}]});
+        let make=|value:&Value| axum::http::Request::builder().method("POST").uri("/api/v1/index/c/batch")
             .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").header("content-type","application/json").body(Body::from(serde_json::to_vec(value).unwrap())).unwrap();
         let response=app.clone().oneshot(make(&body)).await.unwrap(); assert_eq!(response.status(),StatusCode::OK);
         let value:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap()).unwrap();
-        assert_eq!(value["results"][0]["code"],"committed"); assert_eq!(value["results"][0]["receipt"]["seq"],1);
-        let mut changed=body.clone(); changed["records"][0]["document"]["body"]=json!("other");
+        assert_eq!(value["results"][0]["code"],"applied"); assert_eq!(value["results"][0]["receipt"]["seq"],1);
+        let mut changed=body.clone(); changed["writes"][0]["document"]["body"]=json!("other");
         let conflict=app.clone().oneshot(make(&changed)).await.unwrap(); assert_eq!(conflict.status(),StatusCode::OK);
         let rejected:Value=serde_json::from_slice(&axum::body::to_bytes(conflict.into_body(),MAX_RESPONSE).await.unwrap()).unwrap();
-        assert_eq!(rejected["results"][0]["error"]["code"],"conflict");
-        let mut missing=body.clone(); missing["records"][0].as_object_mut().unwrap().remove("document");
+        assert_eq!(rejected["results"][0]["code"],"conflict");
+        let mut missing=body.clone(); missing["writes"][0].as_object_mut().unwrap().remove("document");
         let rejected=app.clone().oneshot(make(&missing)).await.unwrap(); assert_eq!(rejected.status(),StatusCode::BAD_REQUEST); drop(rejected);
         let partition=service.record("tenant","c").await.unwrap();
         // A synchronous exact replay joins the asynchronous consumers without creating another durable log.
-        partition.write(serde_json::from_value(body["records"][0].clone()).unwrap()).await.unwrap();
+        partition.write(serde_json::from_value(body["writes"][0].clone()).unwrap()).await.unwrap();
         drop(partition);
         let (code, info) = tenant_api(&app,"GET","/api/v1/index/c",headers["apikey"].to_str().unwrap(),None).await;
         assert_eq!(code,StatusCode::OK);
@@ -3269,6 +3207,12 @@ mod tests {
         let old_uri=format!("/api/v1/index/c/ingest/operation/{}/{}",operation.epoch,operation.nonce);
         let response=app.clone().oneshot(axum::http::Request::builder().uri(old_uri).header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(),StatusCode::NOT_FOUND);drop(response);
+        let retired = axum::http::Request::builder().method("POST").uri("/api/v1/index/c/ingest")
+            .header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant")
+            .body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(retired).await.unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        drop(response);
         let uri=format!("/api/v1/index/c/operation/{}/{}",operation.epoch,operation.nonce);
         let response=app.oneshot(axum::http::Request::builder().uri(uri).header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(Body::empty()).unwrap()).await.unwrap(); assert_eq!(response.status(),StatusCode::OK);
         let status:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap()).unwrap(); assert_eq!(status["receipt"]["record_id"],"r");
@@ -3958,8 +3902,6 @@ fn openapi_document() -> Value {
             Some(json!({"$ref":"#/components/schemas/EntityPathRequest"}))),
         (entity::CHECKPOINT_PATH, "post", "Service administration: build a bounded local entity checkpoint. Omit the tenant header and name the tenant in the body.",
             Some(json!({"$ref":"#/components/schemas/EntityCheckpointRequest"}))),
-        ("/api/v1/index/{id}/ingest", "post", "Commit 1..64 independent commands; continue after business rejection; indexes asynchronous",
-            Some(json!({"type":"object","additionalProperties":false,"required":["records"],"properties":{"records":{"type":"array","minItems":1,"maxItems":64,"items":{"$ref":"#/components/schemas/RecordWrite"}}}}))),
         ("/api/v1/index/{id}/ingest", "get", "Record committed_seq and asynchronous lexical_seq/vector_seq", None),
         ("/api/v1/index/{id}/group/replace","post","Replace a complete Record group atomically; retry the same operation identity and payload",Some(json!({"$ref":"#/components/schemas/GroupReplace"}))),
         ("/api/v1/index/{id}/group","get","Current group version, including an empty group's tombstone; not an operation outcome lookup",None),
@@ -3986,9 +3928,9 @@ fn openapi_document() -> Value {
         (
             "/api/v1/index/{id}/batch",
             "post",
-            "Synchronous create, conditional replacement, deletion or vector patch; 1..100 independent writes; inspect applied receipts and item errors even on HTTP 200; no atomicity",
+            "Submit 1..100 independent creates, conditional replacements, deletions, or vector patches. Inspect each item for its receipt or error.",
             Some(
-                json!({"type":"object","required":["writes"],"properties":{"writes":{"type":"array","minItems":1,"maxItems":100,"items":{"$ref":"#/components/schemas/RecordWrite"}}}}),
+                json!({"type":"object","additionalProperties":false,"required":["writes"],"properties":{"writes":{"type":"array","minItems":1,"maxItems":100,"items":{"$ref":"#/components/schemas/RecordWrite"}}}}),
             ),
         ),
         (
@@ -4055,29 +3997,22 @@ fn openapi_document() -> Value {
         ),
     ] {
         let mut operation = json!({"summary":summary,"responses":{"200":{"description":"Success; JSON response"},"default":{"description":"JSON code/message error; 409 conflict, 410 expired, 429 busy (admission before operation lookup; earlier attempts remain unresolved), 503 durable_pending/outcome_unknown/recovery_required"}}});
-        if path.ends_with("/ingest") && method == "post" {
+        if path.ends_with("/batch") && method == "post" {
             let item = json!({"type":"object","required":["operation_id","code"],
-                "oneOf":[{"properties":{"code":{"const":"committed"}},"required":["receipt"]},
-                    {"properties":{"code":{"const":"rejected"}},"required":["error"],"not":{"required":["receipt"]}},
-                    {"properties":{"code":{"enum":["outcome_unknown","not_attempted"]}},"not":{"required":["receipt"]}}],"properties":{
-                "operation_id":{"$ref":"#/components/schemas/OperationId"},
-                "code":{"enum":["committed","rejected","outcome_unknown","not_attempted"]},
-                "receipt":{"type":"object","required":["seq","version","record_id"],"properties":{
-                    "seq":{"type":"integer","minimum":0},"version":{"type":"integer","minimum":0},"record_id":{"type":"string"}},
-                    "description":"Present only for committed items: durable Record WriteReceipt"},
-                "error":{"type":"object","description":"Definite business rejection code and message"}}});
-            let schema=json!({"type":"object","required":["atomic","searchability","results","error"],"properties":{
-                "atomic":{"const":false},"searchability":{"const":"asynchronous"},"results":{"type":"array","items":item},
-                "error":{"type":["object","null"]}}});
-            for (code,description) in [("200","All items have definite results; only receipt-bearing items succeeded"),
-                ("429","Backpressure: preserve committed results; remaining inputs not_attempted this invocation"),
-                ("503","Interrupted: preserve receipts; outcome_unknown may have committed; not_attempted did not enter publication this invocation")] {
-                let response_schema = if code == "200" { schema.clone() } else {
-                    json!({"oneOf":[schema,{"type":"object","required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"}},
-                        "description":"Request-level admission or authorization/storage failure before an item result envelope is available"}]})
-                };
-                operation["responses"][code]=json!({"description":description,"content":{"application/json":{"schema":response_schema}}});
-            }
+                "oneOf":[{"properties":{"code":{"const":"applied"}},"required":["receipt","expires_at"]},
+                    {"properties":{"code":{"not":{"const":"applied"}}},"not":{"required":["receipt"]}}],
+                "properties":{
+                    "operation_id":{"$ref":"#/components/schemas/OperationId"},
+                    "code":{"type":"string","description":"applied, a typed error such as conflict/busy/outcome_unknown/durable_pending, or not_attempted"},
+                    "receipt":{"type":"object","required":["seq","version","record_id"],"properties":{
+                        "seq":{"type":"integer","minimum":1},"version":{"type":"integer","minimum":1},"record_id":{"type":"string"}}},
+                    "expires_at":{"type":"integer","minimum":0},
+                    "message":{"type":"string"},"status":{"type":"integer"}
+                }});
+            operation["responses"]["200"] = json!({"description":"Ordered item decisions including failures and unattempted items. An applied receipt confirms a durable, queryable write.",
+                "content":{"application/json":{"schema":{"type":"object","required":["atomic","results"],"properties":{
+                    "atomic":{"const":false},"results":{"type":"array","items":item}
+                }}}}});
         }
         if path.ends_with("/ingest") && method == "get" {
             operation["responses"]["200"]=json!({"description":"All sequence fields use Record sequence space; null committed_seq requires recovery",
@@ -4201,17 +4136,16 @@ fn identity_schemas_and_external_sync_routes_are_strict() {
 
 #[cfg(test)]
 #[test]
-fn committed_ingest_schema_has_receipts_and_interrupted_envelopes() {
-    let doc=openapi_document();
-    let post=&doc["paths"]["/api/v1/index/{id}/ingest"]["post"]["responses"];
-    assert!(post.get("202").is_none());
-    for code in ["200","429","503"] {
-        let schema=&post[code]["content"]["application/json"]["schema"];
-        let envelope=if code=="200" {schema} else {&schema["oneOf"][0]};
-        let item=&envelope["properties"]["results"]["items"];
-        assert_eq!(item["oneOf"][0]["required"],json!(["receipt"]));
-        assert_eq!(item["properties"]["code"]["enum"],json!(["committed","rejected","outcome_unknown","not_attempted"]));
-    }
+fn batch_schema_has_item_receipts_and_ingest_is_progress_only() {
+    let doc = openapi_document();
+    let paths = &doc["paths"];
+    let post = &paths["/api/v1/index/{id}/batch"]["post"];
+    let item = &post["responses"]["200"]["content"]["application/json"]["schema"]["properties"]["results"]["items"];
+    assert_eq!(item["oneOf"][0]["properties"]["code"]["const"], "applied");
+    assert_eq!(item["oneOf"][0]["required"], json!(["receipt", "expires_at"]));
+    let progress = &paths["/api/v1/index/{id}/ingest"];
+    assert!(progress.get("get").is_some());
+    assert!(progress.get("post").is_none());
 }
 
 #[cfg(test)]

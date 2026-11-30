@@ -60,7 +60,7 @@ Test variables use the `ANYSEEK_` prefix, such as `ANYSEEK_TEST_ROOT`. The norma
 
 ## Cache-free S3 and contract acceptance
 
-A common entry point reuses existing tests. `semantic` isolates base, temporal, history, and ingest into four service roots. `--faults` adds indexer and authorization. Each restart removes `collections/*/*/*` and `*.object-cache` caches and retains the SQLite coordination metadata and owner lock. `storage` covers checkpoint, GC, joint backups, and interrupted restores. `contract` runs explicitly ignored immutable-object contract tests. `all` runs all three in sequence.
+A common entry point reuses existing tests. `semantic` isolates base, temporal, history, and batch into four service roots. `--faults` adds indexer and authorization. Each restart removes `collections/*/*/*` and `*.object-cache` caches and retains the SQLite coordination metadata and owner lock. `storage` covers checkpoint, GC, joint backups, and interrupted restores. `contract` runs explicitly ignored immutable-object contract tests. `all` runs all three in sequence.
 
 ```sh
 cargo build -p anyseek --features fault-injection

@@ -462,19 +462,19 @@ async fn assert_four_channel_selected_cut(lagging: bool, vector: Value) {
         std::fs::write(&vector_gate, b"pause").unwrap();
     }
 
-    let ingest = |operation_id: &str, expected: Value, body: &str| {
+    let write = |operation_id: &str, expected: Value, body: &str| {
         let mut doc = document("tail", body);
         doc["vector"] = json!([1,0]);
         doc["entity_ids"] = json!(["app:B"]);
-        json!({"records":[{
+        json!({"writes":[{
             "operation_id":OperationId::new(operation_id.into()),"record_id":"tail",
             "expected":expected,"document":doc,"temporal":{"event_time_ms":25}
         }]})
     };
     let call = |payload| namespace_api(
-        &app, "POST", "/api/v1/index/graph/ingest", TENANT, Some(payload),
+        &app, "POST", "/api/v1/index/graph/batch", TENANT, Some(payload),
     );
-    let (status, receipt) = call(ingest("four-tail-v1", json!("Absent"), "compressor old")).await;
+    let (status, receipt) = call(write("four-tail-v1", json!("Absent"), "compressor old")).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 1);
     let record = service.record(TENANT, "graph").await.unwrap();
@@ -492,7 +492,7 @@ async fn assert_four_channel_selected_cut(lagging: bool, vector: Value) {
 
     let pending = http(&app, TENANT, request()).await;
     assert_eq!(pending.status(), StatusCode::OK);
-    let (status, receipt) = call(ingest("four-tail-v2", json!({"Match":1}), "compressor new")).await;
+    let (status, receipt) = call(write("four-tail-v2", json!({"Match":1}), "compressor new")).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(receipt["results"][0]["receipt"]["seq"], indexed + 2);
     let (status, pinned) = decode(pending).await;

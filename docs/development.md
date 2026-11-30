@@ -60,7 +60,7 @@ python3 scripts/release_panic_smoke.py --probe target/release/examples/runtime_p
 
 ## S3 无缓存与合同验收
 
-统一入口复用现有测试。`semantic` 分为 base、temporal、history、ingest 四个隔离服务根；`--faults` 另加 indexer、authorization。每次重启删除 `collections/*/*/*` 与 `*.object-cache` 缓存目录，保留 SQLite 协调元数据和 owner 锁。`storage` 覆盖 checkpoint、GC、共同备份与恢复中断；`contract` 运行显式 ignored 的不可变对象合同；`all` 顺序运行三类。
+统一入口复用现有测试。`semantic` 分为 base、temporal、history、batch 四个隔离服务根；`--faults` 另加 indexer、authorization。每次重启删除 `collections/*/*/*` 与 `*.object-cache` 缓存目录，保留 SQLite 协调元数据和 owner 锁。`storage` 覆盖 checkpoint、GC、共同备份与恢复中断；`contract` 运行显式 ignored 的不可变对象合同；`all` 顺序运行三类。
 
 ```sh
 cargo build -p anyseek --features fault-injection

@@ -36,7 +36,7 @@ function modelResponse(count: number) {
 }
 function receipts(requests: any[], codes: string[]) {
   return new Response(JSON.stringify({ results: requests.map((r, i) => ({ operation_id: r.operation_id, code: codes[i],
-    ...(codes[i] === "committed" ? { receipt: { record_id: r.record_id, seq: i + 1 } } : {}) })) }));
+    ...(codes[i] === "applied" ? { receipt: { record_id: r.record_id, seq: i + 1 } } : {}) })) }));
 }
 
 test("config is local, secrets stay in memory or opted-in session and never cross connection/endpoint scopes", () => {
@@ -161,39 +161,38 @@ test("embedding interruption resumes saved batches, preserves i64 and operation 
   assert.deepEqual(JSON.parse(pending.requests[17].body).document.vector, [8, 9]);
 });
 
-test("ingest accounts for partial receipts on error status, resends only unresolved originals and never sends model configuration", async () => {
+test("batch accounts for partial receipts in an interrupted result, resends only unresolved originals and never sends model configuration", async () => {
   let pending = prepareEmbeddedWrites('[{"body":"a","vector":[1,0]},{"body":"b","vector":[1,0]},{"body":"c","vector":[1,0]}]', "owner", collection, config);
   const original = pending.requests.map((r) => r.body);
   globalThis.fetch = async (url, options) => {
-    assert.equal(url, "/api/v1/index/docs/ingest");
+    assert.equal(url, "/api/v1/index/docs/batch");
     assert.equal(new Headers(options?.headers).has("apikey"), false);
     assert.equal(new Headers(options?.headers).get("X-AnySeek-Tenant"), "workspace_demo");
     const body = String(options?.body);
     assert.ok(!body.includes(config.endpoint)); assert.ok(!body.includes(config.model));
-    const value = await receipts(JSON.parse(body).records, ["committed", "outcome_unknown", "not_attempted"]).text();
-    return new Response(value, { status: 503 });
+    return receipts(JSON.parse(body).writes, ["applied", "outcome_unknown", "not_attempted"]);
   };
   await assert.rejects(sendWrites(pending, "workspace_demo", "owner"));
   pending = storage.get<PendingWrites>("pendingWrites")!;
   assert.equal(pending.completed, 1); assert.equal(pending.unresolved, true);
-  globalThis.fetch = async (_url, options) => receipts(JSON.parse(String(options?.body)).records, ["rejected", "not_attempted"]);
+  globalThis.fetch = async (_url, options) => receipts(JSON.parse(String(options?.body)).writes, ["rejected", "not_attempted"]);
   await assert.rejects(sendWrites(pending, "workspace_demo", "owner"));
-  assert.equal(pending.requests[1].outcome, "unknown"); assert.equal(pending.rejected, false);
+  assert.equal(pending.requests[1].outcome, "unknown");
   globalThis.fetch = async (_url, options) => {
-    assert.equal(options?.body, '{"records":[' + original.slice(1).join(",") + "]}");
-    return receipts(JSON.parse(String(options?.body)).records, ["committed", "committed"]);
+    assert.equal(options?.body, '{"writes":[' + original.slice(1).join(",") + "]}");
+    return receipts(JSON.parse(String(options?.body)).writes, ["applied", "applied"]);
   };
   await sendWrites(pending, "workspace_demo", "owner");
   assert.equal(pending.completed, 3); assert.equal(storage.get("pendingWrites"), null);
 });
 
-test("lost ingest response survives reload; malformed identities stay unknown and storage failure prevents sending", async () => {
+test("lost batch response survives reload; malformed identities stay unknown and storage failure prevents sending", async () => {
   let pending = prepareEmbeddedWrites('{"body":"a","vector":[1,0]}', "owner", collection, config);
   const original = pending.requests[0].body;
   globalThis.fetch = async () => { throw new Error("lost response"); };
   await assert.rejects(sendWrites(pending, "key", "owner"));
   pending = storage.get<PendingWrites>("pendingWrites")!;
-  globalThis.fetch = async () => receipts([{ operation_id: { nonce: "wrong", epoch: 0 } }], ["committed"]);
+  globalThis.fetch = async () => receipts([{ operation_id: { nonce: "wrong", epoch: 0 } }], ["applied"]);
   await assert.rejects(sendWrites(pending, "key", "owner"), /身份/);
   assert.equal(pending.requests[0].body, original); assert.equal(pending.unresolved, true);
   let calls = 0; globalThis.fetch = async () => { calls++; return new Response("{}"); };
@@ -202,23 +201,23 @@ test("lost ingest response survives reload; malformed identities stay unknown an
   assert.equal(calls, 0);
 });
 
-test("large embedded imports split into bounded ingest batches and stop safely after a rejected item", async () => {
+test("large embedded imports split into bounded batches and stop safely after a rejected item", async () => {
   let pending = prepareEmbeddedWrites("[" + Array.from({ length: 65 }, () => '{"body":"a","vector":[1,0]}').join(",") + "]", "owner", collection, config);
   const sizes: number[] = [];
   globalThis.fetch = async (_url, options) => {
-    const records = JSON.parse(String(options?.body)).records;
+    const records = JSON.parse(String(options?.body)).writes;
     sizes.push(records.length);
-    return receipts(records, records.map(() => "committed"));
+    return receipts(records, records.map(() => "applied"));
   };
   await sendWrites(pending, "key", "owner");
   assert.deepEqual(sizes, [64, 1]);
   pending = prepareEmbeddedWrites('[{"body":"a","vector":[1,0]},{"body":"b","vector":[1,0]}]', "owner", collection, config);
-  globalThis.fetch = async (_url, options) => receipts(JSON.parse(String(options?.body)).records, ["rejected", "committed"]);
+  globalThis.fetch = async (_url, options) => receipts(JSON.parse(String(options?.body)).writes, ["rejected", "applied"]);
   await assert.rejects(sendWrites(pending, "key", "owner"));
-  assert.equal(pending.completed, 1); assert.equal(pending.rejected, true); assert.equal(pending.unresolved, false);
+  assert.equal(pending.completed, 1); assert.equal(pending.requests[0].outcome, "rejected"); assert.equal(pending.unresolved, false);
 });
 
-test("aborted embedding does not publish generated values or call ingest", async () => {
+test("aborted embedding does not publish generated values or submit writes", async () => {
   saveEmbeddingService("owner", config, "secret", false);
   const pending = prepareEmbeddedWrites('{"body":"a"}', "owner", collection, config);
   storage.set("pendingWrites", pending);
@@ -233,7 +232,7 @@ test("aborted embedding does not publish generated values or call ingest", async
   await assert.rejects(sendWrites(pending, "key", "owner"), /先完成向量生成/);
 });
 
-test("Markdown chunks carry title context through embedding and canonical ingest", async () => {
+test("Markdown chunks carry title context through embedding and the batch endpoint", async () => {
   const { chunkMarkdown, markdownDocuments } = await import("../src/markdown.ts");
   const docs = markdownDocuments(chunkMarkdown("guide.md", "# Guide\n\nIntro\n\n## Install\n\nRun command"), { body: "body", title: "", source: "", index: "" });
   saveEmbeddingService("owner", config, "secret", false);
@@ -249,11 +248,11 @@ test("Markdown chunks carry title context through embedding and canonical ingest
       return modelResponse(docs.length);
     }
     writes++;
-    assert.equal(url, "/api/v1/index/docs/ingest");
-    assert.equal(body.records.length, docs.length);
-    assert.deepEqual(body.records.map((r: any) => r.document.body), docs.map(doc => doc.body));
-    assert.ok(body.records.every((r: any) => r.document.vector.length === 2));
-    return receipts(body.records, body.records.map(() => "committed"));
+    assert.equal(url, "/api/v1/index/docs/batch");
+    assert.equal(body.writes.length, docs.length);
+    assert.deepEqual(body.writes.map((r: any) => r.document.body), docs.map(doc => doc.body));
+    assert.ok(body.writes.every((r: any) => r.document.vector.length === 2));
+    return receipts(body.writes, body.writes.map(() => "applied"));
   };
   await generatePendingEmbeddings(pending, "owner", collection);
   await sendWrites(pending, "workspace_demo", "owner");

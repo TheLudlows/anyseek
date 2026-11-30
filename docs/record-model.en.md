@@ -16,7 +16,7 @@ Before sending, save the complete `operation_id` and semantic request. An identi
 
 | Result | Semantics and action |
 | --- | --- |
-| Applied `/batch` item, committed `/ingest` item, or group replacement receipt | A local collection with archiving disabled confirms a durable commit visible to ordinary queries. Archive-enrolled and S3 `/ingest` receipts confirm a durable canonical result. [Progress and retries](../anyseek/src/server/README.en.md#bulk-ingest) |
+| Applied `/batch` item or group replacement receipt | A local collection with archiving disabled confirms a durable commit visible to ordinary queries. Archive-enrolled and S3 collections wait for both indexes to publish. [Progress and retries](../anyseek/src/server/README.en.md#index-progress-and-query-visibility) |
 | Low-level Rust `write` and `write_batch` | Wait for both indexes to publish before confirming. |
 | rejected / conflict / busy | Validation, precondition, or admission for this attempt. It leaves any earlier unknown outcome unresolved. |
 | outcome_unknown | Persistence or response outcome is unknown. Look up or retry with the original identity after recovery. |
@@ -30,9 +30,9 @@ An independently owned task takes over durable work. Cancelling HTTP does not re
 
 ### Batch write orchestration
 
-HTTP `/batch` validates the request and encodes per-item responses. Core `write_independent_batch` takes over ordered, non-atomic execution of at most 100 items. One detached owner holds the request, resource context, and work after cancellation, using existing engine windows of up to 64 items and 4 MiB. `write_batch` and asynchronous `commit_writes` still admit up to 64 items each.
+HTTP `/batch` validates the request and encodes per-item responses. Core `write_independent_batch` takes over ordered, non-atomic execution of at most 100 items. An independently owned task holds the request and its resource context and continues after disconnect. It submits windows of up to 64 items and 4 MiB to the partition queue. `write_batch` and asynchronous `commit_writes` still admit up to 64 items each.
 
-Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets. Measure each engine window once and subtract consumed bytes as the prefix advances. Clone commands inside the reserved planning window. For local collections with archiving disabled, `/batch` and `/ingest` share tail admission and return receipts after persisting the WAL and publishing the queryable commit.
+Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets. Measure each engine window once and subtract consumed bytes as the prefix advances. The partition queue accounts for each submitted window. It can coalesce adjacent windows from different requests and splits the results back to those requests. For local collections with archiving disabled, `/batch` admits tail capacity and returns receipts after persisting the WAL and publishing the queryable commit.
 
 ### Atomic group replacement
 

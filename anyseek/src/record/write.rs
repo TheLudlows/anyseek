@@ -84,7 +84,7 @@ impl<'a> BoundedInputs<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexDelivery {
     Synchronous,
     Asynchronous,

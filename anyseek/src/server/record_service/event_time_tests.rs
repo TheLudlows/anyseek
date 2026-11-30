@@ -594,8 +594,8 @@ async fn event_time_ann_probes_frozen_clusters_and_scores_the_committed_tail() {
     let mut tail = mixed_row("ann-wal-tail", "tail", None);
     tail["document"] = json!({"body":"needle","tags":["loser"],"vector":[1,0]});
     let (status, ingested) = namespace_api(
-        &app, "POST", "/api/v1/index/window/ingest", "tenant",
-        Some(json!({"records":[tail]})),
+        &app, "POST", "/api/v1/index/window/batch", "tenant",
+        Some(json!({"writes":[tail]})),
     ).await;
     assert_eq!(status, StatusCode::OK, "{ingested}");
     assert_eq!(ingested["results"][0]["receipt"]["seq"], 121);
@@ -1090,8 +1090,8 @@ async fn event_time_exact_quantized_vector_queries_keep_the_selected_cut() {
         update["expected"] = json!({"Match":1});
         update["document"]["body"] = json!("revised");
         let (status, ingested) = namespace_api(
-            &app, "POST", &format!("/api/v1/index/{id}/ingest"), "tenant",
-            Some(json!({"records":[update]})),
+            &app, "POST", &format!("/api/v1/index/{id}/batch"), "tenant",
+            Some(json!({"writes":[update]})),
         ).await;
         assert_eq!(status, StatusCode::OK, "{id} {ingested}");
         assert_eq!(ingested["results"][0]["receipt"]["seq"], 4);
@@ -1204,13 +1204,7 @@ async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() 
 }
 
 #[tokio::test]
-async fn ordinary_queries_see_batch_and_ingest_receipts_before_indexes_publish() {
-    for (route, field, code) in [("batch", "writes", "applied"), ("ingest", "records", "committed")] {
-        assert_queryable_independent_receipt(route, field, code).await;
-    }
-}
-
-async fn assert_queryable_independent_receipt(route: &str, field: &str, code: &str) {
+async fn ordinary_queries_see_batch_receipts_before_indexes_publish() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("catalog");
     let service = open(&root).await;
@@ -1236,13 +1230,12 @@ async fn assert_queryable_independent_receipt(route: &str, field: &str, code: &s
     update["expected"] = json!({"Match":1});
     let delete = json!({"operation_id":OperationId::new("delete-c".into()), "record_id":"c",
         "expected":{"Match":1}, "document":null});
-    let commands = json!({(field):[row("insert-d", "d", "alpha inserted"), update, delete]});
-    let path = format!("/api/v1/index/window/{route}");
-    let write = || namespace_api(&app, "POST", &path, "tenant", Some(commands.clone()));
+    let commands = json!({"writes":[row("insert-d", "d", "alpha inserted"), update, delete]});
+    let write = || namespace_api(&app, "POST", BATCH, "tenant", Some(commands.clone()));
     let (status, confirmed) = tokio::time::timeout(Duration::from_secs(5), write()).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     for (item, seq) in confirmed["results"].as_array().unwrap().iter().zip(3..=5) {
-        assert_eq!(item["code"], code, "{item}");
+        assert_eq!(item["code"], "applied", "{item}");
         assert_eq!(item["receipt"]["seq"], seq);
     }
     assert_eq!(confirmed["results"].as_array().unwrap().len(), 3);
@@ -1597,9 +1590,9 @@ async fn event_time_vector_http_respects_authorization_and_publication() {
     let (status, written) = namespace_api(
         &app,
         "POST",
-        "/api/v1/index/window/ingest",
+        "/api/v1/index/window/batch",
         "tenant",
-        Some(json!({"records":[updated, deleted, dated("tail", 21, json!([1,0]))]})),
+        Some(json!({"writes":[updated, deleted, dated("tail", 21, json!([1,0]))]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{written}");
@@ -1831,9 +1824,9 @@ async fn event_time_text_http_and_sdk_fuse_one_cut_and_reject_excess_work() {
     let (status, ingested) = namespace_api(
         &app,
         "POST",
-        "/api/v1/index/window/ingest",
+        "/api/v1/index/window/batch",
         "tenant",
-        Some(json!({"records":[updated, deleted, added]})),
+        Some(json!({"writes":[updated, deleted, added]})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{ingested}");

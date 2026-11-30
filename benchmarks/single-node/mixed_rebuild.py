@@ -79,8 +79,8 @@ def workload(seconds, hot_hz, peer_hz, writes_hz, epoch, rebuild, group_write_mo
                                for record in records]}
         plan.extend([
             Request((i + .25) / writes_hz, f"create-group-{i}", "group", operation, "POST", endpoint + route, body),
-            Request((i + .50) / writes_hz, f"append-{i}", "append", "hot.async_ingest", "POST", endpoint + "/ingest",
-                    {"records": [{"record_id": f"mixed224-add-{i:04d}", "operation_id": m.oid(epoch, f"append-{i}"),
+            Request((i + .50) / writes_hz, f"append-{i}", "append", "hot.append", "POST", endpoint + "/batch",
+                    {"writes": [{"record_id": f"mixed224-add-{i:04d}", "operation_id": m.oid(epoch, f"append-{i}"),
                                   "expected": "Absent", "document": m.document(12000 + i)}]}),
             Request((i + .75) / writes_hz, f"delete-{i}", "delete", "hot.delete", "POST", endpoint + "/batch",
                     {"writes": [{"record_id": f"r{7680 + i:09d}", "operation_id": m.oid(epoch, f"delete-{i}"),
@@ -125,8 +125,8 @@ def validate(request, response, row):
         receipt = response["receipt"]
         assert response["atomic"] and receipt["group_id"] == request.body["group_id"]
         assert (receipt["group_version"], receipt["record_count"]) == (1, 2)
-    elif name in ("async_ingest", "delete", "batch_create"):
-        expected_items = request.body.get("records", request.body.get("writes"))
+    elif name in ("append", "delete", "batch_create"):
+        expected_items = request.body["writes"]
         for item, expected in zip(response["results"], expected_items, strict=True):
             assert item["operation_id"] == expected["operation_id"]
             assert item["receipt"]["record_id"] == expected["record_id"]
@@ -204,7 +204,7 @@ def catch_up(evidence, writes):
             if min(value["lexical_seq"], value["vector_seq"]) >= receipt["seq"]:
                 waits.append(max(0, (sample["end_s"] - row["end_s"]) * 1000))
                 break
-    return {"async_commits": sum(r["success"] for r in writes), "caught_up": len(waits),
+    return {"append_commits": sum(r["success"] for r in writes), "caught_up": len(waits),
             "observation_p99_ms": p99(waits), "poll_interval_ms": POLL_S * 1000,
             "last_progress": samples[-1]["response"] if samples else None}
 
@@ -216,7 +216,7 @@ def snapshot_hash(source):
 def verify_writes(evidence, server):
     endpoint = m.path_for("hot") + "/doc/"
     checked = {}
-    for operation in ("hot.async_ingest", "hot.delete", "hot.group_replace", "hot.batch_create"):
+    for operation in ("hot.append", "hot.delete", "hot.group_replace", "hot.batch_create"):
         successful = [row for row in evidence.samples.get((PHASE, operation), []) if row["success"]]
         for row in (successful if len(successful) < 2 else [successful[0], successful[-1]]):
             if operation == "hot.group_replace":
@@ -294,8 +294,8 @@ def run(label, commit, binary, round_number, args, sha, schedule, out):
         assert len(seen) == len(schedule) == sum(map(len, mixed.values()))
         report["operations"] = {name: distribution(rows) for name, rows in sorted(mixed.items())}
         report["checkpoint"] = mixed.get("peer.checkpoint", [None])[0]
-        report["index_catch_up"] = catch_up(evidence, mixed.get("hot.async_ingest", []))
-        assert report["index_catch_up"]["caught_up"] == report["index_catch_up"]["async_commits"]
+        report["index_catch_up"] = catch_up(evidence, mixed.get("hot.append", []))
+        assert report["index_catch_up"]["caught_up"] == report["index_catch_up"]["append_commits"]
         physical = next((event for event in phases if f"phase=native_prepare seq={COUNTS['peer']} event=exit" in event["line"]), None)
         if physical:
             duration = int(re.search(r"elapsed_us=(\d+)", physical["line"]).group(1)) / 1_000_000

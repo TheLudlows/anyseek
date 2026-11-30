@@ -22,11 +22,11 @@ phase events before claiming maintenance coverage. Missing events are a validati
 gap, not a zero-cost maintenance result. This remains a small finite workload.
 
 Submit identical documents in batches of 16. For anyseek, business completion is
-observed in the HTTP 200 response only when every result carries a committed
+observed in the HTTP 200 response only when every `POST /batch` result has code `applied` and carries a
 Record receipt. Measure acknowledgement (including Busy waits) and subsequent
 index-watermark completion separately. The batch cut is the highest returned
 Record receipt sequence; both lexical/vector watermarks must reach it. Explicit
-429 retry preserves every original identity, including already committed items.
+Busy retries preserve every original identity, including already committed items.
 Unknown results fail the run rather than silently allocating new identities.
 Index timing is a polling observation, not an exact internal timestamp. Check
 original operation lookups retain every receipt, then query
@@ -97,7 +97,8 @@ python3 benchmarks/capacity/async_compare.py \
   --take 2305
 ```
 
-Only explicit HTTP 429 `code=busy` is retried, with the identical request and
+Explicit HTTP 429 `code=busy` and batch responses with only `applied`, `busy`,
+and `not_attempted` items including a `busy` item are retried with the identical request and
 operation IDs, a 50 ms backoff and 180 s deadline. Every attempt is retained.
 Transport failures, unknown outcomes and other rejection codes stop the run.
 Acceptance wall latency and batch completion latency include Busy attempts and

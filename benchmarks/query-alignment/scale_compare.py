@@ -142,9 +142,9 @@ def writes(server, output, tags, signatures):
                 },
             } for index in range(batch * 8, (batch + 1) * 8)]
             before = time.perf_counter()
-            outcome, elapsed = server.call("POST", ROUTE + "/ingest", {"records": records})
+            outcome, elapsed = server.call("POST", ROUTE + "/batch", {"writes": records})
             cut = tags["n"] + (batch + 1) * 8
-            assert len(outcome["results"]) == 8 and all(row["code"] == "committed" for row in outcome["results"]), outcome
+            assert len(outcome["results"]) == 8 and all(row["code"] == "applied" for row in outcome["results"]), outcome
             assert outcome["results"][-1]["receipt"]["seq"] == cut
             progress = wait(server, "bench", cut)["progress"]
             samples.append({"http_ms": elapsed, "indexed_ms": (time.perf_counter() - before) * 1000,

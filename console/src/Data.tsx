@@ -312,7 +312,6 @@ function ImportData({
           requests: prepareDocumentRequests(source, envelope),
           completed: 0,
           unresolved: false,
-          ...(format === "markdown" ? { delivery: "ingest" as const } : {}),
         };
         savePendingWrites(request);
         setPending(request);
@@ -332,8 +331,9 @@ function ImportData({
       setStatus(t("已确认写入 {0} 条，回执已持久化。", request.requests.length));
       await onWritten();
     } catch (e) {
-      setPending(loadPendingWrites());
-      setError(message(e));
+      const saved = loadPendingWrites();
+      setPending(saved);
+      setError(saved?.unresolved ? t("部分结果未知") + " · " + message(e) : message(e));
     } finally {
       setBusy(false);
     }
@@ -424,7 +424,7 @@ function ImportData({
         <Notice kind="success">{status}</Notice>
         {!busy && <RuntimeStatus collection={collection} tenant={tenant} />}
         <div className="modal-actions">
-          {pending && !foreign && (pending.rejected || (pending.delivery === "ingest" && !pending.unresolved)) && (
+          {pending && !foreign && !pending.unresolved && (
             <button
               type="button"
               className="secondary"
@@ -436,7 +436,7 @@ function ImportData({
                 setError("");
               }}
             >
-              {pending.delivery === "ingest" ? t("移除未提交的请求") : t("移除被拒绝的请求")}
+              {t("移除未提交的请求")}
             </button>
           )}
           <button

@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.md)
 
-Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. For local collections with archiving disabled, batch writes, bulk ingest, and group replacements confirm durable commits visible to ordinary queries. The web console is a separate process. [Writes and retries](#stable-identities-writes-and-retries)
+Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. For local collections with archiving disabled, batch writes and group replacements confirm durable commits visible to ordinary queries. The web console is a separate process. [Writes and retries](#stable-identities-writes-and-retries)
 
 The [Record contract](../../../docs/record-model.en.md) defines responsibilities and consistency boundaries. See the [roadmap and acceptance evidence](../../../docs/roadmap.en.md) for pending work and verification scope.
 
@@ -111,13 +111,15 @@ Save the complete request before sending it. Retry with the original ID, conditi
 
 The UI saves the original request and unconfirmed status in sessionStorage before sending. A lost response, reload, or later rejection does not unlock an unknown write. Only an explicit rejection without a previous unknown result can release the rejected item and remaining unsent items. Clients are responsible for backing up pending requests.
 
-Use `statistics.active_records` for the active record count. Query indexing progress through `/ingest`.
+Use `statistics.active_records` for the active record count. Query indexing progress through `GET /ingest`.
 
 ## Batch writes
 
 `POST /api/v1/index/{id}/batch` accepts `{"writes":[RecordWrite,...]}`. A single item uses the same structure. The endpoint supports inserts, conditional updates with `expected`, explicit `document:null` deletion, and late vectors with `vector_patch`. Use `/doc/{record_id}` to read by ID.
 
-Each batch has 1..100 items executed independently and in order. It is not a transaction, and successful items are not rolled back. A non-2xx outer status is a request-level failure. With HTTP 200, check each item in `results`. Only `code=applied` with a `receipt` confirms durability and visibility. After `conflict` or `rejected`, continue. On `outcome_unknown`, `durable_pending`, required recovery, or storage failure, stop later items and return `not_attempted` for the tail. Unknown is distinct from failure. Retry with the original Operation ID and complete RecordWrite. For requests the browser already has pending, only the batch wrapper is added, preserving original numbers and identities.
+Each batch has 1–100 items and a 2 MiB HTTP body limit. Items execute independently in input order, and confirmed items remain committed. Each partition has a submission queue capped at 64 in-flight items and 4 MiB. Adjacent write windows from concurrent requests can share one durable publication. A non-2xx outer status is a request-level failure. With HTTP 200, check each item in `results`. Only `code=applied` with a `receipt` confirms durability and visibility. After `conflict` or `rejected`, continue. On `outcome_unknown`, `durable_pending`, required recovery, or storage failure, stop later items and return `not_attempted` for the tail. Unknown is distinct from failure. Retry with the original Operation ID and complete RecordWrite. A disconnected HTTP client leaves accepted writes running. An item returns `busy` when capacity is unavailable. Retry it with the original Operation ID.
+
+For local collections with archiving disabled, reserve queryable tail capacity before appending to the WAL. Return a receipt after publishing the commit position and its tail. Full-text and vector indexes catch up independently in the background. When both have caught up, writes can seal the old segment and use the successor’s capacity. Batch writes and group replacements for archive-enrolled and S3 collections wait for both indexes to publish. Valid groups that exceed an entire tail budget also wait for both indexes to publish.
 
 ## Atomic group replacement
 
@@ -139,40 +141,9 @@ Generate `operation_id` using the same current epoch rules as ordinary Record wr
 
 Success returns `atomic: true`, the original operation ID, and a `receipt` with `seq`, `group_id`, `group_version`, and `record_count`. For timeouts or unknown results, repeat the complete original request and operation ID to get its original receipt. Do not use a new ID to guess an earlier result. `GET /api/v1/index/{id}/group?group_id=guide` returns the current group version. A group that has never existed returns 404. The group ID is an opaque application value. URL-encode it as a query parameter. A current version lookup is distinct from an operation outcome lookup.
 
-Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. Ordinary `/batch` and `/ingest` still write independent Records with `atomic: false` and cannot bypass existing group member ownership.
+Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. `/batch` returns `atomic: false`. Group replacement manages the ownership of existing group members.
 
-## Bulk ingest
-
-`POST /api/v1/index/{id}/ingest` accepts `{"records":[RecordWrite,...]}` with 1..64 items. Each carries its stable Record ID, version condition, and Operation ID. Explicitly provide an object or null as the document, or submit vector_patch. The HTTP body limit remains 2 MiB. The partition queue bounds admission to 64 total in-flight items and 4 MiB of serialized requests and refuses excess work.
-
-Returns `atomic:false`, `searchability:"asynchronous"`, and `results` aligned to input positions. HTTP 200 indicates determinate per-item business results and does not mean all items succeeded.
-
-| results[].code | Meaning and action |
-| --- | --- |
-| committed | Includes a durable Record receipt, operation_id, and expires_at. Full-text and vector consumers may not yet have reached receipt.seq. |
-| rejected | Definitive rejection for this item, with the reason in error. Later items can proceed. |
-| outcome_unknown | Publication outcome is unknown. Save the original request and look up after recovery or retry with the same identity. |
-| not_attempted | No authoritative publication was attempted during this request. A prior attempt with the same identity may have committed. |
-
-Interruption can produce 429/503 and retain known per-item receipts. Save and inspect the response body first. Do not rebuild the entire request or assign new Operation IDs based only on HTTP status. HTTP cancellation does not cancel durable tasks whose ownership has already transferred.
-
-For local collections with archiving disabled, writes admit mutable segment capacity for ordinary queries before appending to the WAL. An `applied` item from `/batch`, a `committed` item from `/ingest`, and a group replacement receipt all confirm a durable, queryable commit. Both consumers advance in the background. When capacity is unavailable, `/batch` reports per-item `busy`, `/ingest` reports 429 `busy` with per-item results, and group replacement returns 429 `busy`. Retry with the original Operation IDs. Once both consumers catch up, a write can seal the old segment and use the successor's capacity. A valid group that exceeds an entire tail budget confirms the same receipt after both indexes publish. For archive-enrolled and S3 collections, `/ingest` continues to confirm the durable outcome. Queries can use the published index watermarks in those backends.
-
-Reuse the `requests/write.json` saved in the next section to generate one batch request file.
-
-```sh
-python3 - <<'PYCODE'
-import json
-from pathlib import Path
-write = json.loads(Path('requests/write.json').read_text())
-with Path('requests/ingest.json').open('x') as output:
-    json.dump({'records': [write]}, output)
-PYCODE
-curl -X POST "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT" -H 'Content-Type: application/json' --data-binary @requests/ingest.json
-curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT"
-```
-
-The example reuses an operation already written through `/batch` and returns its original receipt. On an unknown result, resend the saved file.
+## Index progress and query visibility
 
 `GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. For queries that depend on published indexes, check that the required consumers have reached the receipt's sequence and handle index_error and recovery_required. Consumer watermarks can differ. committed_seq is null when recovery is required.
 
@@ -182,7 +153,7 @@ Ordinary queries recheck the collection generation, publication state, and reque
 
 Cold recovery can rebuild indexed records into a single initial segment that exceeds the mutable segment budget. That segment uses live readback validation until the first rotation publishes a common index prefix.
 
-Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the same Record receipt for `/batch` and `/ingest`. An absent or expired receipt can represent an earlier committed operation. Replay the original group request to retrieve a group replacement receipt. [Service internals](../../../docs/development.en.md#service-internals)
+Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up a batch item’s Record receipt. An absent or expired receipt can represent an earlier committed operation. Replay the original group request to retrieve a group replacement receipt. [Service internals](../../../docs/development.en.md#service-internals)
 
 ## Runnable HTTP examples
 

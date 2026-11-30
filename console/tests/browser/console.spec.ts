@@ -188,12 +188,11 @@ test("creation and i64 import survive lost responses and reload with identical r
   await expect(
     page.getByRole("status").filter({ hasText: "已确认写入 3 条" }),
   ).toBeVisible();
+  expect(writes).toHaveLength(2);
   expect(writes[0]).toBe(writes[1]);
-  writes
-    .slice(1)
-    .forEach((body, i) =>
-      expect(body.endsWith('"document":' + docs[i] + "}]}")).toBe(true),
-    );
+  for (const document of docs) {
+    expect(writes[1]).toContain('"document":' + document);
+  }
   await page
     .getByRole("dialog")
     .locator(".modal-actions")
@@ -420,9 +419,9 @@ test("browser-only model configuration, embedded ingest and natural language vec
   await page.getByRole("button", { name: "保存集合字段映射", exact: true }).click();
   const source = "[" + Array.from({ length: 11 }, (_, i) => `{"body":"embedding document ${i}","large":9223372036854775807}`).join(",") + "]";
   await page.getByLabel("导入 JSON", { exact: true }).fill(source);
-  const ingests: string[] = [];
-  await page.route(`**/api/v1/index/${id}/ingest`, async route => {
-    ingests.push(route.request().postData()!);
+  const writes: string[] = [];
+  await page.route(`**/api/v1/index/${id}/batch`, async route => {
+    writes.push(route.request().postData()!);
     const response = await route.fetch();
     expect(response.status()).toBe(200);
     await route.abort("failed");
@@ -432,22 +431,22 @@ test("browser-only model configuration, embedded ingest and natural language vec
   await page.reload();
   await page.locator(".page-heading").filter({ has: page.getByRole("heading", { name: /^数据 · /, level: 1 }) }).getByRole("button", { name: "导入数据", exact: true }).click();
   await expect(page.getByLabel("导入 JSON", { exact: true })).toBeDisabled();
-  await page.route(`**/api/v1/index/${id}/ingest`, async route => {
-    ingests.push(route.request().postData()!);
+  await page.route(`**/api/v1/index/${id}/batch`, async route => {
+    writes.push(route.request().postData()!);
     await route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({
-      results: route.request().postDataJSON().records.map((record: any) => ({ operation_id: record.operation_id, code: "rejected" })),
+      code: "rejected", message: "Invalid request",
     }) });
   }, { times: 1 });
   await page.getByRole("button", { name: "重试原始写入" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "部分结果未知" })).toBeVisible();
   await expect(page.getByRole("button", { name: "移除未提交的请求" })).toHaveCount(0);
-  await page.route(`**/api/v1/index/${id}/ingest`, async route => {
-    ingests.push(route.request().postData()!);
+  await page.route(`**/api/v1/index/${id}/batch`, async route => {
+    writes.push(route.request().postData()!);
     await route.continue();
   }, { times: 1 });
   await page.getByRole("button", { name: "重试原始写入" }).click();
   await expect(page.getByText("已确认写入 11 条，回执已持久化。", { exact: true })).toBeVisible();
-  expect(ingests).toEqual([ingests[0], ingests[0], ingests[0]]);
+  expect(writes).toEqual([writes[0], writes[0], writes[0]]);
   expect(modelCalls).toBe(2);
   await page.getByRole("dialog").locator(".modal-actions").getByRole("button", { name: "关闭", exact: true }).click();
   await expect.poll(async () => {
