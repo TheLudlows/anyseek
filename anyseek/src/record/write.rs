@@ -36,7 +36,7 @@ impl From<RecordError> for BatchFailure {
         }
     }
 }
-fn requires_recovery(error: &RecordError) -> bool {
+pub(super) fn requires_recovery(error: &RecordError) -> bool {
     matches!(
         error,
         RecordError::RecoveryRequired
@@ -200,7 +200,7 @@ impl RecordPartition {
                     return Err(RecordError::RecoveryRequired);
                 }
                 inner.observe_time()?;
-                inner.index.attach_cursors(partition.indexes.clone());
+                let base_seq = inner.state.seq;
                 let synchronous = !matches!(delivery, IndexDelivery::Asynchronous);
                 if synchronous {
                     inner.index.drain_indexes().await?;
@@ -267,25 +267,25 @@ impl RecordPartition {
                         stop: Some(error),
                     },
                 };
-                // Consumers do not acquire Inner. Synchronous batches join them
-                // under this guard; asynchronous ingestion returns after submission.
-                inner
-                    .output
-                    .write()
-                    .map_err(|_| RecordError::RecoveryRequired)?
-                    .fenced = true;
                 let sequence = inner.state.seq;
-                let publication = inner.index.finish_batch(sequence, synchronous).await;
-                if let Err(error) = publication {
-                    inner.healthy = false;
-                    log::error!(
-                        "Record batch publication failed at sequence {}: {:?}",
-                        inner.state.seq,
-                        error
-                    );
-                    return Err(RecordError::DurablePending(inner.state.seq));
+                if sequence == base_seq {
+                    // Replays and refused writes already have a submitted cut.
+                    if partition.indexes.error().is_some() {
+                        inner.fence_failed_write();
+                        return Err(RecordError::RecoveryRequired);
+                    }
+                    inner.index.abort_batch();
+                } else {
+                    // Synchronous callers join the same publication that local
+                    // queryable writes let the consumers complete in the background.
+                    inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.fenced = true;
+                    if let Err(error) = inner.index.finish_batch(sequence, synchronous).await {
+                        inner.fence_failed_write();
+                        log::error!("Record batch publication failed at sequence {sequence}: {error:?}");
+                        return Err(RecordError::DurablePending(sequence));
+                    }
+                    inner.publish_point_view(Some(false))?;
                 }
-                inner.publish_point_view(Some(false))?;
                 interrupted.map_or(Ok(batch), Err)
             })
             .catch_unwind()
@@ -383,7 +383,7 @@ impl Inner {
         Ok(Some((lexical, component)))
     }
 
-    fn fence_failed_write(&mut self) {
+    pub(super) fn fence_failed_write(&mut self) {
         self.healthy = false;
         self.index.abort_batch();
         if let Ok(mut output) = self.output.write() {
@@ -701,7 +701,6 @@ impl RecordPartition {
             .enumerate()
             .filter_map(|(i, result)| result.as_ref().ok().filter(|r| r.seq > base_seq).map(|_| i))
             .collect();
-        inner.index.attach_cursors(self.indexes.clone());
         persistence.commit(inner, &payloads, sequence).await?;
         #[cfg(feature = "fault-injection")]
         if let Some(path) = std::env::var_os("ANYSEEK_RECORD_BATCH_TRACE") {
@@ -777,6 +776,76 @@ mod tests {
     use crate::record::tests::{config, write};
     use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn receipt_replays_and_full_cursor_queues_leave_the_partition_queryable() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("records");
+        let mut settings = config();
+        settings.max_operations = 512;
+        settings.max_journal_bytes = 32 * 1024 * 1024;
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let lanes = ["lexical", "vector"];
+        let gates = lanes.map(|lane| root.join(format!(".test-{lane}-consumer-pause")));
+        for gate in &gates {
+            std::fs::write(gate, b"pause").unwrap();
+        }
+        let seed = write("seed", "live", "alpha", ExpectedVersion::Absent);
+        let first = p.write_independent_batch(vec![seed.clone()]).await.unwrap();
+        let [IndependentItem::Applied(receipt)] = first.as_slice() else { panic!("{first:?}") };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for lane in lanes {
+                while !root.join(format!(".test-{lane}-consumer-started")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }).await.unwrap();
+
+        let capacity = index_consumers::MAX_PENDING_BATCHES;
+        for _ in 0..=capacity {
+            let replay = p.write_independent_batch(vec![seed.clone()]).await.unwrap();
+            assert!(matches!(&replay[..], [IndependentItem::Applied(replayed)] if replayed == receipt));
+        }
+        let delete = |i| {
+            let mut row = write(&format!("delete-{i}"), "deleted", "", ExpectedVersion::Any);
+            row.document = None;
+            row
+        };
+        for i in 0..capacity {
+            let result = p.write_independent_batch(vec![delete(i)]).await.unwrap();
+            assert!(matches!(&result[..], [IndependentItem::Applied(_)]), "{result:?}");
+        }
+        let next = delete(capacity);
+        let result = p.write_independent_batch(vec![next.clone()]).await.unwrap();
+        assert!(matches!(&result[..], [IndependentItem::Failed(RecordError::Busy)]), "{result:?}");
+        assert!(p.operation(&next.operation_id).await.unwrap().is_none());
+        let group = GroupReplace {
+            operation_id: OperationId::new("empty-group".into()),
+            group_id: "empty".into(),
+            expected_group_version: 0,
+            records: vec![],
+        };
+        assert_eq!(p.replace_group(group.clone()).await, Err(RecordError::Busy));
+        assert_eq!(p.group_version("empty").await.unwrap(), None);
+        let cut = capacity as u64 + 1;
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(cut), 0, 0));
+        let found = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!((found.visible_seq, found.count_total), (cut, 1));
+
+        for gate in &gates {
+            std::fs::remove_file(gate).unwrap();
+        }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        let result = p.write_independent_batch(vec![next]).await.unwrap();
+        assert!(matches!(&result[..], [IndependentItem::Applied(receipt)] if receipt.seq == cut + 1));
+        assert_eq!(p.replace_group(group).await.unwrap().seq, cut + 2);
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&p).await;
+        p.finish_service_shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn local_ingest_refuses_full_tail_before_wal_and_retries_after_index_publication() {

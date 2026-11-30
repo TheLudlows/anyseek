@@ -1,6 +1,6 @@
 //! A group has exactly one durable decision and one publication generation.
 use super::*;
-use super::write::TailBudget;
+use super::write::{TailBudget, requires_recovery};
 use futures::FutureExt;
 impl RecordPartition {
     /// Return the retained group version, including an empty group's version.
@@ -22,9 +22,8 @@ impl RecordPartition {
             let _writer=p.writer.lock().await;
             let result=std::panic::AssertUnwindSafe(p.replace_group_owned(request)).catch_unwind().await
                 .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group writer unwound".into())));
-            if matches!(&result,Err(RecordError::OutcomeUnknown(_)|RecordError::DurablePending(_)|RecordError::RecoveryRequired)) {
-                let mut inner=p.inner.lock().await;inner.healthy=false;inner.index.abort_batch();
-                if let Ok(mut output)=inner.output.write(){output.fenced=true;}
+            if result.as_ref().err().is_some_and(requires_recovery) {
+                p.inner.lock().await.fence_failed_write();
             }
             drop(_writer);p.kick_maintenance().await;
             result
@@ -39,14 +38,15 @@ impl RecordPartition {
             .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group publication unwound".into())));
         if guard.is_none() {guard=Some(self.inner.lock().await);}
         let inner=guard.as_mut().unwrap();
-        if result.is_err() {
-            inner.index.abort_batch();
-        }
-        if matches!(&result,Err(RecordError::OutcomeUnknown(_)|RecordError::DurablePending(_)|RecordError::RecoveryRequired)) {
-            inner.healthy=false;
-            if let Ok(mut output)=inner.output.write(){output.fenced=true;}
-        } else if inner.healthy {
-            inner.publish_point_view(None)?;
+        if result.as_ref().err().is_some_and(requires_recovery) {
+            inner.fence_failed_write();
+        } else {
+            if result.is_err() {
+                inner.index.abort_batch();
+            }
+            if inner.healthy {
+                inner.publish_point_view(None)?;
+            }
         }
         drop(completion);
         result
@@ -75,7 +75,6 @@ impl RecordPartition {
         // A valid group can exceed the queryable tail on its own. Publish
         // those groups through the indexes without splitting their decision.
         let use_tail = inner.supports_queryable_tail() && TailBudget::default().fits(record_bytes, updates);
-        inner.index.attach_cursors(self.indexes.clone());
         if !use_tail {
             inner.index.drain_indexes().await?;
         }
@@ -88,6 +87,7 @@ impl RecordPartition {
             // for every member so the visible workspace cannot fill partway.
             credits.push(inner.reserve_write_index(record, growth).await?);
         }
+        inner.index.admit_batch_publication().await?;
         // Recheck deadlines after every fallible/awaiting admission, before authority.
         inner.observe_time()?;
         if prepared.records.iter().any(|r|r.document.is_some()&&r.temporal.expire_at_ms.is_some_and(|t|t<=inner.evaluation_time_ms)) {return Err(RecordError::Rejected("group deadline elapsed before commit".into()));}

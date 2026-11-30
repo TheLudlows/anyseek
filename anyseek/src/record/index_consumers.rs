@@ -258,11 +258,23 @@ struct Batch {
     inputs: Vec<Input>,
     sequence: u64,
 }
+pub(super) const MAX_PENDING_BATCHES: usize = 128;
+
 #[derive(Default)]
 struct Queue {
     batches: VecDeque<Batch>,
     running: bool,
     worker: Option<crate::resources::Task<()>>,
+}
+
+impl Queue {
+    fn require_room(&self) -> Result<(), RecordError> {
+        // Cursor-only batches also occupy queue slots.
+        if self.batches.len() >= MAX_PENDING_BATCHES {
+            return Err(RecordError::Busy);
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub(super) struct Consumer {
@@ -308,6 +320,13 @@ impl Consumer {
             root: _root,
         }
     }
+    pub(super) fn admit(&self) -> Result<(), RecordError> {
+        if self.cursors.error().is_some() {
+            return Err(RecordError::RecoveryRequired);
+        }
+        self.queue.lock().map_err(|_| RecordError::RecoveryRequired)?.require_room()
+    }
+
     pub fn submit(&self, inputs: Vec<Input>, sequence: u64) -> Result<(), RecordError> {
         if self.cursors.error().is_some() {
             return Err(RecordError::RecoveryRequired);
@@ -321,11 +340,7 @@ impl Consumer {
             .queue
             .lock()
             .map_err(|_| RecordError::RecoveryRequired)?;
-        // Native updates are independently limited to 128 per mutable tail;
-        // bound delete-only batches too, even when no postings change.
-        if queue.batches.len() >= 128 {
-            return Err(RecordError::Busy);
-        }
+        queue.require_room()?;
         queue.batches.push_back(Batch { inputs, sequence });
         if !queue.running {
             queue.running = true;
