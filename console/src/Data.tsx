@@ -329,11 +329,7 @@ function ImportData({
       setPending(null);
       setSource("");
       setMarkdownRevision(value => value + 1);
-      setStatus(
-        request.delivery === "ingest"
-          ? t("已确认提交 {0} 条，索引正在异步更新。", request.requests.length)
-          : t("已确认写入 {0} 条，已持久化且可见。", request.requests.length),
-      );
+      setStatus(t("已确认写入 {0} 条，回执已持久化。", request.requests.length));
       await onWritten();
     } catch (e) {
       setPending(loadPendingWrites());

@@ -446,7 +446,7 @@ test("browser-only model configuration, embedded ingest and natural language vec
     await route.continue();
   }, { times: 1 });
   await page.getByRole("button", { name: "重试原始写入" }).click();
-  await expect(page.getByText("已确认提交 11 条，索引正在异步更新。", { exact: true })).toBeVisible();
+  await expect(page.getByText("已确认写入 11 条，回执已持久化。", { exact: true })).toBeVisible();
   expect(ingests).toEqual([ingests[0], ingests[0], ingests[0]]);
   expect(modelCalls).toBe(2);
   await page.getByRole("dialog").locator(".modal-actions").getByRole("button", { name: "关闭", exact: true }).click();
@@ -551,7 +551,7 @@ test("Markdown maps and remembers embedding fields inside the import dialog", as
   await page.getByLabel("自动生成缺失的向量", { exact: true }).check();
   // No separate save is needed before writing.
   await page.getByRole("button", { name: "写入集合", exact: true }).click();
-  await expect(page.getByText("已确认提交 1 条，索引正在异步更新。", { exact: true })).toBeVisible();
+  await expect(page.getByText("已确认写入 1 条，回执已持久化。", { exact: true })).toBeVisible();
   expect(modelCalls).toBe(1);
   await closeImport(page);
   await page.reload();
@@ -604,7 +604,7 @@ test("shared embedding service is configured once and reused with independent co
   await expect(page.getByLabel("自动生成缺失的向量", { exact: true })).toHaveCount(0);
   await page.getByLabel("导入 JSON", { exact: true }).fill('[{"title":"Lexical import","body":"Uses shared settings without embeddings"}]');
   await page.getByRole("button", { name: "写入集合", exact: true }).click();
-  await expect(page.getByText("已确认写入 1 条，已持久化且可见。", { exact: true })).toBeVisible();
+  await expect(page.getByText("已确认写入 1 条，回执已持久化。", { exact: true })).toBeVisible();
   expect(modelCalls).toBe(1);
   await closeImport(page);
   for (const [id, fields] of Object.entries(mappings)) {

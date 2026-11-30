@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.md)
 
-Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. Successful items in synchronous `/batch` are durable and visible. `/ingest` returns durable business receipts and advances indexes asynchronously. See [writes and retries](#stable-identities-writes-and-retries). The web console is a separate process.
+Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. For local collections with archiving disabled, batch writes, bulk ingest, and group replacements confirm durable commits visible to ordinary queries. The web console is a separate process. [Writes and retries](#stable-identities-writes-and-retries)
 
 The [Record contract](../../../docs/record-model.en.md) defines responsibilities and consistency boundaries. See the [roadmap and acceptance evidence](../../../docs/roadmap.en.md) for pending work and verification scope.
 
@@ -96,7 +96,7 @@ Collection ID and record ID are string application identities. Internal DocID is
 - Write with `{operation_id,record_id,expected,document}`. Supply `document` explicitly. An object fully replaces the record and `null` deletes it.
 - `expected` is `"Absent"`, `{"Match":N}`, or `"Any"`. Re-creating a deleted record advances its version so old conditions cannot match new content.
 - An operation ID is `{epoch,nonce}`. The epoch is UTC days since the Unix epoch. Retries are allowed in the current and preceding day. Issuing on the current day normally provides at least a 24-hour window. Control operations reserve the `sys:` nonce prefix.
-- A successful synchronous `/batch` item is durable and visible without a subsequent PATCH. Committed items from `/ingest` guarantee a durable business outcome and index asynchronously. PATCH collection is an online full checkpoint independent of write confirmation. Retention and safe GC determine operation history, and a manual checkpoint cannot clear receipts still within the window.
+- A success receipt for a local collection with archiving disabled confirms a durable commit visible to ordinary queries. PATCH collection runs an independent online checkpoint. Receipts within the retry window are retained through manual checkpoints.
 
 Save the complete request before sending it. Retry with the original ID, conditions, and content. An identical request returns its original receipt, while changed content conflicts. Missing or expired receipts do not justify resubmitting a write with a new ID.
 
@@ -113,9 +113,9 @@ The UI saves the original request and unconfirmed status in sessionStorage befor
 
 Use `statistics.active_records` for the active record count. Query indexing progress through `/ingest`.
 
-## Synchronous writes
+## Batch writes
 
-The synchronous write endpoint is `POST /api/v1/index/{id}/batch`. Even a single item uses `{"writes":[RecordWrite]}`. The `/doc` POST/PATCH/DELETE aliases are removed. Reads through `/doc/{record_id}` and status remain available. Supports inserts, conditional updates with expected, explicit `document:null` deletion, and late vectors with `vector_patch`.
+`POST /api/v1/index/{id}/batch` accepts `{"writes":[RecordWrite,...]}`. A single item uses the same structure. The endpoint supports inserts, conditional updates with `expected`, explicit `document:null` deletion, and late vectors with `vector_patch`. Use `/doc/{record_id}` to read by ID.
 
 Each batch has 1..100 items executed independently and in order. It is not a transaction, and successful items are not rolled back. A non-2xx outer status is a request-level failure. With HTTP 200, check each item in `results`. Only `code=applied` with a `receipt` confirms durability and visibility. After `conflict` or `rejected`, continue. On `outcome_unknown`, `durable_pending`, required recovery, or storage failure, stop later items and return `not_attempted` for the tail. Unknown is distinct from failure. Retry with the original Operation ID and complete RecordWrite. For requests the browser already has pending, only the batch wrapper is added, preserving original numbers and identities.
 
@@ -141,7 +141,7 @@ Success returns `atomic: true`, the original operation ID, and a `receipt` with 
 
 Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. Ordinary `/batch` and `/ingest` still write independent Records with `atomic: false` and cannot bypass existing group member ownership.
 
-## Writes with asynchronous indexing
+## Bulk ingest
 
 `POST /api/v1/index/{id}/ingest` accepts `{"records":[RecordWrite,...]}` with 1..64 items. Each carries its stable Record ID, version condition, and Operation ID. Explicitly provide an object or null as the document, or submit vector_patch. The HTTP body limit remains 2 MiB. The partition queue bounds admission to 64 total in-flight items and 4 MiB of serialized requests and refuses excess work.
 
@@ -156,7 +156,7 @@ Returns `atomic:false`, `searchability:"asynchronous"`, and `results` aligned to
 
 Interruption can produce 429/503 and retain known per-item receipts. Save and inspect the response body first. Do not rebuild the entire request or assign new Operation IDs based only on HTTP status. HTTP cancellation does not cancel durable tasks whose ownership has already transferred.
 
-For local collections with archiving disabled, ingest admits mutable segment capacity for ordinary queries before appending to the WAL. If this capacity is full while either consumer is behind, the response returns 429 `busy` and preserves the confirmed prefix. Retry unattempted items with their original Operation IDs. Once both consumers catch up, a write can seal the old segment and use the successor's capacity.
+For local collections with archiving disabled, writes admit mutable segment capacity for ordinary queries before appending to the WAL. An `applied` item from `/batch`, a `committed` item from `/ingest`, and a group replacement receipt all confirm a durable, queryable commit. Both consumers advance in the background. When capacity is unavailable, `/batch` reports per-item `busy`, `/ingest` reports 429 `busy` with per-item results, and group replacement returns 429 `busy`. Retry with the original Operation IDs. Once both consumers catch up, a write can seal the old segment and use the successor's capacity. A valid group that exceeds an entire tail budget confirms the same receipt after both indexes publish. For archive-enrolled and S3 collections, `/ingest` continues to confirm the durable outcome. Queries can use the published index watermarks in those backends.
 
 Reuse the `requests/write.json` saved in the next section to generate one batch request file.
 
@@ -172,7 +172,7 @@ curl -X POST "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySee
 curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT"
 ```
 
-The example reuses the original operation. A request already written synchronously returns the same receipt without creating another record. Resend the saved file directly on an unknown result.
+The example reuses an operation already written through `/batch` and returns its original receipt. On an unknown result, resend the saved file.
 
 `GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. For queries that depend on published indexes, check that the required consumers have reached the receipt's sequence and handle index_error and recovery_required. Consumer watermarks can differ. committed_seq is null when recovery is required.
 
@@ -182,7 +182,7 @@ Ordinary queries recheck the collection generation, publication state, and reque
 
 Cold recovery can rebuild indexed records into a single initial segment that exceeds the mutable segment budget. That segment uses live readback validation until the first rotation publishes a common index prefix.
 
-Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the Record receipt for synchronous and asynchronous writes. Absence or expiry does not prove that an operation never committed. See `commit_writes` and `committed_progress` in [service internals](../../../docs/development.en.md#service-internals).
+Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the same Record receipt for `/batch` and `/ingest`. An absent or expired receipt can represent an earlier committed operation. Replay the original group request to retrieve a group replacement receipt. [Service internals](../../../docs/development.en.md#service-internals)
 
 ## Runnable HTTP examples
 

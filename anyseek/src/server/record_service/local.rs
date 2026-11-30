@@ -419,7 +419,8 @@ impl LocalEngine {
         .await
     }
 
-    /// Atomically replace a group, preserving accepted writes across waiter cancellation.
+    /// Atomically replace a group and return once it is durable and queryable.
+    /// Cancelling the waiter preserves accepted writes.
     pub async fn replace_group(
         &self,
         tenant: &str,

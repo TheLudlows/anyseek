@@ -960,6 +960,7 @@ mod tests {
                     p.compact_journal().await.unwrap();
                 }
                 if sealed {
+                    p.inner.lock().await.index.drain_indexes().await.unwrap();
                     let progress = p.committed_progress().await;
                     assert_eq!(Some(progress.lexical_seq), progress.committed_seq);
                     assert_eq!(Some(progress.vector_seq), progress.committed_seq);

@@ -40,7 +40,9 @@ pub struct CommittedProgress {
 }
 impl RecordPartition {
     /// Commit independent commands in order, continuing after business rejection.
-    /// Cancellation does not cancel the owned execution. Indexing is asynchronous.
+    /// Local collections with archiving disabled make confirmed commands visible
+    /// to ordinary queries before both indexes catch up. Other backends confirm
+    /// the durable canonical result. Cancelling the waiter preserves accepted work.
     pub async fn commit_writes(
         &self,
         requests: Vec<RecordWrite>,

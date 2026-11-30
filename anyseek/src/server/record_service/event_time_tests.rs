@@ -722,7 +722,7 @@ async fn wait_marker(marker: &FsPath) {
     .unwrap();
 }
 
-async fn wait_index_cut(partition: &RecordPartition, cut: u64) {
+pub(super) async fn wait_index_cut(partition: &RecordPartition, cut: u64) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let progress = partition.committed_progress().await;
@@ -1190,7 +1190,13 @@ async fn event_time_public_handoffs_keep_point_observed_expiry_after_rollback() 
 }
 
 #[tokio::test]
-async fn ordinary_queries_see_ingest_receipts_before_either_index_publishes() {
+async fn ordinary_queries_see_batch_and_ingest_receipts_before_indexes_publish() {
+    for (route, field, code) in [("batch", "writes", "applied"), ("ingest", "records", "committed")] {
+        assert_queryable_independent_receipt(route, field, code).await;
+    }
+}
+
+async fn assert_queryable_independent_receipt(route: &str, field: &str, code: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("catalog");
     let service = open(&root).await;
@@ -1203,8 +1209,9 @@ async fn ordinary_queries_see_ingest_receipts_before_either_index_publishes() {
         row["document"]["body"] = json!(body);
         row
     };
-    write_mixed(&app, vec![row("seed-b", "b", "alpha old"), row("seed-c", "c", "alpha deleted")]).await;
     let partition = service.record("tenant", "window").await.unwrap();
+    write_mixed(&app, vec![row("seed-b", "b", "alpha old"), row("seed-c", "c", "alpha deleted")]).await;
+    wait_index_cut(&partition, 2).await;
     let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
     let directory = root.join(entry.directory());
     let lanes = ["lexical", "vector"];
@@ -1215,46 +1222,102 @@ async fn ordinary_queries_see_ingest_receipts_before_either_index_publishes() {
     update["expected"] = json!({"Match":1});
     let delete = json!({"operation_id":OperationId::new("delete-c".into()), "record_id":"c",
         "expected":{"Match":1}, "document":null});
-    let commands = json!({"records":[row("insert-d", "d", "alpha inserted"), update, delete]});
-    let ingest = || namespace_api(&app, "POST", "/api/v1/index/window/ingest", "tenant", Some(commands.clone()));
-    let (status, confirmed) = tokio::time::timeout(Duration::from_secs(5), ingest()).await.unwrap();
+    let commands = json!({(field):[row("insert-d", "d", "alpha inserted"), update, delete]});
+    let path = format!("/api/v1/index/window/{route}");
+    let write = || namespace_api(&app, "POST", &path, "tenant", Some(commands.clone()));
+    let (status, confirmed) = tokio::time::timeout(Duration::from_secs(5), write()).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     for (item, seq) in confirmed["results"].as_array().unwrap().iter().zip(3..=5) {
-        assert_eq!(item["code"], "committed", "{item}");
+        assert_eq!(item["code"], code, "{item}");
         assert_eq!(item["receipt"]["seq"], seq);
     }
     assert_eq!(confirmed["results"].as_array().unwrap().len(), 3);
     for lane in lanes {
         wait_marker(&directory.join(format!(".test-{lane}-consumer-started"))).await;
     }
-    let replay = tokio::time::timeout(Duration::from_secs(5), ingest()).await.unwrap();
+    let replay = tokio::time::timeout(Duration::from_secs(5), write()).await.unwrap();
     assert_eq!(replay, (StatusCode::OK, confirmed));
 
-    for query in [
-        json!({"query":"alpha", "fields":["body"]}),
-        json!({"query_vector":[1,0], "all":true, "fields":["body"]}),
-        json!({"query":"alpha", "query_vector":[1,0], "nprobe":1, "fields":["body"]}),
-    ] {
-        let (status, http) = namespace_api(&app, "POST", MIXED_QUERY, "tenant", Some(query.clone())).await;
-        assert_eq!(status, StatusCode::OK, "{http}");
-        let local = sdk.query("tenant", "window", serde_json::from_value(query).unwrap()).await.unwrap();
-        for result in [http, serde_json::to_value(local).unwrap()] {
-            assert_eq!(result["visible_seq"], 5);
-            let hits = result["hits"].as_array().unwrap();
-            assert_eq!(hits.len(), 2, "{result}");
-            let records = hits.iter().map(|hit| {
-                let row = &hit["record"];
-                (row["record_id"].as_str().unwrap(), row["version"].as_u64().unwrap(), row["document"]["body"].as_str().unwrap())
-            }).collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(records, [("b", 2, "alpha replacement"), ("d", 1, "alpha inserted")].into());
-        }
-    }
+    assert_ordinary_write_cut(&app, &sdk, 5, &[("b", 2, "alpha replacement"), ("d", 1, "alpha inserted")]).await;
     let progress = partition.committed_progress().await;
     assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(5), 2, 2));
     for lane in lanes {
         std::fs::remove_file(directory.join(format!(".test-{lane}-consumer-pause"))).unwrap();
     }
     wait_index_cut(&partition, 5).await;
+    drop((partition, sdk, app));
+    service.shutdown().wait().await.unwrap();
+}
+
+async fn assert_ordinary_write_cut(app: &Router, sdk: &local::LocalEngine, cut: u64, expected: &[(&str, u64, &str)]) {
+    for query in [
+        json!({"query":"alpha", "fields":["body"]}),
+        json!({"query_vector":[1,0], "all":true, "fields":["body"]}),
+        json!({"query":"alpha", "query_vector":[1,0], "nprobe":1, "fields":["body"]}),
+    ] {
+        let (status, http) = namespace_api(app, "POST", MIXED_QUERY, "tenant", Some(query.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{http}");
+        let local = sdk.query("tenant", "window", serde_json::from_value(query).unwrap()).await.unwrap();
+        for result in [http, serde_json::to_value(local).unwrap()] {
+            assert_eq!(result["visible_seq"], cut);
+            let hits = result["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), expected.len(), "{result}");
+            let records = hits.iter().map(|hit| {
+                let row = &hit["record"];
+                (row["record_id"].as_str().unwrap(), row["version"].as_u64().unwrap(), row["document"]["body"].as_str().unwrap())
+            }).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(records, expected.iter().copied().collect());
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_and_sdk_group_replacement_confirm_complete_cuts_with_paused_indexes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("catalog");
+    let service = open(&root).await;
+    let app = router(service.clone());
+    let sdk = local::LocalEngine::from_test_service(service.clone());
+    create_mixed_collection(&app).await;
+    stop_periodic_sweep(&service).await;
+    let group = |nonce, version, members: &[(&str, &str)]| {
+        let records = members.iter().map(|(id, body)| {
+            json!({"record_id":id,"document":{"body":body,"vector":[1,0]}})
+        }).collect::<Vec<_>>();
+        json!({"operation_id":OperationId::new(nonce),"group_id":"g","expected_group_version":version,"records":records})
+    };
+    let path = "/api/v1/index/window/group/replace";
+    let seed = group("seed".into(), 0, &[("b", "alpha first"), ("c", "alpha retired")]);
+    assert_eq!(namespace_api(&app, "POST", path, "tenant", Some(seed)).await.0, StatusCode::OK);
+    let partition = service.record("tenant", "window").await.unwrap();
+    wait_index_cut(&partition, 1).await;
+    let entry = service.catalog.collection_entry("tenant", "window").await.unwrap();
+    let directory = root.join(entry.directory());
+    let lanes = ["lexical", "vector"];
+    for lane in lanes {
+        std::fs::write(directory.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+    }
+
+    let new = group("sdk".into(), 1, &[("b", "alpha sdk"), ("d", "alpha added")]);
+    let receipt = tokio::time::timeout(Duration::from_secs(5), sdk.replace_group("tenant", "window",
+        serde_json::from_value(new.clone()).unwrap())).await.unwrap().unwrap();
+    assert_eq!((receipt.seq, receipt.group_version), (2, 2));
+    assert_ordinary_write_cut(&app, &sdk, 2, &[("b", 2, "alpha sdk"), ("d", 1, "alpha added")]).await;
+    let (status, replay) = namespace_api(&app, "POST", path, "tenant", Some(new)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["receipt"], serde_json::to_value(receipt).unwrap());
+
+    let new = group("http".into(), 2, &[("d", "alpha http"), ("e", "alpha final")]);
+    let (status, response) = tokio::time::timeout(Duration::from_secs(5), namespace_api(&app, "POST", path, "tenant", Some(new))).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["receipt"]["seq"], 3);
+    assert_ordinary_write_cut(&app, &sdk, 3, &[("d", 2, "alpha http"), ("e", 1, "alpha final")]).await;
+    let progress = partition.committed_progress().await;
+    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(3), 1, 1));
+    for lane in lanes {
+        std::fs::remove_file(directory.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+    }
+    wait_index_cut(&partition, 3).await;
     drop((partition, sdk, app));
     service.shutdown().wait().await.unwrap();
 }

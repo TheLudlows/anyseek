@@ -171,7 +171,7 @@ test("partial transport failure, reload and retry reuse byte-identical original 
 });
 
 test("single batch item failures never count HTTP 200 as success or dispatch the tail", async () => {
-  for (const code of ["conflict", "rejected", "outcome_unknown", "durable_pending", "recovery_required", "storage", "not_attempted"]) {
+  for (const code of ["conflict", "rejected", "outcome_unknown", "durable_pending", "recovery_required", "storage", "busy", "not_attempted"]) {
     const request = pending();
     let calls = 0;
     globalThis.fetch = async () => {
@@ -182,7 +182,7 @@ test("single batch item failures never count HTTP 200 as success or dispatch the
     assert.equal(calls, 1);
     assert.equal(request.completed, 0);
     assert.equal(request.rejected, ["conflict", "rejected"].includes(code));
-    assert.equal(request.unresolved, !["conflict", "rejected", "not_attempted"].includes(code));
+    assert.equal(request.unresolved, !["conflict", "rejected", "busy", "not_attempted"].includes(code));
   }
 });
 

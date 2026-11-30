@@ -1225,10 +1225,12 @@ async fn batch(
         return Err(bad("batch requires 1..100 independent writes"));
     }
     let key = s.authenticate(&headers).await?;
+    let gate = s.write_gate.clone().read_owned().await;
     let p = s.record(&key, &id).await?;
     #[cfg(feature = "fault-injection")]
     let pause_collection = id.clone();
     let result = s.catalog.authorized_generation(key, id, p.generation, move |_| async move {
+        let _gate = gate;
         #[cfg(feature = "fault-injection")]
         pause_authorized_for_test(&pause_collection).await?;
         let operations: Vec<_> = request.writes.iter().map(|write| write.operation_id.clone()).collect();
@@ -3169,7 +3171,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn synchronous_http_batch_keeps_100_limit_rejections_and_visibility() {
+    async fn http_batch_keeps_100_limit_rejections_and_visibility() {
         let (service,path,headers)=setup().await;
         let app=router(service.clone());
         let key=headers["apikey"].to_str().unwrap();
@@ -3192,7 +3194,7 @@ mod tests {
         assert_eq!(code,StatusCode::OK);
         assert_eq!(found["hits"].as_array().unwrap().len(),1);
         let (_,progress)=tenant_api(&app,"GET","/api/v1/index/c/ingest",key,None).await;
-        assert_eq!((progress["committed_seq"].as_u64(),progress["lexical_seq"].as_u64(),progress["vector_seq"].as_u64()),(Some(99),Some(99),Some(99)));
+        assert_eq!(progress["committed_seq"], 99);
         let (_,replay)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(body)).await;
         for i in 0..100 {
             if i!=1 {assert_eq!(replay["results"][i]["receipt"],result["results"][i]["receipt"]);}
@@ -3204,8 +3206,22 @@ mod tests {
             "record_id":"boundary","expected":if i==0 {json!("Absent")} else {json!({"Match":i})},
             "document":{"body":if i==99 {"terminal"} else {"superseded"}}})).collect();
         let body=json!({"writes":updates});
-        let (code,updated)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(body.clone())).await;
-        assert_eq!(code,StatusCode::OK);
+        let partition = service.record("tenant", "c").await.unwrap();
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (code, response) = tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(body.clone())).await;
+                assert_eq!(code, StatusCode::OK);
+                let results = response["results"].as_array().unwrap();
+                if results.iter().all(|row| row["code"] == "applied") {
+                    break response;
+                }
+                assert!(results.iter().all(|row| matches!(row["code"].as_str(), Some("applied" | "busy" | "conflict"))), "{response}");
+                let seq = partition.committed_progress().await.committed_seq.unwrap();
+                event_time_tests::wait_index_cut(&partition, seq).await;
+                // Retry the original identities after tail rotation or maintenance.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
         for (i,row) in updated["results"].as_array().unwrap().iter().enumerate() {
             assert_eq!(row["code"],"applied");
             assert_eq!(row["receipt"]["version"],i+1);
@@ -3217,8 +3233,8 @@ mod tests {
             let (code,found)=tenant_api(&app,"POST","/api/v1/index/c/query",key,Some(json!({"query":query,"length":10,"count":true}))).await;
             assert_eq!(code,StatusCode::OK);assert_eq!(found["count_total"],count);
         }
-        let (_,progress)=tenant_api(&app,"GET","/api/v1/index/c/ingest",key,None).await;
-        assert_eq!((progress["committed_seq"].as_u64(),progress["lexical_seq"].as_u64(),progress["vector_seq"].as_u64()),(Some(199),Some(199),Some(199)));
+        event_time_tests::wait_index_cut(&partition, 199).await;
+        drop(partition);
         drop(app);
         let mut shutdown=service.shutdown();
         tokio::time::timeout(std::time::Duration::from_secs(15),shutdown.wait()).await.unwrap().unwrap();

@@ -462,9 +462,13 @@ impl RetrievalView {
     pub(super) fn abort_batch(&mut self) {
         self.batch=false; self.batch_inputs.clear(); self.batch_vectors.clear();
     }
-    pub(super) async fn finish_batch(&mut self,sequence:u64,_cursors:Arc<index_consumers::Cursors>) -> Result<(),RecordError> {
-        self.batch=false;
-        self.publish_batch_prefix(sequence).await
+    pub(super) async fn finish_batch(&mut self, sequence: u64, wait_for_indexes: bool) -> Result<(), RecordError> {
+        self.batch = false;
+        self.publish_batch_prefix(sequence).await?;
+        if wait_for_indexes {
+            self.drain_indexes().await?;
+        }
+        Ok(())
     }
     pub(super) async fn publish_batch_prefix(&mut self,sequence:u64) -> Result<(),RecordError> {
         self.initialize_async().await?;

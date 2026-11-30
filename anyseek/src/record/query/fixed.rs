@@ -29,7 +29,7 @@ impl FixedQuery {
         let cut = inner.state.seq;
         let records = &inner.state.records;
         // Select local indexes with a bounded committed suffix.
-        if inner.remote.is_some() || inner.archive.is_some() {
+        if !inner.supports_queryable_tail() {
             return Ok(None);
         }
         let base = records.sealed_base();

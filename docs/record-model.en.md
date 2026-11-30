@@ -16,8 +16,8 @@ Before sending, save the complete `operation_id` and semantic request. An identi
 
 | Result | Semantics and action |
 | --- | --- |
-| Synchronous `/batch` per-item applied receipt, or successful internal `write` | The authority is durable and synchronous derived application is complete |
-| Committed item from `/ingest` or Rust `commit_writes` | The authoritative result is durable. Ordinary queries on local collections with archiving disabled can read the committed tail. The two consumer watermarks advance independently. [Progress and retries](../anyseek/src/server/README.en.md#writes-with-asynchronous-indexing) |
+| Applied `/batch` item, committed `/ingest` item, or group replacement receipt | A local collection with archiving disabled confirms a durable commit visible to ordinary queries. Archive-enrolled and S3 `/ingest` receipts confirm a durable canonical result. [Progress and retries](../anyseek/src/server/README.en.md#bulk-ingest) |
+| Low-level Rust `write` and `write_batch` | Wait for both indexes to publish before confirming. |
 | rejected / conflict / busy | Validation, precondition, or admission for this attempt. It leaves any earlier unknown outcome unresolved. |
 | outcome_unknown | Persistence or response outcome is unknown. Look up or retry with the original identity after recovery. |
 | durable_pending | Authority is durable and derived application is incomplete. Fence until recovery. |
@@ -32,13 +32,13 @@ An independently owned task takes over durable work. Cancelling HTTP does not re
 
 HTTP `/batch` validates the request and encodes per-item responses. Core `write_independent_batch` takes over ordered, non-atomic execution of at most 100 items. One detached owner holds the request, resource context, and work after cancellation, using existing engine windows of up to 64 items and 4 MiB. `write_batch` and asynchronous `commit_writes` still admit up to 64 items each.
 
-Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Do not retry unknown items in the batch. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets without copying the remaining suffix. Measure each engine window once and subtract consumed bytes as the prefix advances. Clone only commands admitted to the planner inside its reserved window. Synchronous delivery waits for both consumers. Asynchronous writes on local collections with archiving disabled admit mutable segment capacity before persisting the WAL and returning the durable receipt.
+Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets. Measure each engine window once and subtract consumed bytes as the prefix advances. Clone commands inside the reserved planning window. For local collections with archiving disabled, `/batch` and `/ingest` share tail admission and return receipts after persisting the WAL and publishing the queryable commit.
 
 ### Atomic group replacement
 
 `replace_group` reads the target head, the union of its old and requested members, and the exact receipt for the operation ID. It prepares the member values, ownership and receipt updates, checkpoint byte delta, TTL reserve, and derived index admission from those changes. An empty group retains its version and retired ownership.
 
-One `GroupApplied` WAL decision precedes whole-group publication. The partition writer and publication guard protect member installation and both index channels. A successful return confirms the commit and both visible watermarks. A failure after durability fences the partition for recovery. Replay reads the same decision, and the ordered receipt array and checkpoint format are unchanged. ID and expiry indexes are rebuilt from retained receipts on open and after maintenance collection.
+Admit the entire change before persisting one `GroupApplied` WAL decision. The partition writer and publication guard protect member installation. When the tail can hold the whole group, the receipt confirms one queryable commit and both consumers catch up in the background. A valid group larger than the tail budget, an archive-enrolled collection, or a remote collection waits for index publication. A publication failure after durability fences the partition for recovery. Replay consumes the same decision with the existing ordered receipt and checkpoint format. On open and after maintenance collection, rebuild the ID and expiry indexes from retained receipts.
 
 ## Search engine and application boundary
 

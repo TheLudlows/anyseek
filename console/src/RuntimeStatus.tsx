@@ -39,7 +39,7 @@ export function RuntimeStatus({ tenant, collection, showStatistics = false }: {
     <div className="section-heading"><h3>{t("运行状态")}</h3>
       <button type="button" className="secondary" disabled={busy} onClick={() => setRevision(value => value + 1)}>{t("刷新运行状态")}</button>
     </div>
-    <p className="field-help">{t("持久提交成功不等于立即可搜。全文与向量 / 元数据均追平后，才能确认此快照的索引进度。")}</p>
+    <p className="field-help">{t("已确认回执记录持久提交位置。全文与向量 / 元数据位置显示索引追平进度。")}</p>
     {busy ? <Busy /> : <Notice kind={state === "error" || state === "recovery" ? "error" : "info"}>{labels[state]}</Notice>}
     <Notice>{error}</Notice>
     {typeof progress?.index_error === "string" && progress.index_error && <Notice>{progress.index_error}</Notice>}

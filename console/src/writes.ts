@@ -104,7 +104,7 @@ export async function sendWrites(
         throw new ApiError(result?.message || "Write was not confirmed", result?.status, result?.code);
     } catch (error) {
       const outcome = error instanceof ApiError && ["rejected", "conflict"].includes(error.code)
-        ? "rejected" : error instanceof ApiError && error.code === "not_attempted" ? "not_attempted" : "unknown";
+        ? "rejected" : error instanceof ApiError && ["busy", "not_attempted"].includes(error.code) ? "not_attempted" : "unknown";
       finishWriteAttempt(pending, batch, unknownBefore, [outcome]);
       throw error;
     }

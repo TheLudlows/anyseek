@@ -82,7 +82,7 @@ test('ingest acknowledgement replaces the old snapshot without claiming new writ
   await expect(dialog.getByRole('region',{name:'运行状态'})).toHaveCount(0);
   expect(posted).toBe('{"records":['+original+']}');
   release();
-  await expect(dialog).toContainText('已确认提交 1 条，索引正在异步更新。');
+  await expect(dialog).toContainText('已确认写入 1 条，回执已持久化。');
   await expect(dialog).toContainText('索引尚未追平');
   await expect(dialog).not.toContainText('索引已追平此提交快照');
 });

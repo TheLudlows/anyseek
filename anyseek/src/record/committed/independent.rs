@@ -1,11 +1,11 @@
-//! Synchronous independent-write policy. HTTP only maps these decisions to rows.
+//! Ordered independent writes. HTTP maps these decisions to rows.
 use super::*;
 use futures::FutureExt;
 
-/// One synchronous independent-write result, in input order.
+/// One independent-write result, in input order.
 #[derive(Debug)]
 pub enum IndependentItem {
-    /// A durable receipt whose indexes are queryable.
+    /// A durable, queryable Record receipt.
     Applied(WriteReceipt),
     /// This input's error, including Busy or an uncertain persistence outcome.
     /// Uncertain outcomes must be resolved using the original operation ID.
@@ -35,7 +35,12 @@ impl RecordPartition {
         // Extra planning storage is admitted per bounded window before cloning.
         let partition = self.clone();
         crate::resources::spawn(async move {
-            run(&partition, &requests).await
+            let delivery = if partition.inner.lock().await.supports_queryable_tail() {
+                IndexDelivery::Asynchronous
+            } else {
+                IndexDelivery::Synchronous
+            };
+            run(&partition, &requests, delivery).await
         }).await.map_err(|error| RecordError::OutcomeUnknown(error.to_string()))
     }
 }
@@ -45,17 +50,17 @@ fn stops_batch(error: &RecordError) -> bool {
         | RecordError::RecoveryRequired | RecordError::Storage(_))
 }
 
-async fn attempt(partition: &RecordPartition, requests: &[RecordWrite]) -> Result<CommittedBatch, RecordError> {
+async fn attempt(partition: &RecordPartition, requests: &[RecordWrite], delivery: IndexDelivery) -> Result<CommittedBatch, RecordError> {
     // Keep the existing 64-input/4 MiB group admission before any attempt.
     // A refused group may still contain individually admissible commands.
     request_bytes(requests)?;
-    std::panic::AssertUnwindSafe(execute_owned(partition, requests, IndexDelivery::Synchronous))
+    std::panic::AssertUnwindSafe(execute_owned(partition, requests, delivery))
         .catch_unwind().await
         .map_err(|_| RecordError::OutcomeUnknown("Record batch owner unwound".into()))
 }
 
-async fn single(partition: &RecordPartition, request: &RecordWrite) -> Result<WriteReceipt, RecordError> {
-    let mut batch = attempt(partition, std::slice::from_ref(request)).await?;
+async fn single(partition: &RecordPartition, request: &RecordWrite, delivery: IndexDelivery) -> Result<WriteReceipt, RecordError> {
+    let mut batch = attempt(partition, std::slice::from_ref(request), delivery).await?;
     match batch.results.pop() {
         Some(CommittedItem::Committed(receipt)) => Ok(receipt),
         Some(CommittedItem::Rejected(error)) => Err(error),
@@ -63,7 +68,7 @@ async fn single(partition: &RecordPartition, request: &RecordWrite) -> Result<Wr
     }
 }
 
-async fn run(partition: &RecordPartition, requests: &[RecordWrite]) -> Vec<IndependentItem> {
+async fn run(partition: &RecordPartition, requests: &[RecordWrite], delivery: IndexDelivery) -> Vec<IndependentItem> {
     let mut rows = Vec::with_capacity(requests.len());
     let mut offset = 0;
     let mut stopped = false;
@@ -74,7 +79,7 @@ async fn run(partition: &RecordPartition, requests: &[RecordWrite]) -> Vec<Indep
         }
         let end = (offset + 64).min(requests.len());
         let chunk = &requests[offset..end];
-        let (items, stop) = match attempt(partition, chunk).await {
+        let (items, stop) = match attempt(partition, chunk, delivery).await {
             Ok(batch) => (batch.results, batch.stop),
             Err(error @ (RecordError::Busy | RecordError::Rejected(_))) => (
                 chunk.iter().map(|_| CommittedItem::NotAttempted).collect(), Some(error)),
@@ -100,7 +105,7 @@ async fn run(partition: &RecordPartition, requests: &[RecordWrite]) -> Vec<Indep
                 CommittedItem::NotAttempted if stopped || interrupted => None,
                 // Busy is local to this input. Later deletions or smaller writes
                 // must still get their own admission decision.
-                CommittedItem::NotAttempted => Some(single(partition, &requests[offset]).await),
+                CommittedItem::NotAttempted => Some(single(partition, &requests[offset], delivery).await),
             };
             let progressed = result.as_ref().is_some_and(Result::is_ok);
             rows.push(match result {
@@ -150,9 +155,9 @@ mod tests {
                 assert!(matches!(item, IndependentItem::Failed(RecordError::Conflict(_))));
             }
         }
-        let progress = p.committed_progress().await;
-        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(50), 50, 50));
+        assert_eq!(p.committed_progress().await.committed_seq, Some(50));
         assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.len(), 1);
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
         p.finish_service_shutdown().await.unwrap();
         drop(p);
         let p = RecordPartition::open(&root, config().max_journal_bytes).await.unwrap();
@@ -199,6 +204,7 @@ mod tests {
         assert!(matches!(&replay[0], IndependentItem::Applied(actual) if *actual == receipt));
         assert!(matches!(&replay[1], IndependentItem::Applied(actual) if actual.seq == 2));
         assert_eq!(p.committed_progress().await.committed_seq, Some(99));
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
         p.finish_service_shutdown().await.unwrap();
     }
 

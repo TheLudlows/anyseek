@@ -90,6 +90,25 @@ pub(super) enum IndexDelivery {
     Asynchronous,
 }
 
+/// Capacity held by the writer for a complete queryable publication.
+#[derive(Default)]
+pub(super) struct TailBudget {
+    bytes: usize,
+    rows: usize,
+}
+
+impl TailBudget {
+    pub(super) fn fits(&self, bytes: usize, rows: usize) -> bool {
+        self.bytes.saturating_add(bytes) <= MAX_OVERLAY_BYTES
+            && self.rows.saturating_add(rows) <= MAX_OVERLAY_ROWS
+    }
+
+    fn add(&mut self, bytes: usize, rows: usize) {
+        self.bytes += bytes;
+        self.rows += rows;
+    }
+}
+
 // This borrow is the ordinary write's basis proof. The owned writer was acquired
 // before capture and cannot be released until this batch is consumed/discarded.
 // All live canonical mutators use this same mutex; see the write proof in docs/record-model.md.
@@ -256,15 +275,7 @@ impl RecordPartition {
                     .map_err(|_| RecordError::RecoveryRequired)?
                     .fenced = true;
                 let sequence = inner.state.seq;
-                let publication = async {
-                    inner.index.finish_batch(sequence, partition.indexes.clone()).await?;
-                    if synchronous {
-                        // The owned writer and output fence survive cancellation
-                        // and remain held until both consumers have published.
-                        inner.index.drain_indexes().await?;
-                    }
-                    Ok::<_, RecordError>(())
-                }.await;
+                let publication = inner.index.finish_batch(sequence, synchronous).await;
                 if let Err(error) = publication {
                     inner.healthy = false;
                     log::error!(
@@ -305,6 +316,73 @@ impl RecordPartition {
 }
 
 impl Inner {
+    pub(super) fn supports_queryable_tail(&self) -> bool {
+        self.remote.is_none() && self.archive.is_none()
+    }
+
+    pub(super) async fn tail_budget(&self) -> Result<TailBudget, RecordError> {
+        let rows = self.index.submitted_tail_rows();
+        if rows > MAX_OVERLAY_ROWS {
+            // A cold rebuild can fill the initial component. Seal it before
+            // admitting new work against a bounded tail.
+            return Ok(TailBudget { bytes: 0, rows });
+        }
+        let segments = self.index.component_count().await;
+        let recent = self.state.records.recent_rows()?;
+        let bytes = self.ordinary_tail_rows(&recent, segments).try_fold(0usize, |total, row| {
+            total.checked_add(row?.wire_bytes()).ok_or(RecordError::Busy)
+        })?;
+        Ok(TailBudget { bytes, rows })
+    }
+
+    pub(super) async fn admit_write_tail(
+        &mut self,
+        cursors: &index_consumers::Cursors,
+        tail: &mut Option<TailBudget>,
+        (component_bytes, component_rows): (u64, usize),
+        (record_bytes, record_rows): (usize, usize),
+        may_rotate: bool,
+    ) -> Result<(), RecordError> {
+        let fits = |tail: &Option<TailBudget>| tail.as_ref().is_none_or(|tail| tail.fits(record_bytes, record_rows));
+        if fits(tail) && self.index.can_admit(component_bytes, component_rows).await {
+            return Ok(());
+        }
+        if may_rotate {
+            // Never stall a tail admission refusal on an unindexed prefix.
+            if tail.is_some() && !cursors.caught_up(self.state.seq) {
+                return Err(RecordError::Busy);
+            }
+            self.maintain_index_tail().await?;
+            if let Some(tail) = tail {
+                *tail = TailBudget::default();
+            }
+        }
+        if fits(tail) && self.index.can_admit(component_bytes, component_rows).await {
+            Ok(())
+        } else {
+            Err(RecordError::Busy)
+        }
+    }
+
+    pub(super) async fn reserve_write_index(
+        &self,
+        record: &Record,
+        growth: u64,
+    ) -> Result<Option<(lexical::memory::Admission, index_consumers::ComponentCredit)>, RecordError> {
+        let Some(document) = &record.document else { return Ok(None) };
+        let component = self.index.reserve_component(record, &self.config).await?;
+        let owner = self.journal.owner_guard();
+        let lexical = if growth <= crate::storage::build_budget::EXPLICIT_BUFFERS {
+            lexical::memory::Admission::Visible(
+                self.index.reserve_visible(document, &self.config, &record.record_id, owner).await?,
+            )
+        } else {
+            // Reserve native progress even while earlier work owns visible credits.
+            lexical::memory::Admission::Fallback(self.index.reserve_fallback(record, owner).await?)
+        };
+        Ok(Some((lexical, component)))
+    }
+
     fn fence_failed_write(&mut self) {
         self.healthy = false;
         self.index.abort_batch();
@@ -346,20 +424,8 @@ impl RecordPartition {
         let mut journal_bytes = 0usize;
         let mut expires_at:Option<u64>=None;
         let mut container_bound = inner.state.container_bytes(snapshot)?;
-        let mut tail_bytes = if matches!(delivery, IndexDelivery::Asynchronous)
-            && inner.remote.is_none() && inner.archive.is_none()
-        {
-            if inner.index.submitted_tail_rows() > MAX_OVERLAY_ROWS {
-                // A rebuilt mutable component can already exceed the slot
-                // limit. Admission will have to seal it before any append.
-                Some(MAX_OVERLAY_BYTES + 1)
-            } else {
-                let segments = inner.index.component_count().await;
-                let recent = inner.state.records.recent_rows()?;
-                Some(inner.ordinary_tail_rows(&recent, segments).try_fold(0usize, |total, row| {
-                    total.checked_add(row?.wire_bytes()).ok_or(RecordError::Busy)
-                })?)
-            }
+        let mut tail = if matches!(delivery, IndexDelivery::Asynchronous) && inner.supports_queryable_tail() {
+            Some(inner.tail_budget().await?)
         } else {
             None
         };
@@ -433,25 +499,8 @@ impl RecordPartition {
                     .checked_add(updates)
                     .ok_or_else(|| storage("batch native bound overflow"))?;
                 let record_bytes = prepared.record.document.as_ref().map_or(0, |_| prepared.record.wire_bytes());
-                let fits_tail = |inner: &Inner, tail_bytes: Option<usize>| tail_bytes.is_none_or(|bytes| {
-                    bytes.saturating_add(record_bytes) <= MAX_OVERLAY_BYTES
-                        && inner.index.submitted_tail_rows().saturating_add(native) <= MAX_OVERLAY_ROWS
-                });
-                if !fits_tail(&inner, tail_bytes) || !inner.index.can_admit(total, native).await {
-                    if plans.is_empty() {
-                        // Save an index rotation for when both consumers have
-                        // published this prefix, so a paused consumer cannot
-                        // stall a refused append under the writer guard.
-                        if tail_bytes.is_some() && !self.indexes.caught_up(base_seq) {
-                            return Err(RecordError::Busy);
-                        }
-                        inner.maintain_index_tail().await?;
-                        tail_bytes = tail_bytes.map(|_| 0);
-                    }
-                    if !fits_tail(&inner, tail_bytes) || !inner.index.can_admit(total, native).await {
-                        return Err(RecordError::Busy);
-                    }
-                }
+                inner.admit_write_tail(&self.indexes, &mut tail, (total, native),
+                    (record_bytes, updates), plans.is_empty()).await?;
                 // One physical frame per decision; account for every 24-byte header.
                 let physical = journal_bytes
                     .checked_add(bytes.len())
@@ -508,15 +557,9 @@ impl RecordPartition {
                 // TTL decision. Unrelated expired bodies await background GC.
                 let prior_deadline=input.previous
                     .filter(|r|temporal::visible(r,evaluation_time_ms)).and_then(|r|r.temporal.expire_at_ms);
-                if let Some(document)=&prepared.record.document {
-                    prepared.component=Some(inner.index.reserve_component(&prepared.record,&inner.config).await?);
-                    prepared.lexical=Some(if growth<=crate::storage::build_budget::EXPLICIT_BUFFERS {
-                        lexical::memory::Admission::Visible(inner.index.reserve_visible(document,&inner.config,&prepared.record.record_id,inner.journal.owner_guard()).await?)
-                    }else{
-                        // Later escrows must count this row even while an
-                        // asynchronous fallback has not published its base yet.
-                        lexical::memory::Admission::Fallback(inner.index.reserve_fallback(&prepared.record,inner.journal.owner_guard()).await?)
-                    });
+                if let Some((lexical, component)) = inner.reserve_write_index(&prepared.record, growth).await? {
+                    prepared.lexical = Some(lexical);
+                    prepared.component = Some(component);
                 }
                 let next_deadline=Some(&*prepared.record)
                     .filter(|r|r.document.is_some()).and_then(|r|r.temporal.expire_at_ms);
@@ -529,7 +572,9 @@ impl RecordPartition {
                 // This writer owns the admitted prefix until WAL and publication.
                 // Count new live rows conservatively even when they replace a
                 // row in the same prefix. Retirements use the existing masks.
-                tail_bytes = tail_bytes.map(|bytes| bytes + record_bytes);
+                if let Some(tail) = &mut tail {
+                    tail.add(record_bytes, updates);
+                }
                 journal_bytes = physical;
                 publication.push(Some(prepared));
                 Ok(plan)
