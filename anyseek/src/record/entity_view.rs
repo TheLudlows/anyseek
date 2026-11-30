@@ -331,7 +331,7 @@ impl RecordPartition {
             return Err(RecordError::RecoveryRequired);
         }
         let recent = records.recent_rows()?;
-        let count = recent.len();
+        let count = recent.size();
         if count > MAX_TAIL_ROWS || cut - base_cut > MAX_TAIL_SEQUENCE {
             return Err(RecordError::Rejected(
                 "entity adjacency tail exceeds its row or sequence budget".into(),

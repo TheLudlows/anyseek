@@ -288,13 +288,8 @@ mod tests {
     async fn query_finalize_budget_and_inner_join_do_not_cycle() {
         for (release_inner, fixed_view) in [(true, false), (false, false), (false, true)] {
             let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");
-            let settings = if fixed_view { config() } else { crate::record::query::large_suffix_config() };
-            let p=RecordPartition::create(&root,settings).await.unwrap();
-            if fixed_view {
-                p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
-            } else {
-                crate::record::query::seed_large_suffix(&p).await;
-            }
+            let p = crate::record::query::query_test_partition(&root, fixed_view).await;
+            p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
             let native=p.inner.lock().await.index.test_index().read().await.segments[0].lexical.clone();
             native.join_visible().await.unwrap(); // Writer capacity already admitted.
             let pause=native.package_path().join(".test-visible-pause");std::fs::write(&pause,b"pause").unwrap();

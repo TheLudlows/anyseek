@@ -1258,7 +1258,7 @@ impl View {
         }
         let (count, overlay_bytes) = {
             let recent = records.recent_rows()?;
-            if recent.len() > MAX_OVERLAY_ROWS {
+            if recent.size() > MAX_OVERLAY_ROWS {
                 return Err(EventTimeError::Budget(
                     "record suffix exceeds its row budget",
                 ));
@@ -1272,7 +1272,7 @@ impl View {
                             "record suffix exceeds its byte budget",
                         ))
                 })?;
-            (recent.len(), overlay_bytes)
+            (recent.size(), overlay_bytes)
         };
         let buffers =
             1024 + count * (size_of::<state_memory::Shared<Record>>() + size_of::<TailHit<'_>>());
@@ -1306,7 +1306,7 @@ impl View {
                 let segment_count = index.read().await.segments.len();
                 Some(lexical::runtime_query::WalTail::capture(
                     inner, index_seq, segment_count,
-                    selection.facets.clone(), selection.temporal.clone(), Some(work),
+                    selection.facets.clone(), selection.temporal.clone(), work,
                 )?)
             } else {
                 None

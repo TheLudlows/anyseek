@@ -317,6 +317,11 @@ impl RetrievalView {
         self.frozen_through
     }
 
+    // Both consumers may be behind the ordinals reserved by a durable batch.
+    pub(super) fn submitted_tail_rows(&self) -> usize {
+        self.reserved_rows.unwrap_or(0)
+    }
+
     pub(super) async fn stable_tail_path(&self, root: &Path) -> Option<PathBuf> {
         let path = PathBuf::from(&self.tail.read().await.index_path_string);
         let name = path.file_name()?.to_str()?;

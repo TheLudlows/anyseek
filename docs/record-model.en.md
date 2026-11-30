@@ -17,7 +17,7 @@ Before sending, save the complete `operation_id` and semantic request. An identi
 | Result | Semantics and action |
 | --- | --- |
 | Synchronous `/batch` per-item applied receipt, or successful internal `write` | The authority is durable and synchronous derived application is complete |
-| Committed item from `/ingest` or Rust `commit_writes` | The authoritative result is durable. Full-text and vector consumption is asynchronous and the sequence may not yet be searchable. [Progress and retries](../anyseek/src/server/README.en.md#writes-with-asynchronous-indexing) |
+| Committed item from `/ingest` or Rust `commit_writes` | The authoritative result is durable. Ordinary queries on local collections with archiving disabled can read the committed tail. The two consumer watermarks advance independently. [Progress and retries](../anyseek/src/server/README.en.md#writes-with-asynchronous-indexing) |
 | rejected / conflict / busy | Validation, precondition, or admission for this attempt. It leaves any earlier unknown outcome unresolved. |
 | outcome_unknown | Persistence or response outcome is unknown. Look up or retry with the original identity after recovery. |
 | durable_pending | Authority is durable and derived application is incomplete. Fence until recovery. |
@@ -32,7 +32,7 @@ An independently owned task takes over durable work. Cancelling HTTP does not re
 
 HTTP `/batch` validates the request and encodes per-item responses. Core `write_independent_batch` takes over ordered, non-atomic execution of at most 100 items. One detached owner holds the request, resource context, and work after cancellation, using existing engine windows of up to 64 items and 4 MiB. `write_batch` and asynchronous `commit_writes` still admit up to 64 items each.
 
-Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Do not retry unknown items in the batch. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets without copying the remaining suffix. Measure each engine window once and subtract consumed bytes as the prefix advances. Clone only commands admitted to the planner inside its reserved window. Synchronous delivery still waits for both consumers, and asynchronous receipts confirm only the durable authoritative outcome.
+Advance after definitive refusal. For Busy, only items known not attempted use scalar admission. After scalar success, regroup the unattempted suffix. Do not retry unknown items in the batch. Fatal interruption preserves known receipts and stops subsequent attempts. Progress uses input slices and offsets without copying the remaining suffix. Measure each engine window once and subtract consumed bytes as the prefix advances. Clone only commands admitted to the planner inside its reserved window. Synchronous delivery waits for both consumers. Asynchronous writes on local collections with archiving disabled admit mutable segment capacity before persisting the WAL and returning the durable receipt.
 
 ### Atomic group replacement
 

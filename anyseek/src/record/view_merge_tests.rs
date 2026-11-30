@@ -32,10 +32,10 @@ async fn entered(root: &Path, gate: &str) {
     }).await.unwrap();
 }
 async fn seeded(root: &Path) -> RecordPartition {
-    seeded_with_config(root, config()).await
+    seeded_partition(root, true).await
 }
-async fn seeded_with_config(root: &Path, config: RecordConfig) -> RecordPartition {
-    let p = RecordPartition::create(root, config).await.unwrap();
+async fn seeded_partition(root: &Path, fixed: bool) -> RecordPartition {
+    let p = query::query_test_partition(root, fixed).await;
     for id in ["a", "b"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
     freeze(&p).await;
     for id in ["c", "d"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
@@ -74,10 +74,8 @@ async fn readback_statistics_follow_the_selected_view_after_same_sequence_merge(
 async fn assert_readback_statistics_after_merge(fixed: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("records");
-    let settings = if fixed { config() } else { query::large_suffix_config() };
-    let p = seeded_with_config(&root, settings).await;
+    let p = seeded_partition(&root, fixed).await;
     update_delete(&p).await;
-    if !fixed { query::seed_large_suffix(&p).await; }
     let (sources, candidate) = prepare(&p).await;
     let before = p.statistics().await.unwrap();
     let gate = ".test-blocking-readback-pause";

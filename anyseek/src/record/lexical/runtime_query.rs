@@ -17,6 +17,21 @@ use crate::{
 pub(in crate::record) const MAX_OVERLAY_ROWS: usize = 128;
 pub(in crate::record) const MAX_OVERLAY_BYTES: usize = 2 * 1024 * 1024;
 
+impl super::super::Inner {
+    pub(in crate::record) fn ordinary_tail_rows<'a>(
+        &'a self,
+        recent: &'a super::super::state_values::RecentRows,
+        segment_count: usize,
+    ) -> impl Iterator<Item = Result<&'a super::super::state_memory::Shared<super::super::Record>, RecordError>> + Clone {
+        // Slot zero is the successor to the common frozen publication. Walk
+        // its reserved ordinals, including those queued in either consumer.
+        self.ordinals.iter().enumerate().step_by(segment_count).take(self.index.submitted_tail_rows())
+            .filter(|(address, id)| self.locations.get(id.as_str()) == Some(address))
+            .map(|(_, id)| recent.get(id.as_str()).filter(|row| row.document.is_some())
+                .ok_or_else(|| storage("mutable WAL row missing from the selected Record directory")))
+    }
+}
+
 /// The native readers selected while the Record cut is still held by its caller.
 pub(in crate::record) struct PinnedCorpus {
     index: VectorIndexArc,
@@ -47,6 +62,7 @@ pub(in crate::record) struct WalTail {
     facets: Vec<FacetFilter>,
     temporal: Vec<FacetFilter>,
     accepted: Vec<bool>,
+    _memory: Option<crate::resources::MemoryReservation>,
 }
 
 impl WalTail {
@@ -56,21 +72,43 @@ impl WalTail {
         segment_count: usize,
         facets: Vec<FacetFilter>,
         temporal: Vec<FacetFilter>,
-        work: Option<&QueryWork>,
+        work: &QueryWork,
     ) -> Result<Self, RecordError> {
         let recent = inner.state.records.recent_rows()?;
-        if let Some(work) = work {
-            work.charge(recent.len())?;
-        }
-        let mut rows = recent.values().filter(|row| {
+        work.charge(recent.size())?;
+        let rows = recent.values().filter(|row| {
             row.document.is_some() && inner.locations.get(&row.record_id)
                 .is_some_and(|address| address % segment_count == 0)
         }).cloned().collect::<Vec<_>>();
-        if work.is_none() {
-            // Ordinary vector counts follow the mutable segment's scan order.
-            rows.sort_unstable_by_key(|row| inner.locations[&row.record_id]);
+        Ok(Self { index_seq, live_count: inner.locations.len(), rows, facets, temporal, accepted: Vec::new(), _memory: None })
+    }
+
+    pub(in crate::record) fn capture_ordinary(
+        inner: &super::super::Inner,
+        index_seq: u64,
+        segment_count: usize,
+        facets: Vec<FacetFilter>,
+        temporal: Vec<FacetFilter>,
+    ) -> Result<Option<Self>, RecordError> {
+        let count = inner.index.submitted_tail_rows();
+        if count > MAX_OVERLAY_ROWS {
+            return Ok(None);
         }
-        Ok(Self { index_seq, live_count: inner.locations.len(), rows, facets, temporal, accepted: Vec::new() })
+        let recent = inner.state.records.recent_rows()?;
+        let selected = inner.ordinary_tail_rows(&recent, segment_count);
+        let mut bytes = 0usize;
+        for row in selected.clone() {
+            let Some(total) = bytes.checked_add(row?.wire_bytes()).filter(|n| *n <= MAX_OVERLAY_BYTES) else {
+                return Ok(None);
+            };
+            bytes = total;
+        }
+        let memory = crate::record::build_budget::admit_memory(
+            (bytes + count * size_of::<super::super::state_memory::Shared<super::super::Record>>()) as u64,
+            crate::resources::Scope::current().as_ref(),
+        )?;
+        let rows = selected.map(|row| row.cloned()).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Self { index_seq, live_count: inner.locations.len(), rows, facets, temporal, accepted: Vec::new(), _memory: Some(memory) }))
     }
 
     fn accepts(&self, ordinal: usize, evaluation: u64, work: Option<&QueryWork>) -> Result<bool, RecordError> {

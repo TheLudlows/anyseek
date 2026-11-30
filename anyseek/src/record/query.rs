@@ -614,6 +614,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_queries_use_the_mutable_tail_budget_and_keep_older_bodies() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("records");
+        let mut settings = config();
+        settings.max_journal_bytes = 16 * 1024 * 1024;
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        for start in [0, 64] {
+            let writes = (start..start + 64).map(|n| {
+                let id = format!("record-{n:03}");
+                write(&id, &id, if n == 0 { "before" } else { "other" }, ExpectedVersion::Absent)
+            }).collect::<Vec<_>>();
+            let batch = p.write_batch(&writes).await.unwrap();
+            assert!(batch.results.iter().all(|item| matches!(item, CommittedItem::Committed(_))));
+        }
+        p.inner.lock().await.maintain_index_tail().await.unwrap();
+        p.write(write("first-tail", "mutable", "before", ExpectedVersion::Absent)).await.unwrap();
+        assert!(p.inner.lock().await.state.records.recent_count() > 128);
+
+        let gate = ".test-query-candidates-pause";
+        std::fs::write(root.join(gate), b"pause").unwrap();
+        let pending = {
+            let p = p.clone();
+            tokio::spawn(async move { p.search("before".into(), None, SearchMode::Lexical, vec![], 10).await })
+        };
+        entered(&root, gate).await;
+        for lane in ["lexical", "vector"] {
+            std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+        }
+        let mut delete = write("delete-frozen", "record-000", "", ExpectedVersion::Match(1));
+        delete.document = None;
+        let committed = p.commit_writes(vec![
+            write("replace-tail", "mutable", "after", ExpectedVersion::Match(1)),
+            delete,
+            write("new-tail", "new", "after", ExpectedVersion::Absent),
+        ]).await.unwrap();
+        assert!(committed.results.iter().all(|item| matches!(item, CommittedItem::Committed(_))));
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(132), 129, 129));
+        std::fs::remove_file(root.join(gate)).unwrap();
+        let old = pending.await.unwrap().unwrap();
+        assert_eq!(old.visible_seq, 129);
+        assert_eq!(old.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["record-000", "mutable"]));
+        assert!(old.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "before"));
+        let fresh = p.search("after".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!(fresh.visible_seq, 132);
+        assert_eq!(fresh.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["mutable", "new"]));
+        assert!(p.search("before".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.is_empty());
+        for lane in ["lexical", "vector"] {
+            std::fs::remove_file(root.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+        }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&p).await;
+        p.finish_service_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn vector_tail_keeps_quantized_threshold_and_selected_field() {
         use crate::search::{ResultSort, SortOrder};
         use crate::vector::{Inference, Quantization};
@@ -1231,9 +1289,7 @@ mod tests {
     async fn assert_candidate_respects_vector_patch(fixed: bool) {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
-        let settings = if fixed { config() } else { large_suffix_config() };
-        let p = RecordPartition::create(&root, settings).await.unwrap();
-        if !fixed { seed_large_suffix(&p).await; }
+        let p = query_test_partition(&root, fixed).await;
         let mut initial = write("initial", "a", "alpha", ExpectedVersion::Absent);
         initial.document.as_mut().unwrap().shift_remove("vector");
         let initial_seq = p.write(initial).await.unwrap().seq;
@@ -1351,7 +1407,7 @@ mod tests {
     async fn candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
-        let p = RecordPartition::create(&root, large_suffix_config()).await.unwrap();
+        let p = query_test_partition(&root, false).await;
 
         p
             .commit_writes(vec![
@@ -1363,7 +1419,6 @@ mod tests {
             .unwrap();
         p.inner.lock().await.index.drain_indexes().await.unwrap();
         p.compact_journal().await.unwrap();
-        seed_large_suffix(&p).await;
         let gate = ".test-blocking-readback-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
         let pending = {
@@ -1398,7 +1453,7 @@ mod tests {
             result.count_total, 3,
             "count describes the observed index candidates"
         );
-        assert_eq!(result.visible_seq, 8);
+        assert_eq!(result.visible_seq, 5);
         p.finish_service_shutdown().await.unwrap();
     }
 }
@@ -1420,24 +1475,20 @@ pub(super) fn blocking_pause(root: &Path, name: &str) -> Result<(), RecordError>
 }
 
 #[cfg(test)]
-pub(super) fn large_suffix_config() -> RecordConfig {
-    let mut config = super::tests::config();
-    config.max_record_bytes = 1024 * 1024;
-    config.max_journal_bytes = 64 * 1024 * 1024;
-    config
-}
-
-#[cfg(test)]
-pub(super) async fn seed_large_suffix(partition: &RecordPartition) {
-    // Three valid documents exceed the combined overlay budget.
-    for n in 0..3 {
-        let id = format!("large-suffix-{n}");
-        let mut write = super::tests::write(&id, &id, "unrelated", ExpectedVersion::Absent);
-        let document = write.document.as_mut().unwrap();
-        document.shift_remove("vector");
-        document.insert("payload".into(), "x".repeat(1024 * 1024 - 4096).into());
-        partition.write(write).await.unwrap();
-    }
+pub(super) async fn query_test_partition(root: &Path, fixed: bool) -> RecordPartition {
+    let settings = super::tests::config();
+    let budget = settings.max_journal_bytes;
+    let p = RecordPartition::create(root, settings).await.unwrap();
+    if fixed { return p; }
+    // Archive-backed reads still require legacy revalidation.
+    let backup = root.with_extension("backup");
+    let medium = root.with_extension("archive");
+    std::fs::create_dir(&medium).unwrap();
+    p.finish_service_shutdown().await.unwrap();
+    drop(p);
+    RecordPartition::export_local_archive_base(root, &backup, budget).await.unwrap();
+    RecordPartition::enroll_local_archive(root, &backup, &medium, budget, budget * 4, 4, false).await.unwrap();
+    RecordPartition::open(root, budget).await.unwrap()
 }
 
 #[cfg(test)]

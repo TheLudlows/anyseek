@@ -35,6 +35,9 @@ impl Cursors {
         self.vector.fetch_max(sequence, Ordering::Release);
         self.lexical.fetch_max(sequence, Ordering::Release);
     }
+    pub(super) fn caught_up(&self, sequence: u64) -> bool {
+        self.lexical.load(Ordering::Acquire) == sequence && self.vector.load(Ordering::Acquire) == sequence
+    }
 }
 
 /// Credits belong to one immutable segment admission generation. The pending

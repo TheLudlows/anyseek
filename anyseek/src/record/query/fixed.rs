@@ -1,17 +1,13 @@
 use super::*;
-use crate::record::lexical::runtime_query::{
-    MAX_OVERLAY_BYTES, MAX_OVERLAY_ROWS, PinnedCorpus, WalTail,
-};
+use crate::record::lexical::runtime_query::{PinnedCorpus, WalTail};
 
 /// The selected record directory and committed rows at the query cut.
 pub(super) struct FixedQuery {
     pub(super) corpus: PinnedCorpus,
     pub(super) statistics: RecordStatistics,
-    base: Option<Arc<state_rows::Base>>,
-    suffix: Vec<state_memory::Shared<Record>>,
+    records: state_values::RecordSnapshot,
     output: DataOutputPermit,
     expiry: Option<Expiry>,
-    _memory: crate::resources::MemoryReservation,
 }
 
 struct Expiry {
@@ -30,7 +26,6 @@ impl FixedQuery {
         time_filters: &[FacetFilter],
         observed_at: tokio::time::Instant,
     ) -> Result<Option<Self>, RecordError> {
-        use std::sync::atomic::Ordering::Acquire;
         let cut = inner.state.seq;
         let records = &inner.state.records;
         // Select local indexes with a bounded committed suffix.
@@ -55,8 +50,7 @@ impl FixedQuery {
             (None, _, None) if segment_count == 1 => 0,
             _ => return Ok(None),
         };
-        let caught_up = partition.indexes.lexical.load(Acquire) == cut
-            && partition.indexes.vector.load(Acquire) == cut;
+        let caught_up = partition.indexes.caught_up(cut);
         if index_seq > cut || (!caught_up && index_seq == cut) {
             return Ok(None);
         }
@@ -66,37 +60,19 @@ impl FixedQuery {
             certified_floor: inner.state.time_watermark_ms,
             observed_at,
         });
-        let (suffix, memory) = {
-            let recent = records.recent_rows()?;
-            if recent.len() > MAX_OVERLAY_ROWS {
-                return Ok(None);
-            }
-            let bytes = recent.values().try_fold(0usize, |bytes, row| {
-                bytes.checked_add(row.wire_bytes()).filter(|bytes| *bytes <= MAX_OVERLAY_BYTES)
-            });
-            let Some(bytes) = bytes else {
-                return Ok(None);
-            };
-            let copies = if caught_up { 1 } else { 2 };
-            let buffers = recent.len() * size_of::<state_memory::Shared<Record>>() * copies;
-            let memory = build_budget::admit_memory(
-                (bytes + buffers) as u64,
-                crate::resources::Scope::current().as_ref(),
-            )?;
-            (recent.values().cloned().collect(), memory)
-        };
         let tail = if caught_up {
             None
         } else {
-            Some(WalTail::capture(
+            let Some(tail) = WalTail::capture_ordinary(
                 inner,
                 index_seq,
                 segment_count,
                 query.filters.clone(),
                 time_filters.to_vec(),
-                None,
-            )?)
+            )? else { return Ok(None) };
+            Some(tail)
         };
+        let records = records.snapshot()?;
         let filters: Vec<_> = query.filters.iter().chain(time_filters).cloned().collect();
         let corpus = PinnedCorpus::capture(
             &handle.index,
@@ -116,18 +92,16 @@ impl FixedQuery {
         Ok(Some(Self {
             corpus,
             statistics: inner.statistics()?,
-            base: base.cloned(),
-            suffix,
+            records,
             output: partition
                 .output_permit()?
                 .with_publication_wait(Arc::downgrade(&partition.inner)),
             expiry,
-            _memory: memory,
         }))
     }
 
     pub(super) fn source(&self, id: &str) -> Result<state_values::RecordSource, RecordError> {
-        state_values::RecordSource::pinned(self.base.as_ref(), &self.suffix, id)
+        self.records.source(id)
     }
 
     pub(super) async fn deliver(

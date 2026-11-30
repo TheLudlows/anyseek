@@ -165,6 +165,7 @@
   "storage::partition::tests::checkpoint_with_tail_reports_publication_unknown_and_reopens_complete_suffix",
   "record::query::tests::scoring_releases_record_guard_and_keeps_the_captured_view",
   "record::query::tests::ordinary_queries_read_committed_suffix_with_paused_consumers",
+  "record::query::tests::ordinary_queries_use_the_mutable_tail_budget_and_keep_older_bodies",
   "record::query::tests::vector_tail_keeps_quantized_threshold_and_selected_field",
   "record::query::tests::candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone",
   "record::query::tests::readback_waits_for_group_outcome_without_joining_partition_queue",
