@@ -877,7 +877,7 @@ impl RecordPartition {
                                 corpus.uses_wal_tail() || corpus.pins_current_vectors()
                             }) {
                                 return work.clone().with_async_reads(
-                                    corpus.search_vector(vector, ann_mode, limit, &work),
+                                    corpus.search_vector(vector, ann_mode, limit, work.clone()),
                                 ).await;
                             }
                             crate::search::search_with_counts(

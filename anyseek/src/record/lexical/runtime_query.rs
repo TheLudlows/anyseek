@@ -44,9 +44,9 @@ pub(in crate::record) struct PinnedCorpus {
 
 struct PinnedMetadata {
     selections: Vec<LiveSelection>,
-    facets: Vec<Option<PinnedFacets>>,
+    facets: Vec<Option<Arc<PinnedFacets>>>,
     vectors: Option<PinnedVectors>,
-    _memory: crate::resources::MemoryReservation,
+    memory: Arc<crate::resources::MemoryReservation>,
 }
 
 struct PinnedVectors {
@@ -173,7 +173,7 @@ impl PinnedCorpus {
             let snapshots_for_membership = (!snapshots.is_empty()).then_some(snapshots.as_slice());
             let mut selections = capture_aligned(segments, snapshots_for_membership, &active, true, work)?
                 .ok_or(RecordError::Busy)?;
-            let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
+            let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Arc::new).map(Some))
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(tail) = &wal_tail {
                 // Each post-seal write retires its previous physical row
@@ -200,7 +200,7 @@ impl PinnedCorpus {
                 prefixes: shards.iter().map(|shard| crate::vector::VectorPrefix::capture(shard)).collect(),
                 query_bounds: (shards[0].min_vector_value, shards[0].max_vector_value),
             });
-            Some(PinnedMetadata { selections, facets, vectors, _memory: memory })
+            Some(PinnedMetadata { selections, facets, vectors, memory: Arc::new(memory) })
         } else {
             None
         };
@@ -297,7 +297,7 @@ impl PinnedCorpus {
         query: Embedding,
         ann_mode: crate::vector_similarity::AnnMode,
         limit: usize,
-        work: &QueryWork,
+        work: Arc<QueryWork>,
     ) -> Result<ResultObject, RecordError> {
         self.score_vectors(query, ann_mode, limit, None, &[], Some(work))
             .await.map(|(result, _)| result)
@@ -312,11 +312,12 @@ impl PinnedCorpus {
         limit: usize,
         threshold: Option<f32>,
         fields: &[String],
-        work: Option<&QueryWork>,
+        meter: Option<Arc<QueryWork>>,
     ) -> Result<(ResultObject, Vec<usize>), RecordError> {
         use crate::vector::{Inference, Precision, Quantization, SelectedVectorRows, TopK, score_normalization, uses_vector_scale};
         use crate::vector_similarity::{QuerySimd, TurboQuant, similarity_embedding, similarity_embedding_simd};
 
+        let work = meter.as_deref();
         let tail = self.wal_tail.as_ref();
         let metadata = self.metadata.as_ref().expect("pinned vector membership");
         let root = self.index.read().await;
@@ -346,35 +347,44 @@ impl PinnedCorpus {
         } else if ann {
             charge(2 * dimensions.div_ceil(64) + n.saturating_mul(units))?;
         }
-        let _memory = crate::record::build_budget::admit_memory(
+        let memory = Arc::new(crate::record::build_budget::admit_memory(
             (n * (limit * 256 + width * size_of::<f32>())
                 + tail.map_or(0, |tail| tail.rows.len() * 128
                     + tail.rows.iter().map(|row| row.record_id.len()).sum::<usize>()
                     + usize::from(encoding_units > 0) * width * 2 * size_of::<f32>())) as u64,
             crate::resources::Scope::current().as_ref(),
-        )?;
+        )?);
         let query = prepare_vector(
             &root, query, metadata.vectors.as_ref().map(|vectors| vectors.query_bounds),
         );
         #[cfg(test)]
         if work.is_none() { super::super::query_test_gate().await; }
-        let jobs = root.segments.iter().enumerate().skip(usize::from(tail.is_some())).map(|(slot, segment)| {
+        let include_uncommitted = tail.is_none();
+        // Empty captured segments cannot contribute even if a later write
+        // advances their physical vector layout.
+        let segments = root.segments.iter().enumerate().skip(usize::from(tail.is_some()))
+            .filter(|(slot, _)| !metadata.selections[*slot].is_empty());
+        let parallel = work.is_none() && segments.clone().take(2).count() > 1;
+        let jobs = segments.map(|(slot, segment)| {
+            let vector = segment.vector.clone();
             let query = query.clone();
             let ann_mode = ann_mode.clone();
-            let selected = &metadata.selections[slot];
-            let facets = metadata.facets[slot].as_ref().expect("captured vector facets");
+            let selected = metadata.selections[slot].clone();
+            let facets = metadata.facets[slot].as_ref().expect("captured vector facets").clone();
             let prefix = metadata.vectors.as_ref().map(|vectors| vectors.prefixes[slot]);
+            let fields = fields.to_vec();
+            let work = meter.clone();
+            let memory = memory.clone();
+            let membership = metadata.memory.clone();
             async move {
-                // No captured row means this component cannot contribute,
-                // even if its mutable vector layout advances later.
-                if selected.len() == 0 {
-                    return Ok((slot, ResultObject::default()));
-                }
+                // A running task keeps these leases through its final scan
+                // poll even when cancellation drops the request's JoinSet.
+                let (_memory, _membership) = (memory, membership);
                 let contains = |ordinal| selected.contains(&ordinal);
-                let mut scored = segment.vector.search_vector_segment(
-                    Some(query), limit, tail.is_none(), threshold,
-                    ann_mode, fields.to_vec(), vec![], work,
-                    Some(SelectedVectorRows { contains: &contains, facets, prefix }),
+                let mut scored = vector.search_vector_segment(
+                    Some(query), limit, include_uncommitted, threshold,
+                    ann_mode, fields, vec![], work.as_deref(),
+                    Some(SelectedVectorRows { contains: &contains, facets: &facets, prefix }),
                     None,
                 ).await?;
                 for hit in &mut scored.results {
@@ -383,7 +393,30 @@ impl PinnedCorpus {
                 Ok::<_, RecordError>((slot, scored))
             }
         });
-        let mut channels = futures::future::try_join_all(jobs).await?;
+        let mut channels = if parallel {
+            // A native scan performs synchronous reads while holding its
+            // segment read lock. Independent workers let those scans overlap.
+            // JoinSet aborts pending work when the caller drops the query.
+            const CONCURRENT_VECTOR_SCANS: usize = 4;
+            let mut jobs = jobs;
+            let mut running = tokio::task::JoinSet::new();
+            let mut channels = Vec::new();
+            loop {
+                for job in jobs.by_ref().take(CONCURRENT_VECTOR_SCANS - running.len()) {
+                    running.spawn_on(
+                        crate::resources::lifecycle::track(crate::resources::inherit(job)),
+                        crate::INDEX_RUNTIME.handle(),
+                    );
+                }
+                let Some(channel) = running.join_next().await else { break };
+                channels.push(channel.map_err(storage)?.value?);
+            }
+            channels.sort_unstable_by_key(|(slot, _)| *slot);
+            channels
+        } else {
+            // Metered requests keep positioned reads on their existing owner.
+            futures::future::try_join_all(jobs).await?
+        };
         if let Some(tail) = tail {
             let (query, scale, norm, zero_point, sum_q) = query;
             let query_simd = QuerySimd::for_dispatch(&query, root.is_simd);
@@ -912,7 +945,7 @@ async fn search_corpus(
         }).collect()
     };
     let mut pinned_readers = pinned_metadata.map(|metadata| {
-        metadata.facets.iter().map(|facets| facets.as_ref().map(PinnedFacets::reader)).collect::<Vec<_>>()
+        metadata.facets.iter().map(|facets| facets.as_deref().map(PinnedFacets::reader)).collect::<Vec<_>>()
     });
     let accepts = |slot: usize, ordinal: usize, identity: &Identity| {
         Ok(if let (Some(metadata), Some(readers)) = (pinned_metadata, pinned_readers.as_mut()) {
