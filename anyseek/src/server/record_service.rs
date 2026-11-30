@@ -202,7 +202,56 @@ async fn owned<T: Send + 'static>(
 #[derive(Clone)]
 enum TransportData {
     Record(DataOutputPermit),
+    Query(Arc<QueryOutput>),
     Entity(Arc<entity::Output>),
+}
+
+struct QueryOutput {
+    record: DataOutputPermit,
+    catalog: anyseek::catalog::CatalogFrameGeneration,
+    deadline: tokio::time::Instant,
+}
+
+impl QueryOutput {
+    fn check_deadline(&self) -> Result<(), Error> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(output_timeout());
+        }
+        Ok(())
+    }
+
+    fn try_handoff<T>(&self, handoff: impl FnOnce() -> T) -> Result<Option<T>, Error> {
+        // The Record fence is pinned. Only try the Catalog lock while holding it.
+        let catalog = self.catalog.try_pin()?;
+        self.check_deadline()?;
+        Ok(catalog.map(|_guard| handoff()))
+    }
+
+    fn deliver<T>(&self, handoff: impl FnOnce() -> T) -> Result<T, Error> {
+        self.check_deadline()?;
+        self.record.deliver(|| self.try_handoff(handoff))??.ok_or(CatalogError::Busy.into())
+    }
+
+    async fn deliver_after_publication<T>(&self, handoff: impl FnOnce() -> T) -> Result<T, Error> {
+        let mut handoff = Some(handoff);
+        let delivery = async {
+            loop {
+                self.check_deadline()?;
+                let delivered = self.record.deliver_after_publication(|| {
+                    self.try_handoff(|| handoff.take().unwrap()())
+                }).await??;
+                if let Some(value) = delivered {
+                    return Ok(value);
+                }
+                self.catalog.wait_active().await?;
+            }
+        };
+        tokio::time::timeout_at(self.deadline, delivery).await.unwrap_or_else(|_| Err(output_timeout()))
+    }
+}
+
+fn output_timeout() -> Error {
+    Error(StatusCode::SERVICE_UNAVAILABLE, "output_timeout", "output delivery deadline exceeded".into())
 }
 
 struct DataBody {
@@ -243,7 +292,7 @@ impl http_body::Body for DataBody {
                     if self.deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                         self.bytes = None;
                         return Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
-                            "output publication deadline exceeded"))));
+                            output_timeout().2))));
                     }
                     // A body may not be polled again until the client is ready.
                     // An independently polled waiter releases the mutex promptly;
@@ -257,7 +306,7 @@ impl http_body::Body for DataBody {
                             let publication = deliver_after_publication(data.as_ref(), || ());
                             match deadline {
                                 Some(deadline) => tokio::time::timeout_at(deadline, publication).await
-                                    .unwrap_or_else(|_| Err(Error(StatusCode::SERVICE_UNAVAILABLE, "output_timeout", "output publication deadline exceeded".into()))),
+                                    .unwrap_or_else(|_| Err(output_timeout())),
                                 None => publication.await,
                             }
                         };
@@ -272,11 +321,7 @@ impl http_body::Body for DataBody {
 }
 
 fn transport_data(response: &Response) -> Option<TransportData> {
-    let extensions = response.extensions();
-    if let Some(data) = extensions.get::<Arc<entity::Output>>() {
-        return Some(TransportData::Entity(data.clone()));
-    }
-    extensions.get::<DataOutputPermit>().cloned().map(TransportData::Record)
+    response.extensions().get::<TransportData>().cloned()
 }
 
 fn response<T: Serialize>(value: T) -> Result<Response, Error> {
@@ -285,6 +330,7 @@ fn response<T: Serialize>(value: T) -> Result<Response, Error> {
 fn deliver<T>(data: Option<&TransportData>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
     match data {
         Some(TransportData::Record(data)) => data.deliver(handoff).map_err(Error::from),
+        Some(TransportData::Query(data)) => data.deliver(handoff),
         Some(TransportData::Entity(data)) => data.deliver(handoff),
         None => Ok(handoff()),
     }
@@ -292,6 +338,7 @@ fn deliver<T>(data: Option<&TransportData>, handoff: impl FnOnce() -> T) -> Resu
 async fn deliver_after_publication<T>(data: Option<&TransportData>, handoff: impl FnOnce() -> T) -> Result<T, Error> {
     match data {
         Some(TransportData::Record(data)) => data.deliver_after_publication(handoff).await.map_err(Error::from),
+        Some(TransportData::Query(data)) => data.deliver_after_publication(handoff).await,
         Some(TransportData::Entity(data)) => data.deliver_after_publication(handoff).await,
         None => Ok(handoff()),
     }
@@ -362,10 +409,8 @@ fn encode_data_response<T: Serialize>(
     if let Some(code) = code {
         response.headers_mut().insert(ERROR_CODE_HEADER, header::HeaderValue::from_static(code));
     }
-    match data {
-        Some(TransportData::Record(data)) => { response.extensions_mut().insert(data); }
-        Some(TransportData::Entity(data)) => { response.extensions_mut().insert(data); }
-        None => {}
+    if let Some(data) = data {
+        response.extensions_mut().insert(data);
     }
     Ok(response)
 }
@@ -1969,8 +2014,10 @@ async fn query(
     let request_id = diagnostics::REQUEST_ID.try_with(Clone::clone).unwrap_or_else(|_| diagnostics::new_id());
     let request: SearchRequestObject = parse(&bytes)?;
     let key = s.authenticate(&headers).await?;
-    let (result, data) = query_collection(&s, key, id, request, request_id).await?;
-    protected_after_publication(result, data).await
+    let deadline = REQUEST_DEADLINE.with(|deadline| *deadline);
+    let (result, data) = query_collection(&s, key, id, request, request_id, deadline).await?;
+    // The delivery middleware rechecks the permit before returning headers.
+    encode_data_response(result, Some(TransportData::Query(Arc::new(data))))
 }
 
 async fn query_mixed_time_collection(
@@ -2086,7 +2133,8 @@ async fn pause_event_read_handoff(s: &Service, deadline: tokio::time::Instant) {
 
 async fn query_collection(
     s: &Arc<Service>, key: String, id: String, request: SearchRequestObject, request_id: String,
-) -> Result<(Result<QueryResponse, Error>, DataOutputPermit), Error> {
+    deadline: tokio::time::Instant,
+) -> Result<(Result<QueryResponse, Error>, QueryOutput), Error> {
     let p = s.record(&key, &id).await?;
     let data = p.output_permit_after_publication().await?;
     let mode = request.search_mode(s.default_nprobe).map_err(bad)?;
@@ -2099,6 +2147,7 @@ async fn query_collection(
     if request.query_vector.is_none() && request.similarity_threshold.is_some() {
         return Err(bad("similarity_threshold requires query_vector"));
     }
+    let catalog = s.catalog.frame_generation(&key, &id, p.generation)?;
     let result =s.catalog.authorized_generation(key, id, p.generation,move|entry|async move{
         let start=std::time::Instant::now();
         let vector=request.query_vector.as_ref().map(|value|anyseek::vector::parse_external_embedding(value,&entry.config.index.inference)).transpose().map_err(bad)?;
@@ -2119,11 +2168,12 @@ async fn query_collection(
             diagnostics,
         }, expiry))
     }).await?;
-    match result {
-        Ok((response, Some(expiry))) => Ok((Ok(response), data.with_time_fence(expiry))),
-        Ok((response, None)) => Ok((Ok(response), data)),
-        Err(error) => Ok((Err(error), data)),
-    }
+    let (result, record) = match result {
+        Ok((response, Some(expiry))) => (Ok(response), data.with_time_fence(expiry)),
+        Ok((response, None)) => (Ok(response), data),
+        Err(error) => (Err(error), data),
+    };
+    Ok((result, QueryOutput { record, catalog, deadline }))
 }
 
 /// Results and index progress for a scoped record query.
@@ -3022,6 +3072,14 @@ mod tests {
         let old = service.record("tenant", "c").await.unwrap();
         let command = json!({"operation_id":OperationId::new("write-once".into()),"record_id":"r","expected":"Absent","document":{"body":"old"}});
         assert_eq!(tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[command.clone()]}))).await.0,StatusCode::OK);
+        let request = json!({"query":"old", "fields":["body"]});
+        let ready = namespace_response(&app, "POST", "/api/v1/index/c/query", "tenant", Some(request.clone())).await;
+        assert_eq!(ready.status(), StatusCode::OK);
+        let (prepared, output) = query_collection(
+            &service, "tenant".into(), "c".into(), serde_json::from_value(request).unwrap(),
+            diagnostics::new_id(), tokio::time::Instant::now() + service.request_timeout,
+        ).await.unwrap();
+        assert_eq!(prepared.unwrap().hits()[0].record.record_id, "r");
         let backup = json!({"operation_id":OperationId::new("same-backup".into())});
         let (status, before) = tenant_api(&app,"POST","/api/v1/index/c/backup",key,Some(backup.clone())).await;
         assert_eq!(status,StatusCode::OK);
@@ -3031,10 +3089,17 @@ mod tests {
         assert_eq!(tenant_api(&app,"POST","/api/v1/index",key,Some(create.clone())).await.0,StatusCode::OK);
         let current = service.record("tenant","c").await.unwrap();
         assert_ne!(old.generation,current.generation);
+        assert!(matches!(output.deliver_after_publication(|| ()).await, Err(Error(StatusCode::FORBIDDEN, "unauthorized", _))));
+        assert!(axum::body::to_bytes(ready.into_body(), MAX_RESPONSE).await.is_err());
+        drop(output);
         assert!(service.catalog.authorized_generation("tenant".into(),"c".into(),old.generation,
             |_|async{panic!("old handle ran against replacement")}).await.is_err());
         let mut fresh = command.clone(); fresh["document"]["body"]=json!("new");
         assert_eq!(tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(json!({"writes":[fresh]}))).await.0,StatusCode::OK);
+        let (status, fresh) = tenant_api(&app, "POST", "/api/v1/index/c/query", key,
+            Some(json!({"query":"new", "fields":["body"]}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fresh["count"], 1);
         let (status, after) = tenant_api(&app,"POST","/api/v1/index/c/backup",key,Some(backup)).await;
         assert_eq!(status,StatusCode::OK); assert_ne!(before["backup_id"],after["backup_id"]);
         // Replaying the old delete cannot remove the replacement from the live cache.
@@ -3273,9 +3338,14 @@ mod tests {
         seed_existing_point(&record).await;
         let data=record.output_permit_after_publication().await.unwrap();
         assert!(data.deliver(||()).is_ok());
+        let app = router(service.clone());
+        let query = json!({"query":"existing"});
+        let query_body = namespace_response(&app, "POST", "/api/v1/index/c/query", "tenant", Some(query.clone())).await;
+        assert_eq!(query_body.status(), StatusCode::OK);
         let prepared_bodies=[
             protected_data(Ok(json!({"body":"must not escape"})),Some(data.clone())).unwrap().into_body(),
             protected_data::<Value>(Err(bad("ordinary error")),Some(data.clone())).unwrap().into_body(),
+            query_body.into_body(),
         ];
         let mut request=json!({"writes":[
             {"operation_id":OperationId::new("service-fence-failure".into()),"record_id":"r","expected":"Absent","document":{"body":"alpha"}},
@@ -3290,11 +3360,14 @@ mod tests {
         assert!(matches!(record.output_permit_after_publication().await,Err(RecordError::RecoveryRequired)));
         assert_eq!(data.deliver_after_publication(||()).await,Err(RecordError::RecoveryRequired));
         assert!(matches!(record.output_permit(),Err(RecordError::RecoveryRequired)));
-        let response = router(service.clone()).oneshot(existing_point_request(&headers)).await.unwrap();
+        let response = app.clone().oneshot(existing_point_request(&headers)).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let value: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), MAX_RESPONSE).await.unwrap()).unwrap();
         assert_eq!(value["code"], "recovery_required");
         assert!(value.get("document").is_none());
+        let (status, body) = namespace_api(&app, "POST", "/api/v1/index/c/query", "tenant", Some(query)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "recovery_required");
         let sdk = local::LocalEngine::from_test_service(service.clone());
         assert_eq!(sdk.get("tenant", "c", "existing").await.unwrap_err().code(), "recovery_required");
         drop(sdk);
@@ -3312,6 +3385,7 @@ mod tests {
             let mut body=protected_data::<Value>(Err(error.into()),Some(data.clone())).unwrap().into_body();
             assert!(matches!(std::future::poll_fn(|cx|Pin::new(&mut body).poll_frame(cx)).await,Some(Ok(_))));
         }
+        drop(app);
         drop(data);
         drop(record);
         service.shutdown().wait().await.unwrap();
@@ -3495,6 +3569,32 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), service.shutdown().wait()).await.unwrap().unwrap();
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_query_body_rejects_expired_deadline_without_pending_publication() {
+        use http_body::Body as _;
+        let (service, path, _) = setup().await;
+        let app = router(service.clone());
+        let row = json!({"operation_id":OperationId::new("write-before-query".into()), "record_id":"r",
+            "expected":"Absent", "document":{"body":"alpha"}});
+        assert_eq!(namespace_api(&app, "POST", "/api/v1/index/c/batch", "tenant",
+            Some(json!({"writes":[row]}))).await.0, StatusCode::OK);
+        let query = json!({"query":"alpha"});
+        let ready = namespace_response(&app, "POST", "/api/v1/index/c/query", "tenant", Some(query)).await;
+        assert_eq!(ready.status(), StatusCode::OK);
+        let mut body = ready.into_body();
+
+        tokio::time::pause();
+        tokio::time::advance(service.request_timeout).await;
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        assert!(matches!(futures::poll!(frame), Poll::Ready(Some(Err(_)))));
+        assert!(std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.is_none());
+        tokio::time::resume();
+
+        drop((body, app));
+        service.shutdown().wait().await.unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

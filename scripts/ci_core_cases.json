@@ -242,6 +242,8 @@
   "record::remote_checkpoint::tests::remote_committed_ingest_continues_rejections_and_cold_replays",
   "server::record_service::tests::committed_ingest_engine_boundary_keeps_plain_metadata",
   "server::record_service::tests::committed_ingest_http_receipts_rejections_and_lookup",
+  "server::record_service::tests::collection_recreation_http_retries_and_captured_handles_keep_their_generation",
+  "server::record_service::tests::ordinary_query_body_rejects_expired_deadline_without_pending_publication",
   "server::record_service::committed_ingest_schema_has_receipts_and_interrupted_envelopes",
   "server::record_service::tests::synchronous_http_batch_keeps_100_limit_rejections_and_visibility",
   "server::record_service::tests::reclamation_waits_for_service_backup_before_catalog_lifecycle",

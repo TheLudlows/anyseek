@@ -289,10 +289,10 @@ impl LocalEngine {
         tokio::time::timeout_at(
             deadline,
             self.run(tenant, collection, Lane::Foreground, async move |service, tenant, id| {
-                let (paths, _) = entity::query_collection(
+                let (paths, output) = entity::query_collection(
                     &service, tenant, id, direction, (anchor, kind), visit_limit, deadline,
                 ).await?;
-                Ok(paths)
+                output.deliver_after_publication(|| paths).await
             }),
         )
         .await
@@ -306,18 +306,18 @@ impl LocalEngine {
         collection: &str,
         query: SearchRequestObject,
     ) -> Result<QueryResponse, LocalError> {
-        self.run(
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        tokio::time::timeout_at(deadline, self.run(
             tenant,
             collection,
             Lane::Foreground,
             async move |service, tenant, collection| {
                 let (result, data) =
-                    query_collection(&service, tenant, collection, query, diagnostics::new_id())
+                    query_collection(&service, tenant, collection, query, diagnostics::new_id(), deadline)
                         .await?;
                 Ok(data.deliver_after_publication(|| result).await??)
             },
-        )
-        .await
+        )).await.map_err(|_| LocalError::from(output_timeout()))?
     }
 
     /// Build the optional event-time projection for one local collection cut.

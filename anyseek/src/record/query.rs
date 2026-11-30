@@ -133,7 +133,7 @@ enum ReadbackCut {
 }
 
 enum Readback<'a> {
-    Locked(tokio::sync::MutexGuard<'a, Inner>),
+    Locked { inner: tokio::sync::MutexGuard<'a, Inner>, output_revision: u64 },
     Validated(RecordStatistics),
 }
 
@@ -208,7 +208,7 @@ impl ReadbackCut {
         };
         trace_readback(request_id, path, if waited { "pending_group" } else { reason });
         check?;
-        Ok(Readback::Locked(inner))
+        Ok(Readback::Locked { inner, output_revision })
     }
 }
 
@@ -306,7 +306,7 @@ impl RecordPartition {
         request_id: Option<&str>,
     ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
         let time_filters;
-        let (handle, evaluation, output_revision, root, group_publication_revision, mut fixed) = {
+        let (handle, evaluation, root, readback_revisions, mut fixed) = {
             let mut inner = self.inner.lock().await;
             // Retry deferred maintenance during capture so a validated result
             // can leave the query worker without queuing for Inner again.
@@ -327,12 +327,19 @@ impl RecordPartition {
             time_filters = filters;
             let fixed = fixed::FixedQuery::capture(self, &inner, &handle, &query, &time_filters, observed_at).await
                 .map_err(|error| observe_busy(request_id, "capture", error))?;
+            // Only legacy readback needs to detect concurrent changes. A fixed
+            // view resolves rows at its cut and carries its own output fence.
+            let readback_revisions = if fixed.is_none() {
+                let revision = self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()?;
+                Some((inner.state.group_publication_revision(), revision))
+            } else {
+                None
+            };
             (
                 handle,
                 inner.evaluation_time_ms,
-                self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()?,
                 inner.journal.root().to_owned(),
-                inner.state.group_publication_revision(),
+                readback_revisions,
                 fixed,
             )
         };
@@ -427,6 +434,7 @@ impl RecordPartition {
             trace_readback(request_id, "fixed", reason);
             (view.statistics.visible_seq, records, Readback::Validated(view.statistics.clone()))
         } else {
+            let (group_publication_revision, output_revision) = readback_revisions.expect("legacy readback captured revisions");
             let mut inner = self.inner.lock().await;
             check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some(), request_id, "group_after_scoring")?;
             let (cut, read_time) = (inner.state.seq, inner.evaluation_time_ms);
@@ -438,7 +446,7 @@ impl RecordPartition {
                 }
             }
             if pinned.is_empty() {
-                (cut, Vec::new(), Readback::Locked(inner))
+                (cut, Vec::new(), Readback::Locked { inner, output_revision })
             } else {
                 let witness = ReadbackCut::capture(&inner, &self.indexes)?;
                 drop(inner);
@@ -449,7 +457,7 @@ impl RecordPartition {
         };
         let mut hits = Vec::with_capacity(records.len());
         for (PinnedCandidate { rank, candidate, source }, record) in records {
-            if let Readback::Locked(inner) = &publication
+            if let Readback::Locked { inner, .. } = &publication
                 && (!temporal::visible(&record, inner.evaluation_time_ms)
                     || (inner.state.seq != cut && !source.still_selected(&inner.state.records, &candidate.identity.id)?)
                     || !candidate.is_current(inner).await?)
@@ -482,7 +490,7 @@ impl RecordPartition {
         }
         let statistics = match publication {
             Readback::Validated(statistics) => statistics,
-            Readback::Locked(inner) => {
+            Readback::Locked { inner, output_revision } => {
                 if self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()? != output_revision {
                     return Err(RecordError::RecoveryRequired);
                 }

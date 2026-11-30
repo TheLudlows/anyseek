@@ -1208,13 +1208,14 @@ async fn ordinary_query_handoff_rejects_a_hit_that_expired_after_headers() {
     assert_eq!(sdk_result.hits()[0].record.record_id, "expires");
     let (prepared, data) = super::query_collection(
         &service, "tenant".into(), "window".into(), serde_json::from_value(request.clone()).unwrap(), diagnostics::new_id(),
+        tokio::time::Instant::now() + service.request_timeout,
     ).await.unwrap();
     assert_eq!(prepared.unwrap().hits().len(), 1);
 
     clock.set(expiry + 1);
     assert!(sdk.get("tenant", "window", "expires").await.unwrap().is_none());
     clock.set(expiry - 1_000);
-    assert!(matches!(data.deliver_after_publication(|| ()).await, Err(RecordError::Busy)));
+    assert!(matches!(data.deliver_after_publication(|| ()).await, Err(Error(_, "busy", _))));
     let mut body = ready.into_body();
     use http_body::Body as _;
     let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
