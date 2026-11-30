@@ -581,7 +581,7 @@ impl RecordPartition {
             .take(length)
             .map(|(id, hit)| {
                 work.charge(1)?;
-                let source = view.source(&id);
+                let source = view.source(&id)?;
                 Ok::<_, RecordError>((id, hit, source))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1172,8 +1172,8 @@ impl RetrievalPublication {
 }
 
 impl View {
-    fn source(&self, id: &str) -> state_values::RecordSource {
-        state_values::RecordSource::pinned(&self.base, &self.suffix, id)
+    fn source(&self, id: &str) -> Result<state_values::RecordSource, RecordError> {
+        state_values::RecordSource::pinned(Some(&self.base), &self.suffix, id)
     }
 
     async fn capture(

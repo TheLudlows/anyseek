@@ -39,7 +39,7 @@ struct PinnedVectors {
     query_bounds: (f32, f32),
 }
 
-/// The authoritative, already-applied WAL tail for a certified index base.
+/// The authoritative, already-applied WAL tail after the selected index prefix.
 pub(in crate::record) struct WalTail {
     index_seq: u64,
     live_count: usize,
@@ -146,7 +146,10 @@ impl PinnedCorpus {
                 {
                     return Err(RecordError::Busy);
                 }
-                let template = snapshots.first().ok_or(RecordError::Busy)?.clone();
+                let template = match snapshots.first() {
+                    Some(snapshot) => snapshot.clone(),
+                    None => root.segments[0].lexical.snapshot().await?,
+                };
                 snapshots.insert(0, template);
                 selections.insert(0, LiveSelection::Ordinals(Arc::default()));
                 facets.insert(0, None);

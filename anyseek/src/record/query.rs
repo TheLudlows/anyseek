@@ -40,12 +40,12 @@ impl Candidate {
         self,
         rank: usize,
         corpus: &lexical::runtime_query::PinnedCorpus,
-        source: impl FnOnce(&str) -> state_values::RecordSource,
+        source: impl FnOnce(&str) -> Result<state_values::RecordSource, RecordError>,
     ) -> Result<PinnedCandidate, RecordError> {
         if !corpus.matches_candidate(self.hit.doc_id, &self.identity) {
             return Err(RecordError::Busy);
         }
-        let source = source(&self.identity.id);
+        let source = source(&self.identity.id)?;
         Ok(PinnedCandidate { rank, candidate: self, source })
     }
 }
@@ -592,6 +592,12 @@ mod tests {
 
     #[tokio::test]
     async fn ordinary_lexical_reads_committed_suffix_with_paused_consumers() {
+        for sealed in [false, true] {
+            assert_ordinary_lexical_reads_committed_suffix(sealed).await;
+        }
+    }
+
+    async fn assert_ordinary_lexical_reads_committed_suffix(sealed: bool) {
         use crate::search::{ResultSort, SortOrder};
         use std::time::Duration;
 
@@ -612,7 +618,10 @@ mod tests {
         }
         p.replace_group(replacement("old-group", 0, &["g1", "g2"], "group original"))
             .await.unwrap();
-        p.compact_journal().await.unwrap();
+        if sealed {
+            p.compact_journal().await.unwrap();
+        }
+        assert_eq!(p.inner.lock().await.state.records.has_sealed_base(), sealed);
         let indexed = p.committed_progress().await.committed_seq.unwrap();
         for lane in ["lexical", "vector"] {
             std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
@@ -656,6 +665,12 @@ mod tests {
         assert_eq!(lagging.hits[0].record.record_id, "d");
         assert_eq!(lagging.hits[0].record.document.as_ref().unwrap()["body"], "alpha beta new");
         assert_eq!(lagging.hits[0].channels[0].rank, 1);
+        let mut phrase = query();
+        phrase.text = "\"beta new\"".into();
+        phrase.offset = 0;
+        let phrase = p.query(phrase).await.unwrap();
+        assert_eq!(phrase.count_total, 1);
+        assert_eq!(phrase.hits[0].record.record_id, "d");
 
         let gate = ".test-query-scoring-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
@@ -787,7 +802,7 @@ mod tests {
                 std::fs::remove_file(root.join(gate)).unwrap();
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
                     .await.expect("query must finish after group publication").unwrap();
-                if sealed {
+                if matches!(mode, SearchMode::Lexical) {
                     let fixed = result.unwrap();
                     assert_eq!(fixed.visible_seq, complete_old.visible_seq);
                     assert_eq!(fixed.count_total, 3);
@@ -1058,12 +1073,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captured_candidate_rejects_same_body_version_vector_patch() {
+    async fn captured_candidate_respects_same_body_version_vector_patch() {
+        for fixed in [false, true] {
+            assert_candidate_respects_vector_patch(fixed).await;
+        }
+    }
+
+    async fn assert_candidate_respects_vector_patch(fixed: bool) {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
         let p = RecordPartition::create(&root, config()).await.unwrap();
         let mut initial = write("initial", "a", "alpha", ExpectedVersion::Absent);
         initial.document.as_mut().unwrap().shift_remove("vector");
+        if !fixed {
+            let now = p.inner.lock().await.observe_time().unwrap();
+            initial.temporal = Some(TemporalMetadata {
+                expire_at_ms: Some(now + 60_000),
+                ..Default::default()
+            });
+        }
         p.write(initial).await.unwrap();
         let gate = ".test-query-candidates-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
@@ -1077,8 +1105,17 @@ mod tests {
         let receipt = p.write(patch).await.unwrap();
         assert_eq!(receipt.version, 1);
         std::fs::remove_file(root.join(gate)).unwrap();
-        assert!(pending.await.unwrap().unwrap().hits.is_empty());
-        assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.len(), 1);
+        let prior = pending.await.unwrap().unwrap();
+        if fixed {
+            assert_eq!(prior.visible_seq, 1);
+            assert_eq!(prior.hits.len(), 1);
+            assert!(!prior.hits[0].record.document.as_ref().unwrap().contains_key("vector"));
+        } else {
+            assert!(prior.hits.is_empty());
+        }
+        let fresh = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!(fresh.visible_seq, 2);
+        assert_eq!(fresh.hits[0].record.document.as_ref().unwrap()["vector"], serde_json::json!([1.0, 0.0]));
     }
 
     #[tokio::test]

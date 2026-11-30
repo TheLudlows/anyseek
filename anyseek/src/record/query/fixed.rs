@@ -3,11 +3,11 @@ use crate::record::lexical::runtime_query::{
     MAX_OVERLAY_BYTES, MAX_OVERLAY_ROWS, PinnedCorpus, WalTail,
 };
 
-/// A certified record directory and the committed overrides at the query cut.
+/// The selected record directory and committed rows at the query cut.
 pub(super) struct FixedLexical {
     pub(super) corpus: PinnedCorpus,
     pub(super) statistics: RecordStatistics,
-    base: Arc<state_rows::Base>,
+    base: Option<Arc<state_rows::Base>>,
     suffix: Vec<state_memory::Shared<Record>>,
     output: DataOutputPermit,
     _memory: crate::resources::MemoryReservation,
@@ -24,8 +24,7 @@ impl FixedLexical {
         use std::sync::atomic::Ordering::Acquire;
         let cut = inner.state.seq;
         let records = &inner.state.records;
-        // Select local indexes with a certified base and ordering over
-        // captured identities and scores.
+        // Select local indexes and ordering over captured identities and scores.
         if !matches!(query.mode, SearchMode::Lexical)
             || inner.remote.is_some()
             || inner.archive.is_some()
@@ -34,21 +33,27 @@ impl FixedLexical {
         {
             return Ok(None);
         }
-        let (Some(index_seq), Some(base), Some(anchor)) = (
-            inner.index.frozen_through(),
-            records.sealed_base(),
-            &inner.anchor,
-        ) else {
-            return Ok(None);
+        let base = records.sealed_base();
+        let segment_count = handle.index.read().await.segments.len();
+        let index_seq = match (base, &inner.anchor, inner.index.frozen_through()) {
+            (Some(base), Some(anchor), Some(sequence)) => {
+                let certified = anchor.checkpoint_state()?;
+                if certified.seq > sequence
+                    || !certified.records.sealed_base().is_some_and(|owner| Arc::ptr_eq(owner, base))
+                {
+                    return Ok(None);
+                }
+                sequence
+            }
+            // The initial mutable segment can be reconstructed entirely from
+            // committed records. After rotation, the frozen prefix is retained.
+            (None, _, Some(sequence)) => sequence,
+            (None, _, None) if segment_count == 1 => 0,
+            _ => return Ok(None),
         };
         let caught_up = partition.indexes.lexical.load(Acquire) == cut
             && partition.indexes.vector.load(Acquire) == cut;
-        let certified = anchor.checkpoint_state()?;
-        if certified.seq > index_seq
-            || index_seq > cut
-            || (!caught_up && index_seq == cut)
-            || !certified.records.sealed_base().is_some_and(|owner| Arc::ptr_eq(owner, base))
-        {
+        if index_seq > cut || (!caught_up && index_seq == cut) {
             return Ok(None);
         }
         let (suffix, memory) = {
@@ -73,7 +78,6 @@ impl FixedLexical {
         let tail = if caught_up {
             None
         } else {
-            let segment_count = handle.index.read().await.segments.len();
             Some(WalTail::capture(
                 inner,
                 index_seq,
@@ -102,7 +106,7 @@ impl FixedLexical {
         Ok(Some(Self {
             corpus,
             statistics: inner.statistics()?,
-            base: base.clone(),
+            base: base.cloned(),
             suffix,
             output: partition
                 .output_permit()?
@@ -111,8 +115,8 @@ impl FixedLexical {
         }))
     }
 
-    pub(super) fn source(&self, id: &str) -> state_values::RecordSource {
-        state_values::RecordSource::pinned(&self.base, &self.suffix, id)
+    pub(super) fn source(&self, id: &str) -> Result<state_values::RecordSource, RecordError> {
+        state_values::RecordSource::pinned(self.base.as_ref(), &self.suffix, id)
     }
 
     pub(super) async fn deliver(

@@ -371,10 +371,14 @@ pub(super) enum RecordSource {
     Sealed(Arc<state_rows::Base>),
 }
 impl RecordSource {
-    pub(super) fn pinned(base: &Arc<state_rows::Base>, suffix: &[Shared<Record>], id: &str) -> Self {
+    pub(super) fn pinned(
+        base: Option<&Arc<state_rows::Base>>,
+        suffix: &[Shared<Record>],
+        id: &str,
+    ) -> Result<Self, RecordError> {
         match suffix.binary_search_by(|row| row.record_id.as_str().cmp(id)) {
-            Ok(index) => Self::Recent(suffix[index].clone()),
-            Err(_) => Self::Sealed(base.clone()),
+            Ok(index) => Ok(Self::Recent(suffix[index].clone())),
+            Err(_) => base.cloned().map(Self::Sealed).ok_or(RecordError::Busy),
         }
     }
 
