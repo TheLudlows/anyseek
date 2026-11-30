@@ -14,6 +14,9 @@ from anyseek_client import write_one
 def exercise(call, restart_with, directory, faults):
     now = int(time.time() * 1000)
     clock_file = directory / 'clock-ms'
+    # Delivery also checks monotonic time. Leave room for debug query setup
+    # while keeping the test-controlled clock responsible for reaching expiry.
+    live_window_ms = 15_000
 
     def clock(value):
         pending = clock_file.with_suffix('.next')
@@ -28,7 +31,7 @@ def exercise(call, restart_with, directory, faults):
     endpoint = '/api/v1/index/temporal'
     record = {'operation_id': operation(), 'record_id': 's',  'expected': 'Absent',
               'document': {'body': 'temporal record'},
-              'temporal': {'event_time_ms': 100, 'valid_from_ms': 100, 'valid_to_ms': 200, 'expire_at_ms': now + (100 if faults else 86400000)}}
+              'temporal': {'event_time_ms': 100, 'valid_from_ms': 100, 'valid_to_ms': 200, 'expire_at_ms': now + (live_window_ms if faults else 86400000)}}
     receipt = write_one(call, endpoint, record)['receipt']
     for rid in ['d', 'i']:
         write_one(call, endpoint, {'operation_id': operation(), 'record_id': rid,  'expected': 'Absent',
@@ -54,7 +57,7 @@ def exercise(call, restart_with, directory, faults):
                 time.sleep(.05)
             raise AssertionError(('background TTL reclaim deadline',target,result))
 
-        clock(now + 100)
+        clock(now + live_window_ms)
         for rid in ['s', 'd', 'i']:
             call('GET', endpoint + '/doc/' + rid, status=404)
         assert call('POST', endpoint + '/query', {})['statistics']['active_records'] == 0
@@ -66,7 +69,7 @@ def exercise(call, restart_with, directory, faults):
         assert call('POST', endpoint + '/query', {})['count_total'] == 0
         clock(now - 300001)
         assert call('POST', endpoint + '/query', {}, status=503)['code'] == 'clock_uncertain'
-        clock(now + 101)
+        clock(now + live_window_ms + 1)
         assert call('POST', endpoint + '/query', {})['count_total'] == 0
         reuse={**record,'operation_id':operation(),'expected':'Absent','temporal':None}
         assert write_one(call,endpoint,reuse)['receipt']['version']==3
@@ -77,13 +80,14 @@ def exercise(call, restart_with, directory, faults):
             cid = 'ttl-' + stage.replace('_', '-')
             endpoint = '/api/v1/index/' + cid
             call('POST', '/api/v1/index', {'operation_id': operation(), 'collection_id': cid, 'config': config})
-            write = {**record, 'operation_id': operation(), 'temporal': {'expire_at_ms': now + 200}}
+            expires = now + 2 * live_window_ms
+            write = {**record, 'operation_id': operation(), 'temporal': {'expire_at_ms': expires}}
             original = write_one(call, endpoint, write)['receipt']
             restart_with({**env, 'ANYSEEK_TEMPORAL_FAULT': stage})
             # Reopen loads partitions lazily. Capture it while still live, then
             # move the clock; the service sweep, not a query, attempts expiry.
             call('GET',endpoint+'/doc/s')
-            clock(now + 200)
+            clock(expires)
             deadline=time.monotonic()+30
             observed=False
             while time.monotonic()<deadline:
@@ -104,8 +108,8 @@ def exercise(call, restart_with, directory, faults):
             call('GET', endpoint + '/doc/s', status=404)
             assert write_one(call, endpoint, write)['receipt'] == original
             # Keep the trusted clock monotonic across fixtures.
-            now += 1000
-            clock(now + 101)
+            now += 3 * live_window_ms
+            clock(now + live_window_ms + 1)
         print('PASS temporal HTTP fault matrix: append unknown, durable pending, exit after durable/visible, background fence and replay')
     else:
         print('PASS temporal HTTP: ranges, missing event, valid interval boundary, count-only, common time and restart')
