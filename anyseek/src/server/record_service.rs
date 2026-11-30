@@ -3723,12 +3723,15 @@ mod tests {
         p.write(request).await.unwrap();
         let governor = Arc::new(Governor::default());
         let scope = governor.admit("a".into(),anyseek::resources::Lane::Foreground,508 * 1024 * 1024).unwrap();
-        let full = scope.clone().run(query(State(service.clone()), headers.clone(), Path("c".into()),
-            serde_json::to_vec(&json!({"query":""})).unwrap().into())).await.unwrap();
+        let deadline = tokio::time::Instant::now() + service.request_timeout;
+        let full = scope.clone().run(REQUEST_DEADLINE.scope(deadline,
+            query(State(service.clone()), headers.clone(), Path("c".into()),
+                serde_json::to_vec(&json!({"query":""})).unwrap().into()))).await.unwrap();
         assert_eq!(full.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(full);
-        let response = scope.run(query(State(service.clone()), headers, Path("c".into()),
-            serde_json::to_vec(&json!({"query":"", "fields":["missing"]})).unwrap().into())).await.unwrap();
+        let response = scope.run(REQUEST_DEADLINE.scope(deadline,
+            query(State(service.clone()), headers, Path("c".into()),
+                serde_json::to_vec(&json!({"query":"", "fields":["missing"]})).unwrap().into()))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let mut others = Vec::new();
         for _ in 0..15 { others.push(governor.admit("a".into(),anyseek::resources::Lane::Foreground,0).unwrap()); }
