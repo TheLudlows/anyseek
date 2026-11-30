@@ -288,18 +288,21 @@ mod tests {
     async fn query_finalize_budget_and_inner_join_do_not_cycle() {
         for (release_inner, fixed_view) in [(true, false), (false, false), (false, true)] {
             let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");
-            let p=RecordPartition::create(&root,config()).await.unwrap();
-            p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
+            let settings = if fixed_view { config() } else { crate::record::query::large_suffix_config() };
+            let p=RecordPartition::create(&root,settings).await.unwrap();
+            if fixed_view {
+                p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
+            } else {
+                crate::record::query::seed_large_suffix(&p).await;
+            }
             let native=p.inner.lock().await.index.test_index().read().await.segments[0].lexical.clone();
             native.join_visible().await.unwrap(); // Writer capacity already admitted.
             let pause=native.package_path().join(".test-visible-pause");std::fs::write(&pause,b"pause").unwrap();
             let receipt=p.write(write("suffix","a","alpha",ExpectedVersion::Absent)).await.unwrap();
             let gate=root.join(".test-query-candidates-pause");std::fs::write(&gate,b"pause").unwrap();
-            let (vector, mode) = if fixed_view { (None, crate::search::SearchMode::Lexical) }
-                else { crate::record::query::legacy_keyword_search() };
             let owner=p.clone();let query=tokio::spawn(async move {
                 owner.query_independent(crate::record::RecordQuery {
-                    text:"no_such_term".into(),vector,mode,
+                    text:"no_such_term".into(),vector:None,mode:crate::search::SearchMode::Lexical,
                     query_type:crate::search::QueryType::Intersection,offset:0,length:100,
                     result_type:crate::search::ResultType::TopkCount,fields:vec![],filters:vec![],sort:vec![],temporal:None,
                 },None,None).await.map(|(result, _)| result)

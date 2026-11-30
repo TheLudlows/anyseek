@@ -93,7 +93,7 @@ pub(crate) struct SortKey<'a> {
     _memory: Option<MemoryReservation>,
 }
 
-fn has_metadata(sorts: &[ResultSortIndex]) -> bool {
+pub(crate) fn has_metadata(sorts: &[ResultSortIndex]) -> bool {
     sorts
         .iter()
         .take_while(|field| field.idx != usize::MAX)

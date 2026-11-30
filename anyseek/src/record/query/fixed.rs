@@ -4,7 +4,7 @@ use crate::record::lexical::runtime_query::{
 };
 
 /// The selected record directory and committed rows at the query cut.
-pub(super) struct FixedLexical {
+pub(super) struct FixedQuery {
     pub(super) corpus: PinnedCorpus,
     pub(super) statistics: RecordStatistics,
     base: Option<Arc<state_rows::Base>>,
@@ -21,7 +21,7 @@ struct Expiry {
     observed_at: tokio::time::Instant,
 }
 
-impl FixedLexical {
+impl FixedQuery {
     pub(super) async fn capture(
         partition: &RecordPartition,
         inner: &Inner,
@@ -34,10 +34,7 @@ impl FixedLexical {
         let cut = inner.state.seq;
         let records = &inner.state.records;
         // Select local indexes with a bounded committed suffix.
-        if !matches!(query.mode, SearchMode::Lexical)
-            || inner.remote.is_some()
-            || inner.archive.is_some()
-        {
+        if inner.remote.is_some() || inner.archive.is_some() {
             return Ok(None);
         }
         let base = records.sealed_base();
@@ -110,7 +107,7 @@ impl FixedLexical {
             Some((&filters, None)),
             tail,
             true,
-            false,
+            caught_up && !matches!(query.mode, SearchMode::Lexical),
         )
         .await?;
         if corpus.live_count() != Some(inner.locations.len()) {

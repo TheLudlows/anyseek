@@ -386,9 +386,6 @@ impl VectorSegment {
     pub(crate) fn is_deleted(&self, id: usize) -> bool {
         self.delete_hashset.contains(&id) || self.active.as_ref().is_some_and(|active| !active.is_live(id))
     }
-    pub(crate) fn rank(&self,a:f32,a_id:usize,b:f32,b_id:usize)->std::cmp::Ordering {
-        crate::active::rank_with_keys(self.active.as_ref().map(|s|s.keys.as_slice()),a,a_id,b,b_id)
-    }
     pub(crate) fn string_set_to_single_term_id(&mut self) {
         self.string_set_to_single_term_id_vec=vec![AHashMap::new();self.facets.len()];
         for (i,facet) in self.facets.iter().enumerate() {

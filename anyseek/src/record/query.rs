@@ -325,7 +325,7 @@ impl RecordPartition {
                 filters.push(temporal::expiry_filter(inner.evaluation_time_ms));
             }
             time_filters = filters;
-            let fixed = fixed::FixedLexical::capture(self, &inner, &handle, &query, &time_filters, observed_at).await
+            let fixed = fixed::FixedQuery::capture(self, &inner, &handle, &query, &time_filters, observed_at).await
                 .map_err(|error| observe_busy(request_id, "capture", error))?;
             (
                 handle,
@@ -369,8 +369,13 @@ impl RecordPartition {
                 #[cfg(test)]
                 blocking_pause(&scoring_root, ".test-blocking-scoring-pause")?;
                 let result = if let Some(view) = &mut fixed {
-                    match view.corpus.materialize_wal_tail(None).await {
-                        Ok(()) => view.corpus.search_lexical_query(query).await,
+                    let prepared = if matches!(query.mode, SearchMode::Vector { .. }) {
+                        Ok(())
+                    } else {
+                        view.corpus.materialize_wal_tail(None).await
+                    };
+                    match prepared {
+                        Ok(()) => view.corpus.search_query(query).await,
                         Err(error) => Err(error),
                     }
                 } else {
@@ -594,13 +599,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_lexical_reads_committed_suffix_with_paused_consumers() {
+    async fn ordinary_queries_read_committed_suffix_with_paused_consumers() {
         for sealed in [false, true] {
-            assert_ordinary_lexical_reads_committed_suffix(sealed).await;
+            assert_ordinary_reads_committed_suffix(sealed).await;
         }
     }
 
-    async fn assert_ordinary_lexical_reads_committed_suffix(sealed: bool) {
+    #[tokio::test]
+    async fn vector_tail_keeps_quantized_threshold_and_selected_field() {
+        use crate::search::{ResultSort, SortOrder};
+        use crate::vector::{Inference, Quantization};
+        use crate::vector_similarity::AnnMode;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("records");
+        let mut settings = config();
+        if let Inference::External { quantization, .. } = &mut settings.index.inference {
+            *quantization = Quantization::ScalarQuantizationI8;
+        }
+        settings.schema.push(serde_json::from_value(serde_json::json!({
+            "field":"secondary", "field_type":"Json", "store":false, "index_vector":true, "index_lexical":false
+        })).unwrap());
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let lanes = ["lexical", "vector"];
+        for lane in lanes {
+            std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+        }
+        let writes = [("z", [1.0, 0.0]), ("b", [0.0, 1.0]), ("a", [1.0, 0.0])]
+            .into_iter().map(|(id, embedding)| {
+                let mut write = write(id, id, "common", ExpectedVersion::Absent);
+                write.document.as_mut().unwrap().insert("secondary".into(), serde_json::json!(embedding));
+                write
+            }).collect();
+        let batch = p.commit_writes(writes).await.unwrap();
+        assert!(batch.results.iter().all(|item| matches!(item, CommittedItem::Committed(_))));
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.lexical_seq, progress.vector_seq), (0, 0));
+        let query = |ann_mode| RecordQuery {
+            temporal: None, text: String::new(), vector: Some(Embedding::F32(vec![1.0, 0.0])),
+            mode: SearchMode::Vector { similarity_threshold: Some(0.9), ann_mode },
+            query_type: QueryType::Union, offset: 0, length: 2, result_type: ResultType::TopkCount,
+            fields: vec!["secondary".into()], filters: vec![],
+            sort: vec![ResultSort { field: "_id".into(), order: SortOrder::Descending }],
+        };
+        let scores = |result: RecordSearch| {
+            assert_eq!(result.visible_seq, 3);
+            assert_eq!(result.count_total, 2);
+            assert_eq!(result.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<Vec<_>>(), ["z", "a"]);
+            result.hits.into_iter().map(|hit| hit.score).collect::<Vec<_>>()
+        };
+        let tail = scores(p.query(query(AnnMode::All)).await.unwrap());
+        assert_eq!(scores(p.query(query(AnnMode::Nprobe(1))).await.unwrap()), tail);
+        for lane in lanes {
+            std::fs::remove_file(root.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+        }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        assert_eq!(scores(p.query(query(AnnMode::All)).await.unwrap()), tail);
+        assert_eq!(scores(p.query(query(AnnMode::Nprobe(1))).await.unwrap()), tail);
+        p.finish_service_shutdown().await.unwrap();
+    }
+
+    async fn assert_ordinary_reads_committed_suffix(sealed: bool) {
         use crate::search::{ResultSort, SortOrder};
         use std::time::Duration;
 
@@ -691,6 +750,37 @@ mod tests {
             result.hits.iter().map(|hit| hit.record.record_id.clone()).collect::<Vec<_>>()
         };
         assert_eq!(ranked(p.query(sorted()).await.unwrap()), ["b", "d", "a", "e"]);
+        let recall = |mode: SearchMode| {
+            let mut query = query();
+            if matches!(mode, SearchMode::Vector { .. }) {
+                query.text.clear();
+                query.fields = vec!["vector".into()];
+            }
+            query.mode = mode;
+            query.vector = Some(Embedding::F32(vec![1.0, 0.0]));
+            query.offset = 0;
+            query.length = 10;
+            query.sort.clear();
+            query
+        };
+        let modes = [
+            SearchMode::Vector { similarity_threshold: Some(0.9), ann_mode: crate::vector_similarity::AnnMode::All },
+            SearchMode::Hybrid { similarity_threshold: Some(0.9), ann_mode: crate::vector_similarity::AnnMode::Nprobe(1), rrf: Default::default() },
+        ];
+        let assert_recall = |result: RecordSearch, mode: &SearchMode| {
+            assert_eq!(result.count_total, 2);
+            assert_eq!(result.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+                BTreeSet::from(["a", "d"]));
+            assert!(result.hits.iter().all(|hit| hit.channels.iter().any(|channel| channel.channel == "vector")));
+            if matches!(mode, SearchMode::Hybrid { .. }) {
+                assert!(result.hits.iter().all(|hit| hit.channels.len() == 2));
+            }
+        };
+        for mode in &modes {
+            let result = p.query(recall(mode.clone())).await.unwrap();
+            assert_eq!(result.visible_seq, indexed + 3);
+            assert_recall(result, mode);
+        }
 
         let gate = ".test-query-scoring-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
@@ -716,6 +806,9 @@ mod tests {
         assert_eq!(caught_up.count_total, lagging.count_total);
         assert_eq!(caught_up.hits[0].record.record_id, lagging.hits[0].record.record_id);
         assert_eq!(ranked(p.query(sorted()).await.unwrap()), ["b", "d", "a", "e"]);
+        for mode in &modes {
+            assert_recall(p.query(recall(mode.clone())).await.unwrap(), mode);
+        }
         p.finish_service_shutdown().await.unwrap();
     }
 
@@ -786,15 +879,14 @@ mod tests {
                 SearchMode::Vector { similarity_threshold: None, ann_mode: crate::vector_similarity::AnnMode::All },
                 SearchMode::Hybrid { similarity_threshold: None, ann_mode: crate::vector_similarity::AnnMode::All, rrf: Default::default() },
             ] {
-                if sealed && !matches!(mode, SearchMode::Lexical) {
-                    continue;
-                }
                 let temporary = tempfile::tempdir().unwrap();
                 let root = temporary.path().join("records");
                 let p = RecordPartition::create(&root, config()).await.unwrap();
                 let group_in_tail = sealed && gate == ".test-query-scoring-pause";
                 if group_in_tail {
-                    p.write(write("base", "base", "unrelated", ExpectedVersion::Absent)).await.unwrap();
+                    let mut base = write("base", "base", "unrelated", ExpectedVersion::Absent);
+                    base.document.as_mut().unwrap().shift_remove("vector");
+                    p.write(base).await.unwrap();
                     p.compact_journal().await.unwrap();
                 }
                 p.replace_group(replacement("old", 0, &["a", "b", "c"], "alpha old")).await.unwrap();
@@ -823,15 +915,11 @@ mod tests {
                 std::fs::remove_file(root.join(gate)).unwrap();
                 let result = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
                     .await.expect("query must finish after group publication").unwrap();
-                if matches!(mode, SearchMode::Lexical) {
-                    let fixed = result.unwrap();
-                    assert_eq!(fixed.visible_seq, complete_old.visible_seq);
-                    assert_eq!(fixed.count_total, 3);
-                    assert_eq!(ids(&fixed), ids(&complete_old));
-                    assert!(fixed.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "alpha old"));
-                } else {
-                    assert!(matches!(result, Err(RecordError::Busy)), "cross-generation query must not return partial success");
-                }
+                let fixed = result.unwrap();
+                assert_eq!(fixed.visible_seq, complete_old.visible_seq);
+                assert_eq!(fixed.count_total, 3);
+                assert_eq!(ids(&fixed), ids(&complete_old));
+                assert!(fixed.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "alpha old"));
                 let fresh = p.query(query()).await.unwrap();
                 assert_eq!(ids(&fresh), BTreeSet::from(["a".into(), "d".into()]));
                 assert_eq!(fresh.count_total, 2);
@@ -1135,15 +1223,16 @@ mod tests {
     async fn assert_candidate_respects_vector_patch(fixed: bool) {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
-        let p = RecordPartition::create(&root, config()).await.unwrap();
+        let settings = if fixed { config() } else { large_suffix_config() };
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        if !fixed { seed_large_suffix(&p).await; }
         let mut initial = write("initial", "a", "alpha", ExpectedVersion::Absent);
         initial.document.as_mut().unwrap().shift_remove("vector");
-        p.write(initial).await.unwrap();
+        let initial_seq = p.write(initial).await.unwrap().seq;
         let gate = ".test-query-candidates-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
-        let (vector, mode) = if fixed { (None, SearchMode::Lexical) } else { legacy_keyword_search() };
         let pending = { let p = p.clone(); tokio::spawn(async move {
-            p.search("alpha".into(), vector, mode, vec![], 10).await
+            p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await
         }) };
         entered(&root, gate).await;
         let mut patch = write("patch", "a", "", ExpectedVersion::Match(1));
@@ -1161,12 +1250,12 @@ mod tests {
             assert!(prior.hits.is_empty());
         }
         let fresh = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
-        assert_eq!(fresh.visible_seq, 2);
+        assert_eq!(fresh.visible_seq, initial_seq + 1);
         assert_eq!(fresh.hits[0].record.document.as_ref().unwrap()["vector"], serde_json::json!([1.0, 0.0]));
     }
 
     #[tokio::test]
-    async fn scoring_releases_record_guard_and_accepts_newer_cache_publication() {
+    async fn scoring_releases_record_guard_and_keeps_the_captured_view() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
         let p = RecordPartition::create(&root, config()).await.unwrap();
@@ -1200,7 +1289,7 @@ mod tests {
         // mutex latency assertion. Initial consumers have already been drained.
         drop(p.inner.try_lock().expect("paused scoring must not own the Record mutex"));
         // Publication must still complete within the query
-        // pause window, before releasing the query or checking its newer view.
+        // pause window, before releasing the query to finish its captured view.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             p
                 .commit_writes(vec![write("second", "b", "alpha", ExpectedVersion::Absent)])
@@ -1212,8 +1301,10 @@ mod tests {
         .expect("write and index publication must finish while scoring is paused");
         std::fs::remove_file(root.join(gate)).unwrap();
         let result = pending.await.unwrap().unwrap();
-        assert_eq!(result.visible_seq, 2);
-        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.visible_seq, 1);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].record.record_id, "a");
+        assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.len(), 2);
     }
     #[tokio::test]
     async fn unchanged_readback_finishes_while_partition_guard_is_held() {
@@ -1252,7 +1343,7 @@ mod tests {
     async fn candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("records");
-        let p = RecordPartition::create(&root, config()).await.unwrap();
+        let p = RecordPartition::create(&root, large_suffix_config()).await.unwrap();
 
         p
             .commit_writes(vec![
@@ -1264,13 +1355,13 @@ mod tests {
             .unwrap();
         p.inner.lock().await.index.drain_indexes().await.unwrap();
         p.compact_journal().await.unwrap();
+        seed_large_suffix(&p).await;
         let gate = ".test-blocking-readback-pause";
         std::fs::write(root.join(gate), b"pause").unwrap();
         let pending = {
             let p = p.clone();
-            let (vector, mode) = legacy_keyword_search();
             tokio::spawn(async move {
-                p.search("alpha".into(), vector, mode, vec![], 10)
+                p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10)
                     .await
             })
         };
@@ -1299,7 +1390,7 @@ mod tests {
             result.count_total, 3,
             "count describes the observed index candidates"
         );
-        assert_eq!(result.visible_seq, 5);
+        assert_eq!(result.visible_seq, 8);
         p.finish_service_shutdown().await.unwrap();
     }
 }
@@ -1321,17 +1412,24 @@ pub(super) fn blocking_pause(root: &Path, name: &str) -> Result<(), RecordError>
 }
 
 #[cfg(test)]
-pub(super) fn legacy_keyword_search() -> (Option<Embedding>, SearchMode) {
-    // Hybrid still uses current-record revalidation. An orthogonal vector
-    // and zero vector weight make the fixtures' keywords select their hits.
-    (
-        Some(Embedding::F32(vec![0.0, 1.0])),
-        SearchMode::Hybrid {
-            similarity_threshold: Some(1.0),
-            ann_mode: crate::vector_similarity::AnnMode::All,
-            rrf: crate::search::RrfOptions { vector_weight: 0.0, ..Default::default() },
-        },
-    )
+pub(super) fn large_suffix_config() -> RecordConfig {
+    let mut config = super::tests::config();
+    config.max_record_bytes = 1024 * 1024;
+    config.max_journal_bytes = 64 * 1024 * 1024;
+    config
+}
+
+#[cfg(test)]
+pub(super) async fn seed_large_suffix(partition: &RecordPartition) {
+    // Three valid documents exceed the combined overlay budget.
+    for n in 0..3 {
+        let id = format!("large-suffix-{n}");
+        let mut write = super::tests::write(&id, &id, "unrelated", ExpectedVersion::Absent);
+        let document = write.document.as_mut().unwrap();
+        document.shift_remove("vector");
+        document.insert("payload".into(), "x".repeat(1024 * 1024 - 4096).into());
+        partition.write(write).await.unwrap();
+    }
 }
 
 #[cfg(test)]

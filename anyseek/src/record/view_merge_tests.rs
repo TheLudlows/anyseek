@@ -32,7 +32,10 @@ async fn entered(root: &Path, gate: &str) {
     }).await.unwrap();
 }
 async fn seeded(root: &Path) -> RecordPartition {
-    let p = RecordPartition::create(root, config()).await.unwrap();
+    seeded_with_config(root, config()).await
+}
+async fn seeded_with_config(root: &Path, config: RecordConfig) -> RecordPartition {
+    let p = RecordPartition::create(root, config).await.unwrap();
     for id in ["a", "b"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
     freeze(&p).await;
     for id in ["c", "d"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
@@ -71,16 +74,17 @@ async fn readback_statistics_follow_the_selected_view_after_same_sequence_merge(
 async fn assert_readback_statistics_after_merge(fixed: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("records");
-    let p = seeded(&root).await;
+    let settings = if fixed { config() } else { query::large_suffix_config() };
+    let p = seeded_with_config(&root, settings).await;
     update_delete(&p).await;
+    if !fixed { query::seed_large_suffix(&p).await; }
     let (sources, candidate) = prepare(&p).await;
     let before = p.statistics().await.unwrap();
     let gate = ".test-blocking-readback-pause";
     std::fs::write(root.join(gate), b"pause").unwrap();
     let owner = p.clone();
-    let (vector, mode) = if fixed { (None, SearchMode::Lexical) } else { query::legacy_keyword_search() };
     let query = tokio::spawn(async move {
-        owner.search("alpha".into(), vector, mode, vec![], 10).await
+        owner.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await
     });
     entered(&root, gate).await;
     install(&p, &sources, candidate).await;
