@@ -2786,13 +2786,15 @@ mod tests {
         let pause = root.join(".test-lexical-consumer-pause");
         let consumer = root.join(".test-lexical-consumer-started");
         let failure = root.join(".test-lexical-consumer-fail");
+        event_time_tests::wait_index_cut(&record, 4).await;
         for (id, fail) in [("published", false), ("recoverable", true)] {
             std::fs::write(&pause, b"pause").unwrap();
-            let app_writer = app.clone();
-            let writer_key = key.to_owned();
+            let partition = (*record).clone();
             let value = write(id, id, json!("Absent"), Some("durable"));
+            let command: RecordWrite = serde_json::from_value(value["writes"][0].clone()).unwrap();
+            // Exercise pending publication on the low-level indexed write path.
             let writer = tokio::spawn(async move {
-                tenant_api(&app_writer, "POST", batch, &writer_key, Some(value)).await
+                partition.write(command).await
             });
             wait_marker(consumer.clone()).await;
             let endpoint = format!("/api/v1/index/c/doc/{id}");
@@ -2810,20 +2812,19 @@ mod tests {
             }
             std::fs::remove_file(&consumer).unwrap();
             std::fs::remove_file(&pause).unwrap();
-            let (status, response) = tokio::time::timeout(Duration::from_secs(5), writer).await.unwrap().unwrap();
-            assert_eq!(status, StatusCode::OK);
+            let response = tokio::time::timeout(Duration::from_secs(5), writer).await.unwrap().unwrap();
             let ((status, row), local) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(http, local)
             }).await.unwrap();
             if fail {
-                assert_eq!(response["results"][0]["code"], "durable_pending");
+                assert!(matches!(response, Err(RecordError::DurablePending(6))));
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(row["code"], "recovery_required");
                 assert!(row.get("document").is_none());
                 assert_eq!(local.unwrap_err().code(), "recovery_required");
                 std::fs::remove_file(&failure).unwrap();
             } else {
-                assert_eq!(response["results"][0]["receipt"]["version"], 1);
+                assert_eq!(response.unwrap().version, 1);
                 assert_eq!(status, StatusCode::OK);
                 assert_eq!(row["document"]["body"], "durable");
                 assert_eq!(local.unwrap().unwrap().version, 1);

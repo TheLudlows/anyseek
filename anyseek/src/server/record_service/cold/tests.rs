@@ -133,6 +133,7 @@ async fn write_fixture(app: &Router, headers: &HeaderMap) {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["code"], "applied", "{body}");
 }
 
 async fn tcp_get(address: std::net::SocketAddr, headers: &HeaderMap, path: &str) -> String {
@@ -360,12 +361,23 @@ async fn concurrent_cold_reads_wait_for_retirement_then_share_the_reopen() {
         .await
         .unwrap()
         .scope();
-    let (entered, release) = service.cold.test.before_retire.pause_next();
+    let partition = service.record("tenant", "c").await.unwrap();
+    super::super::event_time_tests::wait_index_cut(&partition, 1).await;
+    drop(partition);
+    let (mut entered, release) = service.cold.test.before_retire.pause_next();
     let (used, shared) = shared_memory_usage().unwrap();
     service.records.set_budget_for_test(used);
     let pressure = reserve_memory(1024).unwrap();
-    service.evict_over_budget();
-    reached(entered).await;
+    // The receipt can precede the release of a background index lease.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            service.evict_over_budget();
+            tokio::select! {
+                outcome = &mut entered => { outcome.unwrap(); break; }
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+        }
+    }).await.expect("fixture did not retire after indexing");
     assert!(matches!(service.records.lookup(&scope), Lookup::Retiring));
 
     let path = "/api/v1/index/c/doc/fixture";

@@ -46,7 +46,7 @@ for (const language of ['zh', 'en'] as const) {
   });
 }
 
-test('ingest acknowledgement replaces the old snapshot without claiming new writes are searchable', async ({page}) => {
+test('ingest receipt refreshes index status while consumers are still behind', async ({page}) => {
   const collection={id:'docs',name:'docs',schema:[],statistics:{active_records:0},limits:{}};
   const operation={epoch:Math.floor(Date.now()/86400000),nonce:'original-operation'};
   const original='{"operation_id":'+JSON.stringify(operation)+',"record_id":"original-record","expected":"Absent","document":{"n":9007199254740993}}';

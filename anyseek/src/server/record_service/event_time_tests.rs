@@ -174,12 +174,26 @@ async fn write_mixed(app: &Router, rows: Vec<Value>) {
 }
 
 async fn write_mixed_to(app: &Router, path: &str, rows: Vec<Value>) {
-    let (status, body) =
-        namespace_api(app, "POST", path, "tenant", Some(json!({"writes":rows}))).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    for result in body["results"].as_array().unwrap() {
-        assert_eq!(result["code"], "applied", "{body}");
-    }
+    let mut pending = rows;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pending.is_empty() {
+            let (status, body) =
+                namespace_api(app, "POST", path, "tenant", Some(json!({"writes": &pending}))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let results = body["results"].as_array().unwrap();
+            assert_eq!(results.len(), pending.len(), "{body}");
+            pending = pending.into_iter().zip(results).filter_map(|(row, result)| {
+                match result["code"].as_str() {
+                    Some("applied") => None,
+                    Some("busy") => Some(row),
+                    _ => panic!("fixture write failed: {body}"),
+                }
+            }).collect();
+            if !pending.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }).await.unwrap();
 }
 
 async fn create_ann_fixture_collection(service: &Arc<Service>, id: &str, vector: Value) {
@@ -2200,10 +2214,7 @@ async fn event_time_http_authority_reopen_and_work_limits() {
                     .iter()
                     .map(|i| row(&format!("tail-{i}"), 250, Some(3), None))
                     .collect();
-                let (status, written) =
-                    namespace_api(&app, "POST", BATCH, "tenant", Some(json!({"writes":rows})))
-                        .await;
-                assert_eq!(status, StatusCode::OK, "{written}");
+                write_mixed(&app, rows).await;
             }
             let (status, exhausted) = window(&app, bounded_request()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{exhausted}");

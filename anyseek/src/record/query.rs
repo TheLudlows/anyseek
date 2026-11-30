@@ -884,8 +884,12 @@ mod tests {
         for fail in [false, true] {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path().join("records");
-            let p = RecordPartition::create(&root, config()).await.unwrap();
+            let mut settings = config();
+            settings.max_record_bytes = 1024 * 1024;
+            settings.max_journal_bytes = 32 * 1024 * 1024;
+            let p = RecordPartition::create(&root, settings).await.unwrap();
             p.replace_group(replacement("old", 0, &["a"], "old")).await.unwrap();
+            p.inner.lock().await.index.drain_indexes().await.unwrap();
             let (cut, group, revision) = {
                 let inner = p.inner.lock().await;
                 (ReadbackCut::capture(&inner, &p.indexes).unwrap(),
@@ -896,7 +900,12 @@ mod tests {
             if fail { std::fs::write(root.join(".test-lexical-consumer-fail"), b"fail").unwrap(); }
             let owner = p.clone();
             let writer = tokio::spawn(async move {
-                owner.replace_group(replacement("new", 1, &["b"], "new")).await
+                // An oversized group must wait for the index before publication.
+                let mut request = replacement("new", 1, &["b", "c", "d"], "new");
+                for row in &mut request.records {
+                    row.document.insert("not_indexed".into(), "x".repeat(768 * 1024).into());
+                }
+                owner.replace_group(request).await
             });
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !root.join(".test-lexical-consumer-started").exists() {

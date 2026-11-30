@@ -236,6 +236,8 @@ mod tests {
         assert!(p.operation(&requests[0].operation_id).await.unwrap().is_none());
         assert!(p.get("seed").await.unwrap().is_none());
         assert!(p.get("suffix").await.unwrap().is_some());
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        crate::record::tests::wait_maintenance_idle(&p).await;
         p.finish_service_shutdown().await.unwrap();
         drop(p);
         let p = RecordPartition::open(&root, config().max_journal_bytes).await.unwrap();
@@ -308,7 +310,10 @@ mod tests {
         let receipt = p.operation(&last).await.unwrap().unwrap();
         assert_eq!((receipt.seq, receipt.version), (100, 100));
         let progress = p.committed_progress().await;
-        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(100), 100, 100));
+        assert_eq!(progress.committed_seq, Some(100));
+        assert_eq!(p.get("same").await.unwrap().unwrap().version, 100);
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        crate::record::tests::wait_maintenance_idle(&p).await;
         p.finish_service_shutdown().await.unwrap();
         drop(p);
         let p = RecordPartition::open(&root, config().max_journal_bytes).await.unwrap();
