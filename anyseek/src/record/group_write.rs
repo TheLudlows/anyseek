@@ -207,6 +207,7 @@ mod tests {
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,2);
         let cleared=p.replace_group(request("clear",2,&[])).await.unwrap();assert_eq!(cleared.seq,3);assert_eq!(cleared.group_version,3);
         p.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&p).await;
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,cfg.max_journal_bytes).await.unwrap();assert_eq!(p.group_version("group").await.unwrap(),Some(3));
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,0);p.finish_service_shutdown().await.unwrap();

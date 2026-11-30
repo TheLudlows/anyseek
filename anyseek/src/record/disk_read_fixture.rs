@@ -209,6 +209,8 @@ async fn group_disk_tail_admits_before_wal_and_publishes_as_one_view() {
         .map(|hit| hit.record.record_id.as_str())
         .collect();
     assert_eq!(ids, ["body", "projection", "seed"].into_iter().collect());
+    partition.inner.lock().await.index.drain_indexes().await.unwrap();
+    crate::record::tests::wait_maintenance_idle(&partition).await;
     partition.inner.lock().await.fail_after_durable = true;
     let withdraw = GroupReplace {
         operation_id: OperationId::new("withdraw".into()),
@@ -243,5 +245,7 @@ async fn group_disk_tail_admits_before_wal_and_publishes_as_one_view() {
     );
     assert!(reopened.get("body").await.unwrap().is_none());
     assert!(reopened.get("projection").await.unwrap().is_none());
+    reopened.inner.lock().await.index.drain_indexes().await.unwrap();
+    crate::record::tests::wait_maintenance_idle(&reopened).await;
     reopened.finish_service_shutdown().await.unwrap();
 }

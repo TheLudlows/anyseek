@@ -747,6 +747,7 @@ mod tests {
         p.write(write("missing-bucket", "e", "alpha beta", ExpectedVersion::Absent)).await.unwrap();
         p.replace_group(replacement("old-group", 0, &["g1", "g2"], "group original"))
             .await.unwrap();
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
         if sealed {
             p.compact_journal().await.unwrap();
         }
@@ -1006,6 +1007,8 @@ mod tests {
                     assert_eq!(ids(&complete_old), BTreeSet::from(["a".into(), "b".into(), "c".into()]));
                     assert!(complete_old.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "alpha old"));
                 }).await.unwrap();
+                p.inner.lock().await.index.drain_indexes().await.unwrap();
+                crate::record::tests::wait_maintenance_idle(&p).await;
                 p.finish_service_shutdown().await.unwrap();
             }
         }

@@ -409,6 +409,8 @@ mod tests {
             .await
             .unwrap();
         assert!(partition.get("body").await.unwrap().is_none());
+        partition.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&partition).await;
         partition.finish_service_shutdown().await.unwrap();
         drop(partition);
 
