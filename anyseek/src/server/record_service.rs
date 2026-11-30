@@ -3255,7 +3255,8 @@ mod tests {
         let uri=format!("/api/v1/index/c/operation/{}/{}",operation.epoch,operation.nonce);
         let response=app.oneshot(axum::http::Request::builder().uri(uri).header("apikey",headers["apikey"].clone()).header(TENANT_HEADER,"tenant").body(Body::empty()).unwrap()).await.unwrap(); assert_eq!(response.status(),StatusCode::OK);
         let status:Value=serde_json::from_slice(&axum::body::to_bytes(response.into_body(),MAX_RESPONSE).await.unwrap()).unwrap(); assert_eq!(status["receipt"]["record_id"],"r");
-        drop(service); std::fs::remove_dir_all(path).unwrap();
+        service.shutdown().wait().await.unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
     async fn service_credentials_and_namespace_are_checked_before_request_body() {
