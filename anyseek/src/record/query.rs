@@ -1,6 +1,8 @@
-//! Score against a captured index topology, then pin the selected candidate
-//! sources for lock-free readback. Recheck authority before delivery.
+//! Score captured retrieval views, pin candidate sources for readback, and
+//! check publication health before returning results.
 use super::*;
+
+mod fixed;
 
 pub(super) struct Handle {
     pub index: VectorIndexArc,
@@ -240,6 +242,7 @@ impl Handle {
             _scope: scope,
         })
     }
+    #[cfg(test)]
     pub(super) async fn candidates(
         &self,
         hits: Vec<crate::min_heap::Result>,
@@ -302,7 +305,8 @@ impl RecordPartition {
         output_fields: Option<&[String]>,
         request_id: Option<&str>,
     ) -> Result<RecordSearch, RecordError> {
-        let (handle, evaluation, has_ttl, output_revision, root, group_publication_revision) = {
+        let time_filters;
+        let (handle, evaluation, has_ttl, output_revision, root, group_publication_revision, mut fixed) = {
             let mut inner = self.inner.lock().await;
             // Retry deferred maintenance during capture so a validated result
             // can leave the query worker without queuing for Inner again.
@@ -315,6 +319,9 @@ impl RecordPartition {
             validate(&query, &inner.config)?;
             let handle = inner.index.capture_query(query.length).await
                 .map_err(|error| observe_busy(request_id, "capture", error))?;
+            time_filters = query.temporal.take().map(temporal::filters).transpose()?.unwrap_or_default();
+            let fixed = fixed::FixedLexical::capture(self, &inner, &handle, &query, &time_filters).await
+                .map_err(|error| observe_busy(request_id, "capture", error))?;
             (
                 handle,
                 inner.evaluation_time_ms,
@@ -322,15 +329,13 @@ impl RecordPartition {
                 self.output.read().map_err(|_| RecordError::RecoveryRequired)?.healthy_revision()?,
                 inner.journal.root().to_owned(),
                 inner.state.group_publication_revision(),
+                fixed,
             )
         };
         #[cfg(test)]
         pause(&root, ".test-query-scoring-pause").await?;
-        let _ = root;
         if has_ttl {query.filters.push(temporal::expiry_filter(evaluation));}
-        if let Some(temporal) = query.temporal.take() {
-            query.filters.extend(temporal::filters(temporal)?);
-        }
+        query.filters.extend(time_filters);
         let channel = match &query.mode {
             SearchMode::Lexical => Some(if query.text.trim().is_empty() {
                 "browse"
@@ -355,29 +360,36 @@ impl RecordPartition {
         let runtime = tokio::runtime::Handle::current();
         let owner = self.clone();
         #[cfg(test)] let scoring_root = root.clone();
-        let (handle, result) = crate::resources::spawn_blocking(move || {
+        let (handle, result, fixed) = crate::resources::spawn_blocking(move || {
             let _owner = owner;
             let work = async move {
                 #[cfg(test)]
                 blocking_pause(&scoring_root, ".test-blocking-scoring-pause")?;
-                let result = lexical::runtime_query::search(
-                    &handle.index,
-                    query.text,
-                    query.vector,
-                    query.mode,
-                    query.query_type,
-                    query.offset,
-                    query.length,
-                    query.result_type,
-                    query.fields,
-                    query.filters,
-                    query.sort,
-                    lexical::Cut {
-                        sequence: u64::MAX,
-                        evaluation_time_ms: evaluation,
-                    },
-                ).await;
-                Ok::<_, RecordError>((handle, result))
+                let result = if let Some(view) = &mut fixed {
+                    match view.corpus.materialize_wal_tail(None).await {
+                        Ok(()) => view.corpus.search_lexical_query(query).await,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    lexical::runtime_query::search(
+                        &handle.index,
+                        query.text,
+                        query.vector,
+                        query.mode,
+                        query.query_type,
+                        query.offset,
+                        query.length,
+                        query.result_type,
+                        query.fields,
+                        query.filters,
+                        query.sort,
+                        lexical::Cut {
+                            sequence: u64::MAX,
+                            evaluation_time_ms: evaluation,
+                        },
+                    ).await
+                };
+                Ok::<_, RecordError>((handle, result, fixed))
             };
             runtime.block_on(async move {
                 match context {
@@ -388,43 +400,42 @@ impl RecordPartition {
         }).await.map_err(storage)??;
         let mut result = result.map_err(|error| observe_busy(request_id, "scoring", error))?;
         let candidates = handle
-            .candidates(std::mem::take(&mut result.results))
+            .candidates_at_cut(std::mem::take(&mut result.results), fixed.as_ref().map(|view| &view.corpus))
             .await?;
         #[cfg(test)]
         pause(&root, ".test-query-candidates-pause").await?;
-        let mut inner = self.inner.lock().await;
-        check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some(), request_id, "group_after_scoring")?;
-        let (cut, read_time) = (inner.state.seq, inner.evaluation_time_ms);
-        let mut pinned = Vec::with_capacity(candidates.len());
-        for (rank, candidate) in candidates.into_iter().enumerate() {
-            if let Some(candidate) = candidate.pin(rank, &inner).await
-                .map_err(|error| observe_busy(request_id, "candidate_pin", error))? {
-                pinned.push(candidate);
+        let (cut, records, publication) = if let Some(view) = &fixed {
+            let pinned = candidates.into_iter().enumerate().map(|(rank, candidate)| {
+                candidate.pin_captured(rank, &view.corpus, |id| view.source(id))
+            }).collect::<Result<Vec<_>, _>>()?;
+            let selected = pinned.len();
+            let records = self.read_candidates(pinned, output_fields, view.statistics.evaluation_time_ms, &root)
+                .await.map_err(|error| observe_busy(request_id, "readback", error))?;
+            if records.len() != selected {
+                return Err(observe_busy(request_id, "readback", RecordError::Busy));
             }
-        }
-        let (records, publication) = if pinned.is_empty() {
-            (Vec::new(), Readback::Locked(inner))
+            trace_readback(request_id, "fixed", "committed_tail");
+            (view.statistics.visible_seq, records, Readback::Validated(view.statistics.clone()))
         } else {
-            let fields = output_fields.map(<[String]>::to_vec);
-            let owner = self.clone();
-            #[cfg(test)]
-            let read_root = root.clone();
-            let witness = ReadbackCut::capture(&inner, &self.indexes)?;
-            drop(inner);
-            let records = crate::resources::spawn_blocking(move || {
-                let _owner = owner;
-                #[cfg(test)]
-                blocking_pause(&read_root, ".test-blocking-readback-pause")?;
-                let mut records = Vec::with_capacity(pinned.len());
-                for candidate in pinned {
-                    if let Some(record) = candidate.read(fields.as_deref(), read_time)? {
-                        records.push((candidate, record));
-                    }
+            let mut inner = self.inner.lock().await;
+            check_publication(&mut inner, group_publication_revision, self.indexes.error().is_some(), request_id, "group_after_scoring")?;
+            let (cut, read_time) = (inner.state.seq, inner.evaluation_time_ms);
+            let mut pinned = Vec::with_capacity(candidates.len());
+            for (rank, candidate) in candidates.into_iter().enumerate() {
+                if let Some(candidate) = candidate.pin(rank, &inner).await
+                    .map_err(|error| observe_busy(request_id, "candidate_pin", error))? {
+                    pinned.push(candidate);
                 }
-                Ok::<_, RecordError>(records)
-            }).await.map_err(storage)?;
-            let publication = witness.validate(self, group_publication_revision, output_revision, request_id).await?;
-            (records.map_err(|error| observe_busy(request_id, "readback", error))?, publication)
+            }
+            if pinned.is_empty() {
+                (cut, Vec::new(), Readback::Locked(inner))
+            } else {
+                let witness = ReadbackCut::capture(&inner, &self.indexes)?;
+                drop(inner);
+                let records = self.read_candidates(pinned, output_fields, read_time, &root).await;
+                let publication = witness.validate(self, group_publication_revision, output_revision, request_id).await?;
+                (cut, records.map_err(|error| observe_busy(request_id, "readback", error))?, publication)
+            }
         };
         let mut hits = Vec::with_capacity(records.len());
         for (PinnedCandidate { rank, candidate, source }, record) in records {
@@ -468,14 +479,47 @@ impl RecordPartition {
                 inner.statistics()?
             }
         };
-        Ok(RecordSearch {
+        let output = RecordSearch {
             evaluation_time_ms: statistics.evaluation_time_ms,
             count_total: result.result_count_total,
             query_terms: result.query_terms,
             visible_seq: statistics.visible_seq,
             hits,
             statistics,
-        })
+        };
+        match fixed {
+            Some(view) => view.deliver(self, output).await,
+            None => Ok(output),
+        }
+    }
+
+    async fn read_candidates(
+        &self,
+        pinned: Vec<PinnedCandidate>,
+        fields: Option<&[String]>,
+        evaluation: u64,
+        root: &Path,
+    ) -> Result<Vec<(PinnedCandidate, QueryRecord)>, RecordError> {
+        if pinned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fields = fields.map(<[String]>::to_vec);
+        let owner = self.clone();
+        #[cfg(test)]
+        let read_root = root.to_owned();
+        let _ = root;
+        crate::resources::spawn_blocking(move || {
+            let _owner = owner;
+            #[cfg(test)]
+            blocking_pause(&read_root, ".test-blocking-readback-pause")?;
+            let mut records = Vec::with_capacity(pinned.len());
+            for candidate in pinned {
+                if let Some(record) = candidate.read(fields.as_deref(), evaluation)? {
+                    records.push((candidate, record));
+                }
+            }
+            Ok(records)
+        }).await.map_err(storage)?
     }
 }
 fn validate(query: &RecordQuery, config: &RecordConfig) -> Result<(), RecordError> {
@@ -542,6 +586,99 @@ mod tests {
                 temporal: None,
             }).collect(),
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_lexical_reads_committed_suffix_with_paused_consumers() {
+        use crate::search::{ResultSort, SortOrder};
+        use std::time::Duration;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("records");
+        let mut settings = config();
+        settings.schema.push(serde_json::from_value(serde_json::json!({
+            "field":"bucket", "field_type":"Int", "store":true, "facet":true, "index_lexical":false
+        })).unwrap());
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let row = |nonce, id, body, expected, bucket| {
+            let mut request = write(nonce, id, body, expected);
+            request.document.as_mut().unwrap().insert("bucket".into(), serde_json::json!(bucket));
+            request
+        };
+        for id in ["a", "b", "c"] {
+            p.write(row(id, id, "alpha beta", ExpectedVersion::Absent, 1)).await.unwrap();
+        }
+        p.replace_group(replacement("old-group", 0, &["g1", "g2"], "group original"))
+            .await.unwrap();
+        p.compact_journal().await.unwrap();
+        let indexed = p.committed_progress().await.committed_seq.unwrap();
+        for lane in ["lexical", "vector"] {
+            std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+        }
+
+        let mut delete = write("delete", "c", "", ExpectedVersion::Match(1));
+        delete.document = None;
+        let accepted = p.commit_writes(vec![
+            row("update", "b", "alpha beta changed", ExpectedVersion::Match(1), 2),
+            delete,
+            row("insert", "d", "alpha beta new", ExpectedVersion::Absent, 1),
+        ]).await.unwrap();
+        assert!(accepted.results.iter().all(|item| matches!(item, CommittedItem::Committed(_))));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ["lexical", "vector"].iter().any(|lane| {
+                !root.join(format!(".test-{lane}-consumer-started")).exists()
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.lexical_seq, progress.vector_seq), (indexed, indexed));
+
+        let query = || RecordQuery {
+            temporal: None,
+            text: "alpha beta".into(),
+            vector: None,
+            mode: SearchMode::Lexical,
+            query_type: QueryType::Intersection,
+            offset: 1,
+            length: 1,
+            result_type: ResultType::TopkCount,
+            fields: vec![],
+            filters: vec![FacetFilter::Int { field: "bucket".into(), filter: 1..2 }],
+            sort: vec![ResultSort { field: "_id".into(), order: SortOrder::Ascending }],
+        };
+        let lagging = p.query(query()).await.unwrap();
+        assert_eq!(lagging.visible_seq, indexed + 3);
+        assert_eq!(lagging.count_total, 2);
+        assert_eq!(lagging.hits.len(), 1);
+        assert_eq!(lagging.hits[0].record.record_id, "d");
+        assert_eq!(lagging.hits[0].record.document.as_ref().unwrap()["body"], "alpha beta new");
+        assert_eq!(lagging.hits[0].channels[0].rank, 1);
+
+        let gate = ".test-query-scoring-pause";
+        std::fs::write(root.join(gate), b"pause").unwrap();
+        let pending = {
+            let p = p.clone();
+            tokio::spawn(async move { p.search("group".into(), None, SearchMode::Lexical, vec![], 10).await })
+        };
+        entered(&root, gate).await;
+        for lane in ["lexical", "vector"] {
+            std::fs::remove_file(root.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(10),
+            p.replace_group(replacement("new-group", 1, &["g1", "g3"], "group replacement")))
+            .await.unwrap().unwrap();
+        std::fs::remove_file(root.join(gate)).unwrap();
+        let fixed = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await.unwrap().unwrap().unwrap();
+        assert_eq!(fixed.visible_seq, indexed + 3);
+        assert_eq!(fixed.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["g1", "g2"]));
+        assert!(fixed.hits.iter().all(|hit| hit.record.document.as_ref().unwrap()["body"] == "group original"));
+        let caught_up = p.query(query()).await.unwrap();
+        assert_eq!(caught_up.count_total, lagging.count_total);
+        assert_eq!(caught_up.hits[0].record.record_id, lagging.hits[0].record.record_id);
+        p.finish_service_shutdown().await.unwrap();
     }
 
     #[tokio::test]

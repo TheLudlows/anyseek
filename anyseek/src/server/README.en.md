@@ -172,7 +172,9 @@ curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant
 
 The example reuses the original operation. A request already written synchronously returns the same receipt without creating another record. Resend the saved file directly on an unknown result.
 
-`GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. To search through a particular commit, check that required consumers have reached at least that receipt.seq and handle index_error/recovery_required. Consumer watermarks can differ and need not be globally equal. committed_seq is null when recovery is required.
+`GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. For queries that depend on published indexes, check that the required consumers have reached the receipt's sequence and handle index_error and recovery_required. Consumer watermarks can differ. committed_seq is null when recovery is required.
+
+For local collections with a certified sealed base and archiving disabled, ordinary full-text queries can fix `visible_seq` while index consumers lag. They score against the sealed index and committed tail, then read records at the same cut. This path supports score or `_id` ordering in collections with no live TTL. It pins up to 128 changed identities and 2 MiB of records since the certified base. In this scope, acknowledged inserts, updates, and deletes affect full-text queries before the index consumers catch up.
 
 Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the Record receipt for synchronous and asynchronous writes. Absence or expiry does not prove that an operation never committed. See `commit_writes` and `committed_progress` in [service internals](../../../docs/development.en.md#service-internals).
 

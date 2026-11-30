@@ -162,6 +162,7 @@
   "record::remote_checkpoint::tests::background_maintenance_rejects_corrupt_selected_remote_inputs",
   "storage::partition::tests::checkpoint_with_tail_reports_publication_unknown_and_reopens_complete_suffix",
   "record::query::tests::scoring_releases_record_guard_and_accepts_newer_cache_publication",
+  "record::query::tests::ordinary_lexical_reads_committed_suffix_with_paused_consumers",
   "record::query::tests::candidate_revalidation_drops_updated_and_deleted_rows_without_full_state_clone",
   "record::query::tests::readback_waits_for_group_outcome_without_joining_partition_queue",
   "record::query::tests::unchanged_readback_finishes_while_partition_guard_is_held",

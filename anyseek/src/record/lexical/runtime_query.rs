@@ -14,6 +14,9 @@ use crate::{
     vector::{Embedding, SearchVectorSegment},
 };
 
+pub(in crate::record) const MAX_OVERLAY_ROWS: usize = 128;
+pub(in crate::record) const MAX_OVERLAY_BYTES: usize = 2 * 1024 * 1024;
+
 /// The native readers selected while the Record cut is still held by its caller.
 pub(in crate::record) struct PinnedCorpus {
     index: VectorIndexArc,
@@ -47,17 +50,26 @@ pub(in crate::record) struct WalTail {
 }
 
 impl WalTail {
-    pub(in crate::record) fn new(
+    pub(in crate::record) fn capture(
+        inner: &super::super::Inner,
         index_seq: u64,
-        live_count: usize,
-        rows: Vec<super::super::state_memory::Shared<super::super::Record>>,
+        segment_count: usize,
         facets: Vec<FacetFilter>,
         temporal: Vec<FacetFilter>,
-    ) -> Self {
-        Self { index_seq, live_count, rows, facets, temporal, accepted: Vec::new() }
+        work: Option<&QueryWork>,
+    ) -> Result<Self, RecordError> {
+        let recent = inner.state.records.recent_rows()?;
+        if let Some(work) = work {
+            work.charge(recent.len())?;
+        }
+        let rows = recent.values().filter(|row| {
+            row.document.is_some() && inner.locations.get(&row.record_id)
+                .is_some_and(|address| address % segment_count == 0)
+        }).cloned().collect();
+        Ok(Self { index_seq, live_count: inner.locations.len(), rows, facets, temporal, accepted: Vec::new() })
     }
 
-    fn accepts(&self, ordinal: usize, evaluation: u64, work: &QueryWork) -> Result<bool, RecordError> {
+    fn accepts(&self, ordinal: usize, evaluation: u64, work: Option<&QueryWork>) -> Result<bool, RecordError> {
         if let Some(&accepted) = self.accepted.get(ordinal) {
             return Ok(accepted);
         }
@@ -65,7 +77,9 @@ impl WalTail {
         let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
         Ok(super::super::temporal::visible(row, evaluation)
             && super::super::temporal::matches_indexed_time(&self.temporal, &row.temporal, row.ingested_at_ms)
-            && crate::metadata_filter::matches_document(document, &self.facets, |cost| work.charge(cost))?)
+            && crate::metadata_filter::matches_document(document, &self.facets, |cost| {
+                work.map_or(Ok(()), |work| work.charge(cost))
+            })?)
     }
 }
 
@@ -73,7 +87,7 @@ impl PinnedCorpus {
     pub(in crate::record) async fn capture(
         index: &VectorIndexArc,
         cut: Cut,
-        pin_metadata: Option<(&[FacetFilter], &QueryWork)>,
+        pin_metadata: Option<(&[FacetFilter], Option<&QueryWork>)>,
         wal_tail: Option<WalTail>,
         lexical: bool,
         current_vectors: bool,
@@ -111,9 +125,11 @@ impl PinnedCorpus {
                 }
                 Ok(active)
             }).collect::<Result<Vec<_>, RecordError>>()?;
-            work.charge(segments.len())?;
+            if let Some(work) = work {
+                work.charge(segments.len())?;
+            }
             let snapshots_for_membership = (!snapshots.is_empty()).then_some(snapshots.as_slice());
-            let mut selections = capture_aligned(segments, snapshots_for_membership, &active, Some(work))?
+            let mut selections = capture_aligned(segments, snapshots_for_membership, &active, true, work)?
                 .ok_or(RecordError::Busy)?;
             let mut facets = shards.iter().map(|shard| PinnedFacets::capture(shard, filters, work).map(Some))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -170,7 +186,7 @@ impl PinnedCorpus {
         })
     }
 
-    pub(in crate::record) async fn materialize_wal_tail(&mut self, work: &QueryWork) -> Result<(), RecordError> {
+    pub(in crate::record) async fn materialize_wal_tail(&mut self, work: Option<&QueryWork>) -> Result<(), RecordError> {
         let Some(tail) = &mut self.wal_tail else { return Ok(()) };
         let runtime = self.index.read().await.segments[0].lexical.clone();
         let template = &self.snapshots[0];
@@ -193,7 +209,9 @@ impl PinnedCorpus {
         )?);
         let mut rows = Vec::with_capacity(tail.rows.len());
         for (ordinal, row) in tail.rows.iter().enumerate() {
-            work.charge(1 + row.wire_bytes().div_ceil(64))?;
+            if let Some(work) = work {
+                work.charge(1 + row.wire_bytes().div_ceil(64))?;
+            }
             let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
             tail.accepted.push(tail.accepts(ordinal, self.cut.evaluation_time_ms, work)?);
             let identity = Identity { id: row.record_id.clone(), version: row.version, revision: self.cut.sequence };
@@ -320,7 +338,7 @@ impl PinnedCorpus {
         let scaled = uses_vector_scale(*quantization, *similarity);
         for (ordinal, row) in tail.rows.iter().enumerate() {
             work.charge(1)?;
-            if !tail.accepts(ordinal, self.cut.evaluation_time_ms, work)? {
+            if !tail.accepts(ordinal, self.cut.evaluation_time_ms, Some(work))? {
                 continue;
             }
             let document = row.document.as_ref().ok_or_else(|| storage("WAL live row has no document"))?;
@@ -365,6 +383,17 @@ impl PinnedCorpus {
             &self.index, text, None, SearchMode::Lexical, QueryType::Union,
             0, length, ResultType::TopkCount, vec![], filters, vec![],
             self.cut, Some(self),
+        ).await
+    }
+
+    pub(in crate::record) async fn search_lexical_query(
+        &self,
+        query: super::super::RecordQuery,
+    ) -> Result<ResultObject, RecordError> {
+        search_corpus(
+            &self.index, query.text, None, SearchMode::Lexical, query.query_type,
+            query.offset, query.length, query.result_type, query.fields, query.filters,
+            query.sort, self.cut, Some(self),
         ).await
     }
 }
@@ -587,7 +616,7 @@ async fn search_corpus(
         work.charge(snapshots.len())?;
         // An exact-cut consumer may use a published pair or an aligned bounded
         // tail, but cannot scan the whole corpus to rejoin mismatched identities.
-        Some(capture_aligned(&root.segments, Some(snapshots), &active_shards, Some(work))?
+        Some(capture_aligned(&root.segments, Some(snapshots), &active_shards, true, Some(work))?
             .ok_or(RecordError::Busy)?)
     } else {
         None
@@ -603,7 +632,7 @@ async fn search_corpus(
 
     let selections = match strict {
         Some(selections) => Some(selections),
-        None => capture_aligned(&root.segments, Some(snapshots), &active_shards, None)?,
+        None => capture_aligned(&root.segments, Some(snapshots), &active_shards, false, None)?,
     };
     let aligned = selections.is_some();
     let mut vectors = BTreeMap::new();
@@ -893,13 +922,14 @@ fn capture_aligned(
     segments: &[RetrievalSegment],
     snapshots: Option<&[Arc<Snapshot>]>,
     active_shards: &[&crate::active::ActiveStatistics],
+    complete: bool,
     work: Option<&QueryWork>,
 ) -> Result<Option<Vec<LiveSelection>>, RecordError> {
     let mut remaining = runtime::MUTABLE_TAIL_UPDATES;
     let mut selections = Vec::with_capacity(segments.len());
     for (slot, (segment, active)) in segments.iter().zip(active_shards).enumerate() {
         let snapshot = snapshots.map(|snapshots| &snapshots[slot]);
-        if work.is_some() && snapshot.is_some_and(|snapshot| snapshot.identities.len() != active.keys.len()) {
+        if complete && snapshot.is_some_and(|snapshot| snapshot.identities.len() != active.keys.len()) {
             return Ok(None);
         }
         let live = match snapshot {

@@ -78,7 +78,7 @@ impl RecordPartition {
                 cut: view.cut,
                 owner: view.owner.clone(),
                 output: DataOutputPermit::new(self.output.clone(), state.revision)
-                    .for_point(Arc::downgrade(&self.inner)),
+                    .with_publication_wait(Arc::downgrade(&self.inner)),
             }))
         };
         if let Some(view) = capture()? {

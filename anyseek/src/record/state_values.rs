@@ -371,6 +371,13 @@ pub(super) enum RecordSource {
     Sealed(Arc<state_rows::Base>),
 }
 impl RecordSource {
+    pub(super) fn pinned(base: &Arc<state_rows::Base>, suffix: &[Shared<Record>], id: &str) -> Self {
+        match suffix.binary_search_by(|row| row.record_id.as_str().cmp(id)) {
+            Ok(index) => Self::Recent(suffix[index].clone()),
+            Err(_) => Self::Sealed(base.clone()),
+        }
+    }
+
     pub(super) fn find(&self, id: &str) -> Result<Option<CurrentRow<'_>>, RecordError> {
         match self {
             Self::Recent(row) => Ok(Some(CurrentRow::Recent(Cow::Borrowed(row)))),
@@ -494,6 +501,9 @@ impl Records {
 
     pub(super) fn has_sealed_base(&self) -> bool {
         self.base.is_some()
+    }
+    pub(super) fn sealed_base(&self) -> Option<&Arc<state_rows::Base>> {
+        self.base.as_ref()
     }
     pub(super) fn event_time_base(&self) -> Option<&Arc<state_rows::Base>> {
         self.base.as_ref().filter(|base| base.event_time.is_some())

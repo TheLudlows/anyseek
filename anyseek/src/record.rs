@@ -1646,7 +1646,7 @@ impl RecordPartition {
         })
         .await
     }
-    /// Retrieve independent cache observations, then revalidate current records.
+    /// Search the partition and return validated Record results.
     pub async fn query(&self, query: RecordQuery) -> Result<RecordSearch, RecordError> {
         self.query_output(query, None, None).await
     }
