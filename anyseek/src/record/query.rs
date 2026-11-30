@@ -506,7 +506,7 @@ impl RecordPartition {
             statistics,
         };
         match fixed {
-            Some(view) => view.deliver(self, output).await,
+            Some(view) => view.deliver(output).await,
             None => Ok((output, None)),
         }
     }

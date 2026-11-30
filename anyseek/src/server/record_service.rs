@@ -2089,7 +2089,7 @@ async fn query_collection(
     deadline: tokio::time::Instant,
 ) -> Result<(Result<QueryResponse, Error>, QueryOutput), Error> {
     let p = s.record(&key, &id).await?;
-    let data = p.output_permit_after_publication().await?;
+    let data = p.query_output_permit_after_publication().await?.with_residency(p.residency.clone());
     let mode = request.search_mode(s.default_nprobe).map_err(bad)?;
     let diagnostic_mode = match &mode {
         anyseek::search::SearchMode::Lexical if request.query_string.trim().is_empty() => "browse",
@@ -3273,6 +3273,56 @@ mod tests {
         let error=AUTHENTICATED.scope("other".into(), info(State(service.clone()),headers,Path("c".into()))).await.unwrap_err();
         assert_eq!(error.0,StatusCode::FORBIDDEN);
         drop(service);std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[tokio::test]
+    async fn query_body_stops_after_background_index_failure() {
+        use http_body::Body as _;
+        use std::time::Duration;
+
+        let (service, path, _) = setup().await;
+        let record = service.record("tenant", "c").await.unwrap();
+        seed_existing_point(&record).await;
+        let app = router(service.clone());
+        let query = json!({"query":"existing","fields":["body"]});
+        let response = namespace_response(&app, "POST", "/api/v1/index/c/query",
+            "tenant", Some(query.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+
+        let root = path.join(service.catalog.collection_entry("tenant", "c").await.unwrap().directory());
+        let pause = root.join(".test-lexical-consumer-pause");
+        std::fs::write(&pause, b"pause").unwrap();
+        let write = json!({"writes":[{
+            "operation_id": OperationId::new("failed-after-query".into()),
+            "record_id": "later", "expected": "Absent", "document": {"body":"existing"}
+        }]});
+        let (status, result) = namespace_api(&app, "POST", "/api/v1/index/c/batch",
+            "tenant", Some(write)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["results"][0]["code"], "applied");
+        std::fs::write(root.join(".test-lexical-consumer-fail"), b"fail").unwrap();
+        std::fs::remove_file(pause).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while record.committed_progress().await.index_error.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+
+        let (status, error) = namespace_api(&app, "POST", "/api/v1/index/c/query", "tenant", Some(query)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error["code"], "recovery_required");
+        let rejected = matches!(
+            std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await,
+            Some(Err(_)),
+        );
+        let ended = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await.is_none();
+        drop((body, record, app));
+        tokio::time::timeout(Duration::from_secs(5), service.shutdown().wait()).await.unwrap().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        assert!(rejected, "prepared query frame escaped after the index failure");
+        assert!(ended, "failed body must end after the error");
     }
 
     #[cfg(feature = "fault-injection")]

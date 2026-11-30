@@ -65,6 +65,7 @@
   "record::committed::independent::tests::independent_group_memory_pressure_keeps_scalar_replay_admissible",
   "record::write::tests::bounded_input_windows_preserve_borrowed_storage_and_exact_byte_counts",
   "server::record_service::tests::service_data_fence_preserves_persistence_errors",
+  "server::record_service::tests::query_body_stops_after_background_index_failure",
   "server::record_service::tests::service_query_and_point_headers_and_body_wait_for_publication",
   "server::record_service::tests::service_publication_waits_share_original_request_deadline",
   "server::record_service::tests::shutdown_refuses_new_roots_but_finishes_admitted_batch_and_consumers",

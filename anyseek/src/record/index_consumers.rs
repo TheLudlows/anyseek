@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) struct Cursors {
     pub lexical: AtomicU64,
     pub vector: AtomicU64,
-    error: std::sync::Mutex<Option<String>>,
+    error: std::sync::RwLock<Option<String>>,
 }
 impl Cursors {
     pub fn recovered(sequence: u64) -> Arc<Self> {
@@ -22,13 +22,21 @@ impl Cursors {
     }
     pub fn error(&self) -> Option<String> {
         self.error
-            .lock()
+            .read()
             .map(|error| error.clone())
             .unwrap_or(Some("index consumer poisoned; reopen required".into()))
     }
+    pub(super) fn pin_health(&self) -> Result<std::sync::RwLockReadGuard<'_, Option<String>>, RecordError> {
+        let error = self.error.read().map_err(|_| RecordError::RecoveryRequired)?;
+        if error.is_some() {
+            return Err(RecordError::RecoveryRequired);
+        }
+        Ok(error)
+    }
     pub fn fail(&self, error: impl std::fmt::Display) {
-        if let Ok(mut failed) = self.error.lock() {
-            *failed = Some(error.to_string());
+        let reason = error.to_string();
+        if let Ok(mut failed) = self.error.write() {
+            *failed = Some(reason);
         }
     }
     pub fn immediate(&self, sequence: u64) {

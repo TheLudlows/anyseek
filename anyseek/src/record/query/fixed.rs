@@ -102,6 +102,7 @@ impl FixedQuery {
             records,
             output: partition
                 .output_permit()?
+                .with_query_index_health(partition)
                 .with_publication_wait(Arc::downgrade(&partition.inner)),
             expiry,
         }))
@@ -113,14 +114,10 @@ impl FixedQuery {
 
     pub(super) async fn deliver(
         self,
-        partition: &RecordPartition,
         mut result: RecordSearch,
     ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
         self.output
             .deliver_after_publication(|| {
-                if partition.indexes.error().is_some() {
-                    return Err(RecordError::RecoveryRequired);
-                }
                 let fence = self.expiry.map(|expiry| expiry.revalidate(&mut result))
                     .transpose()?.flatten();
                 Ok((result, fence))
