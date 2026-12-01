@@ -149,6 +149,8 @@ pub(crate) struct PoolBuilder {
     remaining_bytes: u64,
     remaining_payloads: usize,
     poisoned: bool,
+    prior_by_digest: BTreeMap<([u8; 32], u64), Vec<Reference>>,
+    _index_memory: super::build_budget::MemoryLease,
 }
 impl PoolBuilder {
     pub fn begin(root: &Path, prior: Closure, budget: Budget, id: String) -> io::Result<Self> {
@@ -164,6 +166,15 @@ impl PoolBuilder {
             .values()
             .map(|d| d.payloads.len())
             .sum::<usize>();
+        let index_memory = super::build_budget::reserve_memory((payloads as u64).checked_mul(256)
+            .ok_or_else(|| invalid("payload index memory overflow"))?)?;
+        let mut prior_by_digest = BTreeMap::<_, Vec<_>>::new();
+        for (id, object) in &prior.closure.objects {
+            for (position, payload) in object.payloads.iter().enumerate() {
+                prior_by_digest.entry((payload.sha256, payload.length)).or_default()
+                    .push(Reference { object: id.clone(), position });
+            }
+        }
         Ok(Self {
             root: root.into(),
             prior,
@@ -174,6 +185,8 @@ impl PoolBuilder {
             remaining_bytes: budget.bytes - bytes,
             remaining_payloads: budget.payloads - payloads,
             poisoned: false,
+            prior_by_digest,
+            _index_memory: index_memory,
         })
     }
     /// An incremental metadata closure still references bodies in its immutable
@@ -189,16 +202,9 @@ impl PoolBuilder {
             return Err(invalid("payload body budget exceeded"));
         }
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        for (id, descriptor) in &self.prior.closure.objects {
-            for (position, payload) in descriptor.payloads.iter().enumerate() {
-                if payload.length != bytes.len() as u64 || payload.sha256 != digest {
-                    continue;
-                }
-                let reference = Reference {
-                    object: id.clone(),
-                    position,
-                };
-                let old = match self.prior.read(&reference) {
+        if let Some(candidates) = self.prior_by_digest.get(&(digest, bytes.len() as u64)) {
+            for reference in candidates {
+                let old = match self.prior.read(reference) {
                     Ok(old) => old,
                     Err(error) => {
                         self.poisoned = true;
@@ -206,8 +212,8 @@ impl PoolBuilder {
                     }
                 };
                 if old == bytes {
-                    self.used.insert(id.clone());
-                    return Ok(reference);
+                    self.used.insert(reference.object.clone());
+                    return Ok(reference.clone());
                 }
             }
         }
@@ -236,7 +242,7 @@ impl PoolBuilder {
                 },
             );
         }
-        match self.writer.as_mut().unwrap().intern(bytes) {
+        match self.writer.as_mut().unwrap().intern_prehashed(bytes, digest) {
             Ok(position) => Ok(Reference {
                 object: self.id.clone(),
                 position,
