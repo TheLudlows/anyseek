@@ -1599,6 +1599,11 @@ impl RecordPartition {
         query::pause(path, ".test-open-final-validation-pause").await?;
         validate_open_authority(&inner.config, &inner.state).await?;
         inner.reclaim_anchor_objects().await?;
+        if local && inner.supports_queryable_tail() && index_manifest::pure_creates(&inner.state) {
+            let components = inner.index.component_count().await;
+            let limit = capacity::package_target(inner.state.records.len()) + 1;
+            inner.request_early_index_compaction(components, limit);
+        }
         let indexes = index_consumers::Cursors::recovered(inner.state.seq);
         inner.publish_point_view(Some(false))?;
         Ok(Self {output,indexes,committed_queue:Arc::default(),writer:Arc::new(Mutex::new(())),inner:Arc::new(Mutex::new(inner)),admission:Arc::new(Semaphore::new(16))})

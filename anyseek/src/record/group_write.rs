@@ -60,7 +60,7 @@ impl RecordPartition {
         let decision=match group_plan::prepare(&inner.state,&inner.config,request,current_epoch(),inner.evaluation_time_ms)? {
             group_plan::Plan::Replay(r)=>return Ok(r),group_plan::Plan::Replace(d)=>d,
         };
-        if inner.maintenance_requested.is_some(){return Err(RecordError::Busy);}
+        if inner.maintenance_requested.is_some_and(|cause| cause != cache_merge::EARLY_CAUSE){return Err(RecordError::Busy);}
         let entry = Entry::GroupApplied(decision);
         let payload = encode_entry(&entry)?;
         let Entry::GroupApplied(decision) = entry else { unreachable!() };

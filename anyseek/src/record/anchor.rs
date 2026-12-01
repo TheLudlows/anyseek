@@ -973,7 +973,7 @@ impl Inner {
         // The successor's disk ledger rescans this root. Finish this tail's
         // background file writes before the serialized scan and later seal.
         self.index.join_materializers().await?;
-        if self.background.is_some(){return Err(RecordError::Busy);}
+        if self.background.is_some() || self.index_manifest_active {return Err(RecordError::Busy);}
         // The certificate continues selecting its own immutable packages. The
         // live derived view has an independent finite component allowance plus
         // one successor, so foreground writes can proceed during a merge.
@@ -982,12 +982,7 @@ impl Inner {
             return Err(self.request_checkpoint(cache_merge::CAUSE));
         }
         let root=self.journal.root().to_path_buf();
-        let limit_bytes=closure_limit(self.config.max_journal_bytes)?;
-        let _disk=if self.index_manifest_active {
-            crate::storage::build_budget::ensure_scope(&root,limit_bytes).map_err(storage)?
-        } else {
-            Some(crate::storage::build_budget::DiskScope::begin(&root,limit_bytes).map_err(storage)?)
-        };
+        let _disk=crate::storage::build_budget::DiskScope::begin(&root,closure_limit(self.config.max_journal_bytes)?).map_err(storage)?;
         let target=root.join(format!("cache-{:032x}",rand::random::<u128>()));
         let (successor,_)=build_at(&root,&target,&self.config,&State::default()).await?;
         successor.read().await.segments[0].lexical.admit_writer().await?;
@@ -998,8 +993,11 @@ impl Inner {
         self.request_index_manifest();
         self.healthy=true;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=fenced;
-        if self.index.component_count().await>=limit && self.maintenance_requested.is_none() {
+        let components = self.index.component_count().await;
+        if components >= limit && self.maintenance_requested.is_none_or(|cause| cause == cache_merge::EARLY_CAUSE) {
             self.maintenance_requested=Some(cache_merge::CAUSE);
+        } else {
+            self.request_early_index_compaction(components, limit);
         }
         Ok(())
     }

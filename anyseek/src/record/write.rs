@@ -442,7 +442,7 @@ impl RecordPartition {
                 let (previous, operation) = candidate.read(&inner.state, &request)?;
                 let input = candidate.input(previous.as_deref(), operation.as_deref());
                 if input.operation.is_none() {
-                    if inner.maintenance_requested.is_some() {
+                    if inner.maintenance_requested.is_some_and(|cause| cause != cache_merge::EARLY_CAUSE) {
                         return Err(RecordError::Busy);
                     }
                     // New prefix decisions are above the fixed history floor;

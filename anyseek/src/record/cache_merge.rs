@@ -14,6 +14,7 @@ fn verify_selected_packages(root:&Path,selected:&[segment::Package],limit:u64)->
     Ok(())
 }
 pub(super) const CAUSE:&str="derived_cache_merge";
+pub(super) const EARLY_CAUSE:&str="derived_cache_merge_early";
 pub(super) const CHECKPOINT_CAUSE:&str="cache_merge_retry_checkpoint";
 pub(super) const MAX_ROWS:usize=2*capacity::PACKAGE_RECORDS;
 const MAX_INPUT_BYTES:u64=32*1024*1024;
@@ -48,9 +49,14 @@ pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Sn
     let build_limit=std::fs::read_to_string(root.join(".test-cache-merge-build-budget")).ok()
         .and_then(|value|value.parse::<u64>().ok()).unwrap_or(build_limit);
     let mut estimate=0u64;
-    for record in &snapshot.records {
+    for (position,record) in snapshot.records.iter().enumerate() {
         estimate=estimate.checked_add(build_budget::document_estimate(record.document.as_ref().unwrap(),&config.schema)?)
-            .filter(|n|*n<=build_limit).ok_or(RecordError::Busy)?;
+            .ok_or(RecordError::Busy)?;
+        if estimate > build_limit {
+            log::info!("record_index_view event=compaction_refused seq={} input_rows={} measured_rows={} estimated_bytes={estimate} limit_bytes={build_limit}",
+                snapshot.seq,snapshot.records.len(),position+1);
+            return Err(RecordError::Busy);
+        }
     }
     let id=format!("{:032x}",rand::random::<u128>());
     let path=root.join(format!("{}-{id}",if retain_package {"segment"} else {"cache"}));
@@ -192,6 +198,14 @@ pub(super) async fn reclaim_recovery_caches(root:&Path,index:&view::RetrievalVie
 }
 
 impl Inner {
+    pub(super) fn request_early_index_compaction(&mut self, components: usize, limit: usize) {
+        if components >= limit.saturating_sub(2) && components >= 3
+            && self.maintenance_requested.is_none() && self.supports_queryable_tail()
+            && index_manifest::pure_creates(&self.state) {
+            self.maintenance_requested = Some(EARLY_CAUSE);
+        }
+    }
+
     pub(super) async fn install_cache_merge(&mut self, sources: &view::MergeSources, candidate: VectorIndexArc, slots: usize) -> Result<bool, RecordError> {
         // A derived-only swap changes physical counts and ordinals at the same Record sequence.
         self.output.write().map_err(|_| RecordError::RecoveryRequired)?.invalidate_readback();
@@ -220,9 +234,18 @@ impl RecordPartition {
                     let mut inner=owner.lock().await;
                     let _phase=maintenance::Phase::new("cache_merge_capture_locked",inner.state.seq);
                     if !inner.healthy {return Err(RecordError::RecoveryRequired);}
-                    if inner.background.is_some(){return Err(RecordError::Busy);}
+                    if inner.background.is_some() || inner.index_manifest_active {return Err(RecordError::Busy);}
+                    let early = inner.maintenance_requested == Some(EARLY_CAUSE);
+                    if early {
+                        // This is an optimization request. It never fences
+                        // writes or upgrades a declined pair to a checkpoint.
+                        inner.maintenance_requested = None;
+                        if !inner.supports_queryable_tail() || !index_manifest::pure_creates(&inner.state) {
+                            return Err(RecordError::Busy);
+                        }
+                    }
                     let Some(sources)=inner.index.capture_merge(MAX_ROWS).await? else {
-                        inner.maintenance_requested=Some("cache_merge_unavailable");
+                        if !early {inner.maintenance_requested=Some("cache_merge_unavailable");}
                         return Err(RecordError::Busy);
                     };
                     let root=inner.journal.root().to_path_buf();
@@ -271,10 +294,20 @@ impl RecordPartition {
                     if package.is_some() && inner.index.merge_packages.try_reserve(1).is_err() {
                         package=None;
                     }
+                    let before=inner.index.component_count().await;
                     if !inner.install_cache_merge(&sources, candidate, capacity::address_slots()?).await? {
                         return Err(RecordError::Busy);
                     }
                     if let Some(package)=package {inner.index.merge_packages.push(package);}
+                    let after=inner.index.component_count().await;
+                    if inner.index.index_manifest.is_some() {
+                        let active=inner.index.storage_paths().await;
+                        inner.index.merge_packages.retain(|p| {
+                            p.path(&root).is_ok_and(|path| active.iter().any(|current| current.file_name() == path.file_name()))
+                        });
+                    }
+                    log::info!("record_index_view event=compacted seq={} published_through={:?} components_before={before} components_after={after} input_rows={}",
+                        inner.state.seq,inner.index.frozen_through(),sources.keys.len());
                     inner.request_index_manifest();
                     // Never advance consumers: mutable-tail work may still lag.
                 }

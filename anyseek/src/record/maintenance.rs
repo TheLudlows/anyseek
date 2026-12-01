@@ -738,6 +738,9 @@ impl SourceProof {
 }
 impl Inner {
     pub(super) fn request_checkpoint(&mut self,cause:&'static str)->RecordError {
+        if self.maintenance_requested == Some(cache_merge::EARLY_CAUSE) {
+            self.maintenance_requested = None;
+        }
         self.maintenance_requested.get_or_insert(cause);
         log::info!("record_maintenance event=backpressure cause={} seq={}",cause,self.state.seq);
         RecordError::Busy
@@ -776,7 +779,7 @@ impl RecordPartition {
             tests::trace_timings();
             log::info!("record_maintenance event=scheduled seq={} cause={:?}",inner.state.seq,inner.maintenance_requested);
         }
-        let job=if inner.maintenance_requested==Some(cache_merge::CAUSE) {
+        let job=if matches!(inner.maintenance_requested, Some(cache_merge::CAUSE | cache_merge::EARLY_CAUSE)) {
             self.start_cache_merge_job(std::time::Duration::from_secs(300))
         } else {self.start_index_job(std::time::Duration::from_secs(300),true)};
         match job {

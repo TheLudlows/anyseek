@@ -129,10 +129,13 @@ impl Manifest {
             || name_id(name, ".index-view-prepare-")) {
             let path = root.join(name);
             package_pins::retire_if_unpinned(&path, || {
-                if !std::fs::symlink_metadata(&path).map_err(storage)?.file_type().is_dir() {
-                    return Err(storage("invalid unselected index metadata directory"));
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(&path),
+                    Ok(_) => std::fs::remove_file(&path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
                 }
-                std::fs::remove_dir_all(&path).map_err(storage)
+                .map_err(storage)
             })?;
         }
         Ok(())
@@ -490,6 +493,44 @@ mod tests {
         assert_eq!(old.hits.len(), 1);
         assert_eq!(old.hits[0].record.record_id, "a");
         assert_eq!(query(&partition, SearchMode::Lexical).await.count_total, 2);
+    }
+
+    #[tokio::test]
+    async fn early_compaction_publishes_fewer_components_and_keeps_wal_authority() {
+        for refuse in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("records");
+            let partition = RecordPartition::create(&root, config()).await.unwrap();
+            if refuse {
+                std::fs::write(root.join(".test-cache-merge-build-budget"), b"1").unwrap();
+            }
+            for ordinal in 0..6 {
+                let id = format!("id-{ordinal}");
+                partition.write(write(&id, &id, "alpha", ExpectedVersion::Absent)).await.unwrap();
+                rotate(&partition).await;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let inner = partition.inner.lock().await;
+                    if !inner.maintenance_scheduled && !inner.index_manifest_active
+                        && inner.maintenance_requested.is_none() { break; }
+                    drop(inner);
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            {
+                let inner = partition.inner.lock().await;
+                assert_eq!(inner.journal.generation(), 0);
+                assert!(inner.anchor.is_none());
+                let head = inner.index.index_manifest.as_ref().unwrap();
+                assert_eq!(head.cut(), 6);
+                assert_eq!(head.parts.len(), if refuse { 6 } else { 5 });
+                assert_eq!(inner.index.component_count().await, head.parts.len() + 1);
+            }
+            let last = partition.write(write("next", "next", "alpha", ExpectedVersion::Absent)).await.unwrap();
+            assert_eq!(last.seq, 7);
+            assert_eq!(query(&partition, SearchMode::Lexical).await.count_total, 7);
+        }
     }
 
     #[tokio::test]

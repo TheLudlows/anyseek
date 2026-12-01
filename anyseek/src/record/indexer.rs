@@ -147,7 +147,7 @@ impl RecordPartition {
                 drop(waiting);
                 let _capture_phase=maintenance::Phase::new("background_capture_locked",inner.state.seq);
                 if !inner.healthy { return Err(RecordError::RecoveryRequired); }
-                if inner.background.is_some() { return Err(RecordError::Busy); }
+                if inner.background.is_some() || inner.index_manifest_active { return Err(RecordError::Busy); }
                 if matches!(mode, JobMode::EventTime(_)) && (inner.remote.is_some() || inner.archive.is_some()) {
                     return Err(RecordError::Rejected("event-time checkpoint requires local-only storage without archive".into()));
                 }
