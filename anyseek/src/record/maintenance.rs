@@ -764,8 +764,12 @@ impl RecordPartition {
         crate::resources::lifecycle::automatic(|| self.schedule_maintenance_admitted(inner));
     }
     fn schedule_maintenance_admitted(&self,inner:&mut Inner) {
+        if inner.healthy {
+            self.schedule_index_manifest(inner);
+        }
         if !inner.healthy || inner.maintenance_requested.is_none()
-            || inner.background.is_some() || inner.maintenance_scheduled || inner.maintenance_pending {return;}
+            || inner.background.is_some() || inner.index_manifest_active
+            || inner.maintenance_scheduled || inner.maintenance_pending {return;}
         inner.maintenance_scheduled=true;
         #[cfg(test)]
         {

@@ -347,16 +347,22 @@ impl Frozen {
         }
         Ok(())
     }
-    async fn load(&self,root:&Path,config:&RecordConfig,mut active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
-        let path=self.verify(root,closure_limit(config.max_journal_bytes)?)?;
+    #[cfg(test)]
+    async fn load(&self,root:&Path,config:&RecordConfig,active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
+        Self::load_at(&self.path(root)?,&self.files,config,active).await
+    }
+    async fn load_at(path:&Path,inventory:&Inventory,config:&RecordConfig,mut active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
+        if files(path,closure_limit(config.max_journal_bytes)?)?.as_slice()!=inventory.as_slice(){
+            return Err(storage("immutable package closure mismatch"));
+        }
         active.validate().map_err(storage)?;
         let schema:Vec<SchemaField>=serde_json::from_slice(&read_bounded(&path.join("schema.json"),config.max_journal_bytes)?).map_err(storage)?;
         if serde_json::to_vec(&schema).map_err(storage)?!=serde_json::to_vec(&retrieval_schema(config)).map_err(storage)?{return Err(storage("frozen segment schema mismatch"));}
-        let mapped=self.files.iter().try_fold(0u64,|n,f|n.checked_add(f.bytes)).ok_or_else(||storage("loaded segment estimate overflow"))?;
+        let mapped=inventory.iter().try_fold(0u64,|n,f|n.checked_add(f.bytes)).ok_or_else(||storage("loaded segment estimate overflow"))?;
         let estimate=mapped.checked_mul(2).ok_or_else(||storage("loaded segment estimate overflow"))?;
-        let mut reservation=build_budget::admit(config,std::iter::empty()).map_err(|e|storage(format!("stage=frozen_component_base package={} {e}",self.id)))?;
+        let mut reservation=build_budget::admit(config,std::iter::empty()).map_err(|e|storage(format!("stage=frozen_component_base package={:?} {e}",path.file_name())))?;
         reservation.grow(estimate).map_err(storage)?;
-        let index=crate::index::open_index(&path,config).await?;
+        let index=crate::index::open_index(path,config).await?;
         index.read().await.segments[0].vector.write().await.admission.install(reservation).map_err(storage)?;
         {
             let index=index.read().await;
@@ -586,11 +592,13 @@ impl Reference {
     /// Call only after this selected closure and the journal have authenticated,
     /// under the exclusive journal owner. Reclaim crash-left derived packages
     /// before creating another recovery tail, without touching selected/pinned data.
-    pub(super) fn reclaim_unselected_segments(root:&Path,selected:Option<&Self>)->Result<(),RecordError>{
+    pub(super) fn reclaim_unselected_segments(root:&Path,selected:Option<&Self>,
+        manifest:Option<&index_manifest::Manifest>)->Result<(),RecordError>{
         for entry in std::fs::read_dir(root).map_err(storage)? {
             let entry=entry.map_err(storage)?;let name=entry.file_name();let Some(name)=name.to_str() else{continue;};
             let Some(id)=name.strip_prefix("segment-") else{continue;};
-            if !valid(id) || selected.is_some_and(|a| a.segments.iter().any(|s|s.id==id)){continue;}
+            if !valid(id) || selected.is_some_and(|a| a.segments.iter().any(|s|s.id==id))
+                || manifest.is_some_and(|view| view.protects(name)){continue;}
             package_pins::retire_if_unpinned(&entry.path(),||{
                 if !entry.file_type().map_err(storage)?.is_dir(){return Err(storage("derived segment is not a directory"));}
                 std::fs::remove_dir_all(entry.path()).map_err(storage)
@@ -853,9 +861,17 @@ impl Reference {
     async fn load_parts(root:&Path,config:&RecordConfig,state:&State,payloads:Closure,
         segments:&[segment::Package],statistics:Vec<crate::active::ActiveStatistics>)->Result<VerifiedView,RecordError>{
         if statistics.len()!=segments.len(){return Err(storage("segment statistics closure mismatch"));}
-        let n=segments.len();let mut locations=BTreeMap::new();let mut ordinals=Vec::new();let mut indexes=Vec::new();
+        let parts=segments.iter().map(|segment|Ok((segment.path(root)?,&segment.files))).collect::<Result<Vec<_>,RecordError>>()?;
+        let (index,ordinals,locations)=Self::load_index_parts(config,state,parts,statistics).await?;
+        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None})
+    }
+    pub(super) async fn load_index_parts(config:&RecordConfig,state:&State,
+        parts:Vec<(PathBuf,&Inventory)>,statistics:Vec<crate::active::ActiveStatistics>)
+        ->Result<(VectorIndexArc,Vec<String>,BTreeMap<String,usize>),RecordError>{
+        if parts.is_empty() || statistics.len()!=parts.len(){return Err(storage("segment statistics closure mismatch"));}
+        let n=parts.len();let mut locations=BTreeMap::new();let mut ordinals=Vec::new();let mut indexes=Vec::new();
         let address_budget=capacity::address_slots()?;
-        for (slot,(segment,active)) in segments.iter().zip(statistics).enumerate(){
+        for (slot,((path,inventory),active)) in parts.into_iter().zip(statistics).enumerate(){
             for (id,key) in active.keys.iter().enumerate(){
                 let address=id.checked_mul(n).and_then(|v|v.checked_add(slot)).filter(|v|*v<address_budget).ok_or_else(||storage("segment address budget exceeded"))?;
                 if ordinals.len()<=address{ordinals.try_reserve(address+1-ordinals.len()).map_err(storage)?;ordinals.resize(address+1,String::new());}
@@ -864,7 +880,7 @@ impl Reference {
                     return Err(storage("duplicate live segment identity"));
                 }
             }
-            indexes.push(segment.load(root,&config,active).await?);
+            indexes.push(Frozen::load_at(&path,inventory,config,active).await?);
         }
         crate::resources::file_transaction(|| {
             let mut indexed = locations.keys();
@@ -880,7 +896,7 @@ impl Reference {
         let index=indexes[0].clone();
         let mut shards=Vec::new();for component in &indexes{shards.push(component.read().await.segments[0].clone());}
         {let mut root=index.write().await;root.segments=shards;}
-        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None})
+        Ok((index,ordinals,locations))
     }
 }
 
@@ -952,6 +968,7 @@ impl Inner {
     /// Local derived index sealing does not advance or replace journal authority.
     /// Recovery reconstructs pending packages from the complete committed suffix.
     pub(super) async fn maintain_index_tail(&mut self)->Result<(),RecordError> {
+        let _phase=maintenance::Phase::new("local_tail_seal_locked",self.state.seq);
         self.index.drain_batch_prefix(self.state.seq).await?;
         // The successor's disk ledger rescans this root. Finish this tail's
         // background file writes before the serialized scan and later seal.
@@ -965,7 +982,12 @@ impl Inner {
             return Err(self.request_checkpoint(cache_merge::CAUSE));
         }
         let root=self.journal.root().to_path_buf();
-        let _disk=crate::storage::build_budget::DiskScope::begin(&root,closure_limit(self.config.max_journal_bytes)?).map_err(storage)?;
+        let limit_bytes=closure_limit(self.config.max_journal_bytes)?;
+        let _disk=if self.index_manifest_active {
+            crate::storage::build_budget::ensure_scope(&root,limit_bytes).map_err(storage)?
+        } else {
+            Some(crate::storage::build_budget::DiskScope::begin(&root,limit_bytes).map_err(storage)?)
+        };
         let target=root.join(format!("cache-{:032x}",rand::random::<u128>()));
         let (successor,_)=build_at(&root,&target,&self.config,&State::default()).await?;
         successor.read().await.segments[0].lexical.admit_writer().await?;
@@ -973,6 +995,7 @@ impl Inner {
         let fenced = self.output.write().map_err(|_| RecordError::RecoveryRequired)?.begin_rotation();
         self.healthy=false;
         self.index.seal_cache_into_successor(successor,&mut self.ordinals,&mut self.locations,budget,self.state.seq).await?;
+        self.request_index_manifest();
         self.healthy=true;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=fenced;
         if self.index.component_count().await>=limit && self.maintenance_requested.is_none() {
@@ -1144,6 +1167,9 @@ impl Inner {
         let caches=self.index.storage_paths().await;
         for entry in std::fs::read_dir(root).map_err(storage)?{
             let entry=entry.map_err(storage)?;let name=entry.file_name();let Some(name)=name.to_str() else{continue;};
+            let index_head=self.index.index_manifest.as_ref();
+            index_manifest::Manifest::reclaim(root,name,index_head)?;
+            if index_head.is_some_and(|head| head.protects(name)) {continue;}
             let remove=if let Some(id)=name.strip_prefix("anchor-") {
                 valid(id)&&self.anchor.as_ref().is_none_or(|reference|reference.id!=id&&!reference.state_blocks.iter().any(|b|b.id==id))
             }else if let Some(id)=name.strip_prefix("segment-") {

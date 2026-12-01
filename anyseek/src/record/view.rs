@@ -20,6 +20,7 @@ pub(super) struct RetrievalView {
     // Local unanchored cache-merge outputs with an inventory captured at
     // creation. Never independently visible to recovery.
     pub(super) merge_packages: Vec<segment::Package>,
+    pub(super) index_manifest: Option<index_manifest::Manifest>,
     merge_address_memory: Option<crate::storage::build_budget::MemoryLease>,
     merge_address_scope: Option<crate::resources::Lease>,
     // Committed execution buffers native inputs while Record/vector materialization owns
@@ -195,6 +196,7 @@ impl RetrievalView {
             pending_seals: Vec::new(),
             detached_cache: false,
             merge_packages: Vec::new(),
+            index_manifest: None,
             merge_address_memory: None,
             merge_address_scope: None,
             batch: false,
@@ -539,6 +541,9 @@ impl RetrievalView {
             result.push(shard.vector.read().await.active.as_ref().ok_or_else(||storage("missing view statistics"))?.clone_local());
         }
         Ok(result)
+    }
+    pub(super) async fn frozen_components(&self) -> Vec<crate::component::RetrievalSegment> {
+        self.query.read().await.segments.iter().skip(1).cloned().collect()
     }
     pub(super) async fn has_tail_rows(&self)->Result<bool,RecordError> {
         let root=self.tail.read().await;

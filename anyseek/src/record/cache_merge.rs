@@ -209,6 +209,7 @@ impl RecordPartition {
         let admission=self.admission.clone().try_acquire_owned().map_err(|_|RecordError::Busy)?;
         let writer=self.writer.clone();
         let owner=self.inner.clone();
+        let partition=self.clone();
         let id=rand::random::<u128>();
         let handle=crate::resources::spawn_background(async move {
             let _worker=worker;let _admission=admission;
@@ -274,6 +275,7 @@ impl RecordPartition {
                         return Err(RecordError::Busy);
                     }
                     if let Some(package)=package {inner.index.merge_packages.push(package);}
+                    inner.request_index_manifest();
                     // Never advance consumers: mutable-tail work may still lag.
                 }
                 // Source handles and snapshot drop after the publication guard.
@@ -296,6 +298,7 @@ impl RecordPartition {
             }
             if inner.healthy {
                 if let Err(error)=inner.reclaim_anchor_objects().await {log::warn!("cache merge retirement deferred: {error}");}
+                partition.schedule_index_manifest(&mut inner);
             }
             result
         });
