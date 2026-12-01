@@ -53,6 +53,28 @@ pub(super) struct SealedOperation {
     bytes: usize,
     _lease: crate::storage::build_budget::MemoryLease,
 }
+impl SealedOperation {
+    pub(super) fn expanded_frame_len(&self) -> Result<usize, RecordError> {
+        self.bytes.checked_add(b"{\"operations\":[]}".len()).ok_or(RecordError::Busy)
+    }
+    pub(super) fn referenced_frame(&self, pool: &mut crate::storage::payload_pool::PoolBuilder)
+        -> Result<Option<snapshot_json::Value>, RecordError>
+    {
+        for reference in self.document.iter().chain(&self.patch) {
+            if !pool.reuse_reference(reference, &self.pool.reader).map_err(state_rows::read_error)? {
+                return Ok(None);
+            }
+        }
+        let mut frame = snapshot_json::to_value(BTreeMap::from([("operations", [&self.metadata])])).map_err(storage)?;
+        let request = &mut frame["operations"][0]["request"];
+        for (field, reference) in [("document", &self.document), ("vector_patch", &self.patch)] {
+            if let Some(reference) = reference {
+                request[field] = snapshot_json::json!({"$payload": reference});
+            }
+        }
+        Ok(Some(frame))
+    }
+}
 impl std::fmt::Debug for SealedOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SealedOperation")
@@ -152,6 +174,12 @@ impl Operations {
             .get(index)
             .ok_or_else(|| storage("operation receipt outside history"))?
             .load()
+    }
+    pub(super) fn sealed(&self, index: usize) -> Option<&SealedOperation> {
+        match self.values.get(index)? {
+            StoredOperation::Sealed(value) => Some(value),
+            StoredOperation::Recent(_) => None,
+        }
     }
     pub(super) fn len(&self) -> usize {
         self.values.len()

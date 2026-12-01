@@ -113,11 +113,14 @@ impl PoolReader {
         })
     }
     pub(crate) fn reference_len(&self, reference: &Reference) -> io::Result<usize> {
-        let payload = self.closure.objects.get(&reference.object)
-            .and_then(|object| object.payloads.get(reference.position))
-            .ok_or_else(|| invalid("payload reference outside authenticated closure"))?;
+        let payload = self.payload_ref(reference)?;
         usize::try_from(payload.length).ok().filter(|len| *len <= self.budget.body_bytes)
             .ok_or_else(|| invalid("payload reference length exceeds budget"))
+    }
+    fn payload_ref(&self, reference: &Reference) -> io::Result<&PayloadRef> {
+        self.closure.objects.get(&reference.object)
+            .and_then(|object| object.payloads.get(reference.position))
+            .ok_or_else(|| invalid("payload reference outside authenticated closure"))
     }
     pub fn read(&self, reference: &Reference) -> io::Result<Vec<u8>> {
         self.read_limited(reference, self.budget.body_bytes)
@@ -194,6 +197,35 @@ impl PoolBuilder {
     /// begin already charged/validated the complete prior object set. Only a
     /// complete metadata rewrite may use the default pruning behavior.
     pub(crate) fn retain_prior_closure(&mut self) { self.retain_prior = true; }
+    /// Retain an authenticated prior range without decoding the same JSON again.
+    /// The reader validated the entire prior object before this builder opened.
+    pub(crate) fn reuse_address(&mut self, object: &str, expected: &PayloadRef) -> io::Result<bool> {
+        if self.poisoned {
+            return Err(invalid("payload pool requires discard"));
+        }
+        let Some(prior) = self.prior.closure.objects.get(object) else { return Ok(false); };
+        let selected = prior.payloads.binary_search_by_key(&expected.offset, |payload| payload.offset);
+        if selected.ok().and_then(|position| prior.payloads.get(position)) != Some(expected)
+            || expected.bounded_length(prior.bytes, self.prior.budget.body_bytes).is_err()
+        {
+            self.poisoned = true;
+            return Err(invalid("retained payload range differs from its authenticated object"));
+        }
+        if !self.used.contains(object) {
+            self.used.insert(object.to_owned());
+        }
+        Ok(true)
+    }
+    pub(crate) fn reuse_reference(&mut self, reference: &Reference, source: &PoolReader) -> io::Result<bool> {
+        let expected = source.payload_ref(reference)?;
+        if let Some(prior) = self.prior.closure.objects.get(&reference.object)
+            && prior.payloads.get(reference.position) != Some(expected)
+        {
+            self.poisoned = true;
+            return Err(invalid("retained payload position differs from its authenticated object"));
+        }
+        self.reuse_address(&reference.object, expected)
+    }
     pub fn intern(&mut self, bytes: &[u8]) -> io::Result<Reference> {
         if self.poisoned {
             return Err(invalid("payload pool requires discard"));
@@ -388,10 +420,15 @@ mod tests {
         let reader = PoolReader::open(&root, closure.clone(), budget()).unwrap();
         assert_eq!(reader.read(&original).unwrap(), b"original");
         assert_eq!(reader.read(&revised).unwrap(), b"revised");
-        drop(reader);
+        let mut bad = PoolBuilder::begin(&root, closure.clone(), budget(), format!("{:032x}", 4)).unwrap();
+        let mut wrong_range = reader.payload_ref(&original).unwrap().clone();
+        wrong_range.sha256[0] ^= 1;
+        assert!(bad.reuse_address(&original.object, &wrong_range).is_err());
+        assert!(bad.finish().is_err());
         let mut third =
             PoolBuilder::begin(&root, closure, budget(), format!("{:032x}", 3)).unwrap();
-        third.intern(b"revised").unwrap();
+        assert!(third.reuse_reference(&revised, &reader).unwrap());
+        drop(reader);
         let closure = third.finish().unwrap();
         assert_eq!(closure.objects.len(), 1);
         assert!(!path(&root, &format!("{:032x}", 3)).unwrap().exists());

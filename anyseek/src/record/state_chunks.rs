@@ -61,7 +61,7 @@ impl Delta {
     }
     fn write_from(root:&Path,config:&RecordConfig,pool:&mut PoolBuilder,parent:&anchor::Reference,identity:String,
         visit:impl FnOnce(&mut dyn FnMut(&[u8])->std::io::Result<()>)->std::io::Result<()>)->Result<Option<Self>,RecordError> {
-        let mut writer = Writer { root, config, pool, file: None, chunks: Vec::new(), entries: 0, expanded: 0,
+        let mut writer = Writer { root, config, pool, file: None, chunks: Vec::new(), entries: 0, expanded: 0, reuse_payloads: false,
             metadata:descriptor_admission(config)?, };
         let mut digest = PieceDigest::new();
         let mut first = true;
@@ -180,6 +180,7 @@ struct Writer<'a> {
     chunks: Vec<u64>,
     entries: u64,
     expanded: u64,
+    reuse_payloads: bool,
     metadata: crate::storage::build_budget::MemoryLease,
 }
 fn descriptor_admission(config:&RecordConfig)->Result<crate::storage::build_budget::MemoryLease,RecordError> {
@@ -193,11 +194,7 @@ impl Writer<'_> {
         if expanded > FRAME {
             return Err(invalid("state metadata entry exceeds frame budget"));
         }
-        self.expanded = self
-            .expanded
-            .checked_add(expanded as u64)
-            .filter(|n| *n <= expanded_limit(self.config.max_journal_bytes))
-            .ok_or_else(|| invalid("state metadata expansion budget exceeded"))?;
+        let total = self.expanded_total(expanded)?;
         // Admit before building a temporary JSON tree. The complete State is
         // never converted to Value. This lease lasts through the actual write.
         let _temporary = reserve_memory(
@@ -215,7 +212,15 @@ impl Writer<'_> {
             *body = snapshot_json::json!({"$payload": self.pool.intern(&bytes).map_err(storage)?});
             Ok(())
         })?;
-        let bytes = snapshot_json::to_vec(&wire).map_err(storage)?;
+        self.push_referenced(&wire, expanded, total)
+    }
+    fn expanded_total(&self, expanded: usize) -> Result<u64, RecordError> {
+        self.expanded.checked_add(expanded as u64)
+            .filter(|n| expanded <= FRAME && *n <= expanded_limit(self.config.max_journal_bytes))
+            .ok_or_else(|| invalid("state metadata expansion budget exceeded"))
+    }
+    fn push_referenced(&mut self, wire: &Value, expanded: usize, total: u64) -> Result<(), RecordError> {
+        let bytes = snapshot_json::to_vec(wire).map_err(storage)?;
         if bytes.len() > FRAME {
             return Err(invalid("referenced state entry exceeds frame budget"));
         }
@@ -249,15 +254,32 @@ impl Writer<'_> {
             .map_err(storage)?;
         file.write_all(&bytes).map_err(storage)?;
         *self.chunks.last_mut().unwrap() += framed;
+        self.expanded = total;
         self.entries += 1;
         Ok(())
     }
 }
 trait Pieces {
     fn push(&mut self, raw: &impl Serialize) -> Result<(), RecordError>;
+    fn push_operation(&mut self, operations: &state_values::Operations, position: usize) -> Result<(), RecordError> {
+        let operation = operations.load(position)?;
+        self.push(&BTreeMap::from([("operations", [operation])]))
+    }
 }
 impl Pieces for Writer<'_> {
     fn push(&mut self, raw: &impl Serialize) -> Result<(), RecordError> { Writer::push(self, raw) }
+    fn push_operation(&mut self, operations: &state_values::Operations, position: usize) -> Result<(), RecordError> {
+        if self.reuse_payloads && let Some(sealed) = operations.sealed(position) {
+            let expanded = sealed.expanded_frame_len()?;
+            let total = self.expanded_total(expanded)?;
+            let _temporary = reserve_memory((expanded as u64) * 32).map_err(storage)?;
+            if let Some(wire) = sealed.referenced_frame(self.pool)? {
+                return self.push_referenced(&wire, expanded, total);
+            }
+        }
+        let operation = operations.load(position)?;
+        self.push(&BTreeMap::from([("operations", [operation])]))
+    }
 }
 fn visit_state(state: &State, sink: &mut impl Pieces) -> Result<(), RecordError> {
         // An empty-body header retains all scalar identity and authorization state.
@@ -279,10 +301,7 @@ fn visit_state(state: &State, sink: &mut impl Pieces) -> Result<(), RecordError>
             for (id,owner) in &groups.owners { sink.push(&BTreeMap::from([("group_owners", BTreeMap::from([(id,owner)]))]))?; }
             for receipt in &groups.receipts { sink.push(&BTreeMap::from([("group_receipts", [receipt])]))?; }
         }
-        for position in 0..state.operations.len() {
-            let operation = state.operations.load(position)?;
-            sink.push(&BTreeMap::from([("operations", [operation])]))?;
-        }
+        for position in 0..state.operations.len() { sink.push_operation(&state.operations, position)?; }
         for event in &state.expirations {
             sink.push(&BTreeMap::from([("expirations", [event])]))?;
         }
@@ -340,7 +359,7 @@ impl Descriptor {
         if referenced && (state.checkpoint_base_bytes.is_none() || encoded.length() as u64 > expanded_limit(config.max_journal_bytes)) {
             return Err(invalid("complete state byte budget exceeded"));
         }
-        let records = state_rows::Descriptor::write(root, state, config, pool, project)?;
+        let records = state_rows::Descriptor::write(root, state, config, pool, project, referenced)?;
         let mut writer = Writer {
             root,
             config,
@@ -349,6 +368,7 @@ impl Descriptor {
             chunks: Vec::new(),
             entries: 0,
             expanded: 0,
+            reuse_payloads: referenced,
             metadata:descriptor_admission(config)?,
         };
         visit_state(state, &mut writer)?;
@@ -945,6 +965,7 @@ mod tests {
             chunks: Vec::new(),
             entries: 0,
             expanded: 0,
+            reuse_payloads: false,
             metadata:descriptor_admission(&config).unwrap(),
         };
         let data = "x".repeat(CHUNK / 2);

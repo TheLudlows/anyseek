@@ -103,6 +103,7 @@ impl Descriptor {
         config: &RecordConfig,
         pool: &mut PoolBuilder,
         project: Option<(&str, ProjectionBuild)>,
+        reuse_payloads: bool,
     ) -> Result<Self, RecordError> {
         let generation = identity(&state.lineage)?;
         let mut projection = project
@@ -119,6 +120,20 @@ impl Descriptor {
         let mut rows = rows::SegmentWriter::create(root, SEGMENT).map_err(storage)?;
         let mut objects = BTreeSet::new();
         state.records.scan(None, |id, row| {
+            if reuse_payloads && project.is_none()
+                && let state_values::CurrentRow::Sealed(old) = &row
+                && let Some(payload) = old.sealed_payload()
+            {
+                let object = format!("{:032x}", u128::from_be_bytes(payload.object));
+                if pool.reuse_address(&object, &payload.range).map_err(storage)? {
+                    objects.insert(object);
+                    let row = rows.push(id, &rows::Row {
+                        metadata: old.metadata.clone(), payload: Some(payload.clone()),
+                    }).map_err(storage)?;
+                    keys.push(id, row).map_err(storage)?;
+                    return Ok(true);
+                }
+            }
             let record = row.load(id)?;
             let (payload, fingerprint) = if let Some(document) = &record.document {
                 let bytes = checkpoint_codec::json_length(document)?;
