@@ -1470,12 +1470,14 @@ impl RecordPartition {
         restore_operation_lookup(&mut state)?;
         state.admit_bytes(state_proof::length(&state)?)?;
         let mut index_manifest = None;
+        let mut recovered_packages = Vec::new();
         if local && archive.is_none() {
             match index_manifest::recover_prefix(path, &config, journal.generation(), &state, entries.as_slice()).await {
-                Ok(Some((manifest, prefix, index, consumed))) => {
+                Ok(Some(index_manifest::RecoveredPrefix { manifest, state: prefix, index, packages, consumed })) => {
                     state = prefix;
                     prepared = Some(index);
                     index_manifest = Some(manifest);
+                    recovered_packages = packages;
                     for _ in 0..consumed { entries.next(); }
                 }
                 Ok(None) => {}
@@ -1554,6 +1556,7 @@ impl RecordPartition {
             index.rotate_tail(tail,&mut ordinals,&mut locations,budget,state.seq).await?;
         }
         index.index_manifest = index_manifest;
+        index.merge_packages = recovered_packages;
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let mut inner=Inner {
                 index_manifest_active:false,index_manifest_dirty:false,

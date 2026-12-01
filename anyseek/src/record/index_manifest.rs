@@ -42,10 +42,17 @@ struct CheckedManifest {
 }
 
 pub(super) type LoadedIndex = (VectorIndexArc, Vec<String>, BTreeMap<String, usize>);
+pub(super) struct RecoveredPrefix {
+    pub manifest: Manifest,
+    pub state: State,
+    pub index: LoadedIndex,
+    pub packages: Vec<segment::Package>,
+    pub consumed: usize,
+}
 
 pub(super) async fn recover_prefix(
     root: &Path, config: &RecordConfig, generation: u64, base: &State, frames: &[Vec<u8>],
-) -> Result<Option<(Manifest, State, LoadedIndex, usize)>, RecordError> {
+) -> Result<Option<RecoveredPrefix>, RecordError> {
     let Some(head) = Manifest::read(root, config, generation, base)? else { return Ok(None); };
     let length = usize::try_from(head.cut - base.seq).map_err(storage)?;
     let frames = frames.get(..length).ok_or_else(|| storage("index manifest advances beyond the committed WAL"))?;
@@ -55,9 +62,9 @@ pub(super) async fn recover_prefix(
     let mut state = base.try_clone()?;
     crate::resources::file_transaction(|| replay::apply_manifest_prefix(config, &mut state, frames))
         .await.map_err(|_| RecordError::Busy)??;
-    let index = head.load(root, config, &state).await?;
+    let (index, packages) = head.load(root, config, &state).await?;
     log::info!("record_index_view event=recovered generation={generation} seq={} parts={}", head.cut, head.parts.len());
-    Ok(Some((head, state, index, length)))
+    Ok(Some(RecoveredPrefix { manifest: head, state, index, packages, consumed: length }))
 }
 
 fn hex(s: &str, length: usize) -> bool {
@@ -184,9 +191,9 @@ impl Manifest {
         Ok(Some(head))
     }
 
-    pub(super) async fn load(
+    async fn load(
         &self, root: &Path, config: &RecordConfig, state: &State,
-    ) -> Result<LoadedIndex, RecordError> {
+    ) -> Result<(LoadedIndex, Vec<segment::Package>), RecordError> {
         if state.seq != self.cut || !pure_creates(state) {
             return Err(storage("index manifest is outside the ordinary create prefix"));
         }
@@ -211,7 +218,14 @@ impl Manifest {
         let parts = self.parts.iter().zip(&files).map(|(part, inventory)| {
             (root.join(&part.package), inventory)
         }).collect();
-        anchor::Reference::load_index_parts(config, state, parts, statistics).await
+        let index = anchor::Reference::load_index_parts(config, state, parts, statistics).await?;
+        // The view's authenticated inventories remain usable as optional
+        // package witnesses after replay. Candidate checkpoint preparation
+        // revalidates their files and exact live row fingerprints.
+        let packages = self.parts.iter().zip(files).filter_map(|(part, files)| {
+            part.package.strip_prefix("segment-").map(|id| segment::Package { id: id.to_owned(), files })
+        }).collect();
+        Ok((index, packages))
     }
 }
 
@@ -614,15 +628,23 @@ mod tests {
         let expected = write("row-0", "row-0", "alpha", ExpectedVersion::Absent);
         let original = partition.operation(&expected.operation_id).await.unwrap().unwrap();
         let package = {
-            let mut inner = partition.inner.lock().await;
+            let inner = partition.inner.lock().await;
             let native = inner.index.merge_packages.first().unwrap().clone();
             let path = native.path(&root).unwrap().join("native/record-native.json");
             let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
             assert!(manifest[0].get("source_ordinals").is_none());
-            inner.maintenance_requested = Some(maintenance::STATE_RESIDENCY_CAUSE);
-            partition.schedule_maintenance(&mut inner);
             native
         };
+        partition.finish_service_shutdown().await.unwrap();
+        drop(partition);
+        let partition = RecordPartition::open(&root, settings.max_journal_bytes).await.unwrap();
+        {
+            let mut inner = partition.inner.lock().await;
+            assert_eq!(inner.journal.generation(), 0);
+            assert!(inner.index.merge_packages.iter().any(|recovered| recovered.id == package.id));
+            inner.maintenance_requested = Some(maintenance::STATE_RESIDENCY_CAUSE);
+            partition.schedule_maintenance(&mut inner);
+        }
         wait_maintenance_idle(&partition).await;
         {
             let inner = partition.inner.lock().await;
