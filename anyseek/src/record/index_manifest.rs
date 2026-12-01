@@ -560,6 +560,7 @@ mod tests {
                     SearchMode::Vector { similarity_threshold: Some(0.75), ann_mode: AnnMode::All }, filters, 10).await.unwrap();
                 assert_eq!(vector.hits.len(), usize::from(ordinal == 5));
             }
+            crate::record::tests::wait_maintenance_idle(&reopened).await;
             reopened.finish_service_shutdown().await.unwrap();
         }
     }
