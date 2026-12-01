@@ -148,11 +148,14 @@ impl State {
     pub(super) fn try_clone(&self) -> Result<Self, RecordError> {
         self.try_clone_with_growth(0)
     }
-    pub(super) fn try_clone_with_growth(&self, growth: usize) -> Result<Self, RecordError> {
-        let bytes = self.container_bytes(state_proof::length(self)?)?
+    pub(super) fn clone_container_charge(&self, growth: usize) -> Result<u64, RecordError> {
+        self.container_bytes(state_proof::length(self)?)?
             .checked_add(growth)
             .and_then(|n| (n as u64).checked_mul(32))
-            .ok_or_else(|| storage("state clone estimate overflow"))?;
+            .ok_or_else(|| storage("state clone estimate overflow"))
+    }
+    pub(super) fn try_clone_with_growth(&self, growth: usize) -> Result<Self, RecordError> {
+        let bytes = self.clone_container_charge(growth)?;
         let residency = Some(Arc::new(Charge {
             bytes,
             lease: reserve_memory(bytes).map_err(memory_error)?,

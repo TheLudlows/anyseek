@@ -177,16 +177,15 @@ impl RecordPartition {
 
                 if mode==JobMode::VectorIndex {inner.observe_time()?;}
                 inner.reclaim_anchor_objects().await?;
-                let estimate = (inner.snapshot_bytes as u64).checked_mul(4)
-                    .ok_or_else(||storage("index snapshot estimate overflow"))?;
-                let tail_bytes=inner.config.max_journal_bytes.min(crate::storage::build_budget::EXPLICIT_BUFFERS);
+                let containers = inner.state.clone_container_charge(0)?;
+                let tail_bytes = inner.config.max_journal_bytes.min(crate::storage::build_budget::EXPLICIT_BUFFERS);
                 let resources = crate::resources::io_scope(crate::resources::Lane::Background)
-                    .bytes(estimate.checked_add(tail_bytes).ok_or(RecordError::Busy)?)
-                    .map_err(|_|RecordError::Busy)?;
-                // State::try_clone owns the complete snapshot's 32x residency.
-                // The former generic 4x snapshot reservation covered that same
-                // allocation before State had ownership; no whole JSON buffer is
-                // built here. Keep the distinct raw-tail lease and Scope quota.
+                    .bytes(containers.checked_add(tail_bytes).ok_or_else(|| RecordError::Busy)?)
+                    .map_err(|_| RecordError::Busy)?;
+                // The clone shares immutable body/receipt owners. Charge the
+                // same new containers as its process lease, plus the raw WAL
+                // suffix. Streaming State I/O has its own actual leases.
+                log::info!("record_maintenance event=checkpoint_work_admission seq={} container_bytes={containers} wal_suffix_limit={tail_bytes}", inner.state.seq);
                 let memory = crate::storage::build_budget::reserve_memory(tail_bytes).map_err(storage)?;
                 let root = inner.journal.root().to_path_buf();
                 let limit = inner.config.max_journal_bytes.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024))
