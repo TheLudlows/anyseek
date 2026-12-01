@@ -1492,11 +1492,23 @@ impl RecordPartition {
         }
         log::info!("record_recovery stage=decoded seq={} elapsed_ms={} measure_us={recovery_measure_us} apply_us={recovery_apply_us}",state.seq,recovery_started.elapsed().as_millis());
         validate_open_authority(&config, &state).await?;
-        let snapshot_bytes = checkpoint_codec::length(&config, &state)?;
+        let mut snapshot_bytes = checkpoint_codec::length(&config, &state)?;
         log::info!("record_recovery stage=validated seq={} elapsed_ms={}",state.seq,recovery_started.elapsed().as_millis());
         let rebuild_in_packages = prepared.is_none() && state.records.len() > capacity::PACKAGE_RECORDS;
+        let bulk_replay=local && archive.is_none();
+        // Preserve the existing per-sequence and native-flush process faults
+        // on their original entry path when an integration test requests one.
+        #[cfg(feature="fault-injection")]
+        let bulk_replay=bulk_replay && std::env::var_os("ANYSEEK_RECOVERY_CRASH_SEQ").is_none()
+            && std::env::var_os("ANYSEEK_RECOVERY_CRASH_STAGE").is_none();
         let (mut index,mut ordinals,mut locations)=match prepared {
-            Some((index,ordinals,locations))=>(view::RetrievalView::single(index, &ordinals),ordinals,locations),
+            Some((index,ordinals,locations))=>{
+                if bulk_replay && replay::can_bulk_creates(&config,&state,&index,&pending).await? {
+                    drop(ordinals);
+                    drop(locations);
+                    replay::replay_bulk_creates(path,&config,&mut state,&mut snapshot_bytes,index,std::mem::take(&mut pending)).await?
+                } else {(view::RetrievalView::single(index, &ordinals),ordinals,locations)}
+            },
             None if rebuild_in_packages => cache_merge::rebuild_recovery_view(path, &config, &state).await?,
             None=>{let (index,ordinals)=build(path,&config,&state).await?;
                 let locations=ordinals.iter().enumerate().map(|(i,key)|(key.clone(),i)).collect();
@@ -1541,10 +1553,8 @@ impl RecordPartition {
             };
         let replayed_tail=!pending.is_empty();
         for bytes in pending {
-            let size = (bytes.len() as u64).checked_mul(32)
-                .ok_or_else(|| storage("tail decode estimate overflow"))?;
-            let _decode = crate::storage::build_budget::reserve_memory(size).map_err(memory_error)?;
-            inner.replay_anchor_tail(serde_json::from_slice(&bytes).map_err(storage)?).await?;
+            let (entry,_decode)=replay::decode_cold_entry(&bytes)?;
+            inner.replay_anchor_tail(entry).await?;
             #[cfg(feature="fault-injection")]
             if std::env::var("ANYSEEK_RECOVERY_CRASH_SEQ").ok().and_then(|s|s.parse::<u64>().ok())==Some(inner.state.seq){std::process::abort();}
             #[cfg(test)]

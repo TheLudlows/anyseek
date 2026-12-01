@@ -32,6 +32,8 @@ New full checkpoint bases store current record metadata in the disk directory. S
 
 For the first checkpoint of a local unarchived partition created empty, ordinary inserts can share immutable Records and receipts with the captured view. Authentication still reads the complete committed WAL and independently replays each write. Sharing requires equal canonical lengths and SHA-256s. Order, versions, receipt lookup, and final-state checks are unchanged. Updates, unmatched values, nonempty bootstrap state, remote partitions, and archive-enrolled partitions keep the existing independent replay. This avoids retaining a second copy of newly created Records and receipts without increasing WAL or checkpoint budgets.
 
+Cold open can build each suffix index package once when a local unarchived partition has only ordinary inserts after its authenticated checkpoint. It keeps the certified prefix, verifies and applies WAL frames in order, and leaves an empty writable component. Package row and memory limits still apply. Updates, deletes, group operations, temporal metadata, sidecars, and suffixes that do not fit the existing budgets keep ordinary replay. The disposable caches do not select a new checkpoint or relax write or recovery budgets.
+
 Existing full descriptors 6 and 8 and the S3 recovery path keep their existing decoding contract. Local retrieval still keeps index locations in memory under their address budget. Group metadata, receipt metadata and payload descriptors have separate accounting from body reads. Cold authentication can still read whole files for checksums. These changes do not establish a whole-process RSS or cold-open I/O bound. See [#224](https://github.com/TheLudlows/anyseek/issues/224).
 
 ### Optional entity adjacency sidecar

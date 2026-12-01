@@ -1395,6 +1395,7 @@ mod tests {
 
     use super::*;
     use super::super::tests::{path,config,write,query};
+    use std::collections::BTreeSet;
     #[tokio::test]
     async fn resource_admission_rejects_before_wal_and_retries_after_space_returns() {
         let root=path();let mut settings=config();settings.max_record_bytes=1024*1024;settings.max_journal_bytes=8*1024*1024;
@@ -1431,26 +1432,97 @@ mod tests {
         let root=tempfile::tempdir().unwrap();let path=root.path().join("partition");let mut settings=config();
         settings.max_candidates=256;
         settings.max_journal_bytes=16*1024*1024;
+        settings.schema.push(serde_json::from_value(serde_json::json!({
+            "field":"bucket", "field_type":"Int", "facet":true,"store":true,"index_lexical":false
+        })).unwrap());
         let p=RecordPartition::create(&path,settings.clone()).await.unwrap();
-        p.write(write("seed","seed","alpha",ExpectedVersion::Absent)).await.unwrap();p.compact_journal().await.unwrap();
+        let row=|nonce:&str,id:&str,bucket:i32| {
+            let mut request=write(nonce,id,"alpha",ExpectedVersion::Absent);
+            request.document.as_mut().unwrap().insert("bucket".into(),serde_json::json!(bucket));
+            request
+        };
+        p.write(row("seed","seed",1)).await.unwrap();p.compact_journal().await.unwrap();
         let selected=p.inner.lock().await.anchor.as_ref().unwrap().id.clone();
         let mut receipts=Vec::new();
-        for n in 0..129 {let req=write(&format!("op-{n}"),&format!("r-{n}"),"alpha",ExpectedVersion::Absent);let receipt=p.write(req.clone()).await.unwrap();receipts.push((req,receipt));}
+        for n in 0..129 {
+            let req=row(&format!("op-{n}"),&format!("r-{n}"),i32::from(matches!(n,126|127)));
+            let receipt=p.write(req.clone()).await.unwrap();receipts.push((req,receipt));
+        }
         {let inner=p.inner.lock().await;assert_eq!(inner.anchor.as_ref().unwrap().id,selected,"native rotation must not replace the State checkpoint");assert!(inner.index.detached_cache);assert_eq!(inner.index.component_count().await,3);}
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],200).await.unwrap().count_total,130);
+        let exact_page=|vector:bool| RecordQuery {
+            temporal:None,text:"alpha".into(),vector:vector.then_some(Embedding::F32(vec![1.0,0.0])),
+            mode:if vector {SearchMode::Vector {similarity_threshold:None,ann_mode:Default::default()}}
+            else {SearchMode::Lexical},
+            query_type:QueryType::Union,offset:1,length:2,result_type:ResultType::TopkCount,fields:vec![],
+            filters:vec![FacetFilter::Int {field:"bucket".into(),filter:1..2}],
+            sort:vec![ResultSort{field:"_id".into(),order:crate::search::SortOrder::Ascending}],
+        };
+        let scores=|result:RecordSearch| {
+            assert_eq!((result.visible_seq,result.count_total),(130,3));
+            assert_eq!(result.hits.iter().map(|hit|hit.record.record_id.as_str()).collect::<Vec<_>>(),
+                       ["r-127","seed"]);
+            result.hits.into_iter().map(|hit|hit.score).collect::<Vec<_>>()
+        };
+        let before=[scores(p.query(exact_page(false)).await.unwrap()),scores(p.query(exact_page(true)).await.unwrap())];
+        let last_id=receipts.last().unwrap().0.record_id.clone();
+        let expected_point=p.get(&last_id).await.unwrap().unwrap().document.clone();
+        let generation=p.inner.lock().await.journal.generation();
         p.finish_service_shutdown().await.unwrap();drop(p);
+        let wal=path.join(format!("generation-{generation:016x}")).join("wal");
+        let committed_end=std::fs::metadata(&wal).unwrap().len();
+        {
+            use std::io::Write;
+            let mut torn=std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+            torn.write_all(b"uncommitted tail after durable end").unwrap();torn.sync_all().unwrap();
+        }
         std::fs::write(path.join(".test-recovery-after-derived-seal"),b"fail").unwrap();
         let mut leftovers=None;
         for _ in 0..3 {
             assert!(RecordPartition::open(&path,settings.max_journal_bytes).await.is_err());
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(),committed_end);
             let count=std::fs::read_dir(&path).unwrap().filter_map(Result::ok).filter(|e|{let name=e.file_name();let name=name.to_string_lossy();name.starts_with("segment-")||name.starts_with("cache-")}).count();
             if let Some(expected)=leftovers {assert_eq!(count,expected,"interrupted recovery cannot accumulate derived packages");} else {leftovers=Some(count);}
         }
         std::fs::remove_file(path.join(".test-recovery-after-derived-seal")).unwrap();
         let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
-        assert_eq!(p.inner.lock().await.anchor.as_ref().unwrap().id,selected);
-        assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],200).await.unwrap().count_total,130);
+        {
+            let inner=p.inner.lock().await;
+            assert_eq!(inner.anchor.as_ref().unwrap().id,selected);
+            assert_eq!(inner.journal.generation(),generation);
+            assert_eq!(inner.index.frozen_through(),Some(130));
+            // One immutable suffix package, the original certified prefix and
+            // an empty next writer. The legacy 128+1-row suffix would have an
+            // older frozen cut and leave one row in the mutable component.
+            let rows=inner.index.local_statistics().await.unwrap().into_iter()
+                .map(|statistics|statistics.keys.len()).collect::<Vec<_>>();
+            assert_eq!(rows,vec![0,1,129]);
+        }
+        assert_eq!([scores(p.query(exact_page(false)).await.unwrap()),
+                    scores(p.query(exact_page(true)).await.unwrap())],before);
+        assert_eq!(p.get(&last_id).await.unwrap().unwrap().document,expected_point);
+        let expected=receipts.iter().map(|(request,_)|request.record_id.clone())
+            .chain(std::iter::once("seed".to_owned())).collect::<BTreeSet<_>>();
+        for mode in [
+            SearchMode::Lexical,
+            SearchMode::Vector {similarity_threshold:None,ann_mode:Default::default()},
+            SearchMode::Hybrid {similarity_threshold:None,ann_mode:Default::default(),rrf:Default::default()},
+        ] {
+            let vector=(mode!=SearchMode::Lexical).then_some(Embedding::F32(vec![1.0,0.0]));
+            let ids=p.search("alpha".into(),vector,mode,vec![],200).await.unwrap()
+                .hits.into_iter().map(|hit|hit.record.record_id.clone()).collect::<BTreeSet<_>>();
+            assert_eq!(ids,expected);
+        }
         for (req,receipt) in receipts {assert_eq!(p.write(req).await.unwrap(),receipt);}
+        // The recovered immutable suffix still leaves a full writer rotation.
+        for n in 0..129 {
+            let req=write(&format!("next-{n}"),&format!("next-{n}"),"alpha",ExpectedVersion::Absent);
+            assert_eq!(p.write(req).await.unwrap().seq,131+n);
+        }
+        p.finish_service_shutdown().await.unwrap();drop(p);
+        let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
+        assert_eq!(p.statistics().await.unwrap().active_records,259);
+        assert_eq!(p.operation(&OperationId::new("next-128".into())).await.unwrap().unwrap().seq,259);
         p.compact_journal().await.unwrap();assert_ne!(p.inner.lock().await.anchor.as_ref().unwrap().id,selected);
     }
     #[tokio::test]

@@ -21,6 +21,112 @@ impl Inner {
             #[cfg(test)] fail_publication_stage:self.fail_publication_stage}
     }
 }
+/// The existing per-frame cold replay decode reservation covers the shape
+/// preflight as well as actual replay. Authentication happened when opening
+/// the selected journal; a decode error is not an unsupported fast-path shape.
+pub(super) fn decode_cold_entry(bytes:&[u8])->Result<(Entry,crate::storage::build_budget::MemoryLease),RecordError>{
+    let size=(bytes.len() as u64).checked_mul(32).ok_or_else(||storage("tail decode estimate overflow"))?;
+    let lease=crate::storage::build_budget::reserve_memory(size).map_err(memory_error)?;
+    Ok((serde_json::from_slice(bytes).map_err(storage)?,lease))
+}
+
+pub(super) async fn can_bulk_creates(config:&RecordConfig,state:&State,prefix:&VectorIndexArc,
+    pending:&[Vec<u8>])->Result<bool,RecordError> {
+    if pending.is_empty() || state.records.event_time_base().is_some() || state.records.entity_base().is_some() {
+        return Ok(false);
+    }
+    let identities=state.records.len().checked_add(pending.len()).ok_or_else(||storage("recovery identity count overflow"))?;
+    let packages=pending.len().div_ceil(capacity::PACKAGE_RECORDS);
+    // Leave the existing empty successor and one subsequent foreground seal
+    // within the normal package limit; never alter a steady-state limit.
+    {
+        let certified=prefix.read().await;
+        let prefix_count=certified.segments.len();
+        let width=prefix_count.checked_add(packages).and_then(|n|n.checked_add(1))
+            .filter(|&n|n<=capacity::package_target(identities));
+        let Some(width)=width else {return Ok(false);};
+        let address_limit=capacity::address_slots()?;
+        let fits=|slot:usize,rows:usize|rows.checked_sub(1).is_none_or(|last|
+            last.checked_mul(width).and_then(|n|n.checked_add(slot+1)).is_some_and(|n|n<address_limit));
+        for (slot,segment) in certified.segments.iter().enumerate() {
+            let shard=segment.vector.read().await;
+            let active=shard.active.as_ref().ok_or_else(||storage("missing certified recovery statistics"))?;
+            if !fits(slot,active.keys.len()) {return Ok(false);}
+        }
+        for (slot,chunk) in pending.chunks(capacity::PACKAGE_RECORDS).enumerate() {
+            if !fits(prefix_count+slot,chunk.len()) {return Ok(false);}
+        }
+    }
+    let limit=crate::storage::build_budget::single_memory_limit().map_err(storage)?;
+    for chunk in pending.chunks(capacity::PACKAGE_RECORDS) {
+        let mut estimate=retrieval_schema(config).len() as u64 * 65536 * 32;
+        for bytes in chunk {
+            let (entry,_decode)=decode_cold_entry(bytes)?;
+            let Entry::Applied(op)=entry else {return Ok(false);};
+            let Some(document)=op.request.document.as_ref() else {return Ok(false);};
+            if !matches!(op.request.expected,ExpectedVersion::Absent) || op.receipt.version!=1
+                || op.request.vector_patch.is_some() || op.request.temporal.is_some() {
+                return Ok(false);
+            }
+            let input=build_budget::document_estimate(document,&config.schema)?
+                .checked_add(build_budget::identity_estimate(&op.request.record_id)?)
+                .and_then(|n|n.checked_add(1024))
+                .ok_or_else(||storage("cold package input estimate overflow"))?;
+            let Some(next)=estimate.checked_add(input).filter(|&n|n<=limit) else {return Ok(false);};
+            estimate=next;
+        }
+    }
+    Ok(true)
+}
+
+fn admit_replayed(config:&RecordConfig,state:&mut State,snapshot_bytes:usize,op:&Applied,
+    prepared:&state_memory::Prepared)->Result<usize,RecordError> {
+    if matches!(config.index.inference, crate::vector::Inference::External { precision: crate::vector::Precision::F32,
+        similarity: crate::vector_similarity::VectorSimilarity::Euclidean, .. })
+        && let Some(document)=&prepared.record.document {
+        crate::vector::validate_vectors_in_schema(&config.index.inference,config.schema.iter(),document)
+            .map_err(RecordError::Rejected)?;
+    }
+    let bytes=mutation::snapshot_after(state,snapshot_bytes,op,&prepared.record)?;
+    prepared.admit_containers(state,bytes)?;
+    Ok(bytes)
+}
+
+pub(super) async fn replay_bulk_creates(root:&Path,config:&RecordConfig,state:&mut State,snapshot_bytes:&mut usize,
+    prefix:VectorIndexArc,pending:Vec<Vec<u8>>)->Result<(view::RetrievalView,Vec<String>,BTreeMap<String,usize>),RecordError> {
+    let _phase=maintenance::Phase::new("cold_bulk_create_suffix",state.seq);
+    let mut packages=Vec::with_capacity(pending.len().div_ceil(capacity::PACKAGE_RECORDS));
+    let slots=pending.len().min(capacity::PACKAGE_RECORDS) as u64
+        *(size_of::<state_memory::Shared<Record>>()+size_of::<&Record>()) as u64;
+    let _slots=crate::storage::build_budget::reserve_memory(slots).map_err(memory_error)?;
+    let mut remaining=pending.into_iter();
+    while remaining.len()>0 {
+        let mut records=Vec::with_capacity(remaining.len().min(capacity::PACKAGE_RECORDS));
+        for bytes in remaining.by_ref().take(capacity::PACKAGE_RECORDS) {
+            let (entry,_decode)=decode_cold_entry(&bytes)?;
+            let Entry::Applied(op)=entry else {return Err(storage("cold create replay shape changed"));};
+            let prepared=state_memory::Prepared::new(state,&op)?;
+            // Includes repeated suffix IDs: every applied create immediately
+            // enters State before the next frame is allowed to reuse its ID.
+            if prepared.previous.is_some() {
+                return Err(storage("committed cold create identity already exists"));
+            }
+            let next=admit_replayed(config,state,*snapshot_bytes,&op,&prepared)?;
+            records.push(prepared.record.clone());
+            apply_prepared(state,&op,Some(prepared))?;
+            *snapshot_bytes=next;
+        }
+        packages.push(cache_merge::build_recovery_package(root,config,state.seq,&records).await?);
+        #[cfg(test)]
+        if root.join(".test-recovery-after-derived-seal").exists() {
+            return Err(storage("injected recovery interruption after derived seal"));
+        }
+    }
+    #[cfg(test)]
+    checkpoint_codec::assert_full_length(config,state,*snapshot_bytes).await?;
+    cache_merge::assemble_recovery_view(Some(prefix),packages).await
+}
+
 impl Context<'_> {
     pub(super) async fn stage_stable_tail(&mut self)->Result<(),RecordError> {
         #[cfg(test)] let _phase=maintenance::Phase::new("replay_stage_tail",self.state.seq);
@@ -79,14 +185,7 @@ impl Context<'_> {
                     if !publish_native {self.index.flush_replayed_native().await?;}
                     self.stage_stable_tail().await?;
                 }
-                if matches!(self.config.index.inference, crate::vector::Inference::External { precision: crate::vector::Precision::F32,
-                    similarity: crate::vector_similarity::VectorSimilarity::Euclidean, .. })
-                    && let Some(document) = &prepared.record.document {
-                    crate::vector::validate_vectors_in_schema(&self.config.index.inference, self.config.schema.iter(), document)
-                        .map_err(RecordError::Rejected)?;
-                }
-                let bytes=mutation::snapshot_after(&*self.state,*self.snapshot_bytes,&applied,&prepared.record)?;
-                prepared.admit_containers(&mut *self.state,bytes)?;
+                let bytes=admit_replayed(self.config,self.state,*self.snapshot_bytes,&applied,&prepared)?;
                 self.publish_prepared_with_native(&applied,bytes,Some(prepared),publish_native).await?;
                 return Ok(());
             },
@@ -111,6 +210,33 @@ impl Context<'_> {
 mod tests {
     use super::*;
     use crate::record::tests::{config,write};
+    #[tokio::test]
+    async fn cold_bulk_create_rejects_reuse_of_certified_or_suffix_identity() {
+        let temp=tempfile::tempdir().unwrap();
+        let cfg=config();
+        // Both cases have valid physical WAL witnesses and valid create-shaped
+        // frames. Neither may replace an authoritative identity with version 1.
+        for reused in ["seed","new"] {
+            let path=temp.path().join(reused);
+            let p=RecordPartition::create(&path,cfg.clone()).await.unwrap();
+            p.write(write("seed","seed","alpha",ExpectedVersion::Absent)).await.unwrap();
+            p.compact_journal().await.unwrap();
+            p.write(write("new","new","beta",ExpectedVersion::Absent)).await.unwrap();
+            let generation=p.inner.lock().await.journal.generation();
+            p.finish_service_shutdown().await.unwrap();drop(p);
+            let (mut journal,_)=PartitionJournal::open(&path,cfg.max_journal_bytes).unwrap();
+            journal.append(&encode_entry(&Entry::Applied(Applied{
+                request:write("reuse",reused,"invalid create",ExpectedVersion::Absent),
+                receipt:WriteReceipt{seq:3,record_id:reused.into(),version:1},
+                observed_epoch:current_epoch(),observed_time_ms:u64::MAX,
+            })).unwrap()).unwrap();drop(journal);
+            let result=RecordPartition::open(&path,cfg.max_journal_bytes).await;
+            assert!(matches!(result,Err(RecordError::Storage(message)) if message=="committed cold create identity already exists"));
+            let (journal,_)=PartitionJournal::open(&path,cfg.max_journal_bytes).unwrap();
+            assert_eq!(journal.generation(),generation);
+        }
+    }
+
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn cold_anchor_replay_batches_native_publication_and_keeps_receipts() {
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");

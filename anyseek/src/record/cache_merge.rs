@@ -63,59 +63,92 @@ pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Sn
 /// state when no optional pair fits; no checkpoint/certificate is published.
 pub(super) async fn rebuild_recovery_view(root:&Path,config:&RecordConfig,state:&State)
     ->Result<(view::RetrievalView,Vec<String>,BTreeMap<String,usize>),RecordError> {
-    let mut inventory_bytes = 0u64;
-    state.records.scan(None, |key, _| {
-        inventory_bytes = inventory_bytes.checked_add(512 + key.len() as u64 * 8)
-            .ok_or_else(||storage("recovery cache inventory overflow"))?;
-        Ok(true)
-    })?;
-    let inventory=crate::storage::build_budget::reserve_memory(inventory_bytes).map_err(storage)?;
-    let inventory_scope=crate::resources::Scope::current().map(|scope|scope.bytes(inventory_bytes)).transpose().map_err(storage)?;
     let mut indexes=Vec::new();
     let mut after: Option<String> = None;
     loop {
         let mut records = Vec::new();
-        state.records.scan(after.as_deref(), |id, row| {
-            if row.live() { records.push(row.load(id)?); }
+        state.records.scan(after.as_deref(), |key, row| {
+            if row.live() { records.push(row.load(key)?); }
             Ok(records.len() < capacity::PACKAGE_RECORDS)
         })?;
         if records.is_empty() { break; }
         after = records.last().map(|record| record.record_id.clone());
-        let path=root.join(format!("cache-{:032x}",rand::random::<u128>()));
-        let (index,_)=build_records_at(root,&path,config,state.seq,records.iter().map(|record| &**record).collect()).await?;
-        index.commit().await.map_err(storage)?;
-        index.read().await.segments[0].lexical.seal().await?;
-        indexes.push(index);
+        indexes.push(build_recovery_package(root,config,state.seq,&records).await?);
     }
     if indexes.is_empty() {
-        let path=root.join(format!("cache-{:032x}",rand::random::<u128>()));
-        let (index,_)=build_records_at(root,&path,config,state.seq,Vec::new()).await?;
-        index.commit().await.map_err(storage)?;
-        index.read().await.segments[0].lexical.seal().await?;indexes.push(index);
+        indexes.push(build_recovery_package(root,config,state.seq,&[]).await?);
     }
-    let count=indexes.len();let mut segments=Vec::new();
+    assemble_recovery_view(None,indexes).await
+}
+
+/// A disposable frozen component, never a journal authority selection.
+pub(super) async fn build_recovery_package(root:&Path,config:&RecordConfig,sequence:u64,
+    records:&[state_memory::Shared<Record>])->Result<VectorIndexArc,RecordError> {
+    let path=root.join(format!("cache-{:032x}",rand::random::<u128>()));
+    let (index,_)=build_records_at(root,&path,config,sequence,records.iter().map(|row| &**row).collect()).await?;
+    index.commit().await.map_err(storage)?;
+    index.read().await.segments[0].lexical.seal().await?;
+    Ok(index)
+}
+
+/// Assemble frozen components before making the partition visible. An already
+/// authenticated prefix retains its exact components, live masks and files.
+pub(super) async fn assemble_recovery_view(prefix:Option<VectorIndexArc>,indexes:Vec<VectorIndexArc>)
+    ->Result<(view::RetrievalView,Vec<String>,BTreeMap<String,usize>),RecordError> {
+    let index=prefix.clone().or_else(||indexes.first().cloned()).ok_or_else(||storage("missing recovery packages"))?;
+    let mut segments=if let Some(prefix)=prefix {
+        prefix.read().await.segments.clone()
+    } else {Vec::new()};
+    let prefix_count=segments.len();
+    for index in &indexes {
+        let built=index.read().await;
+        if built.segments.len()!=1 {return Err(storage("invalid recovery package topology"));}
+        segments.push(built.segments[0].clone());
+    }
+    let count=segments.len();
     let address_budget=capacity::address_slots()?;
-    let mut ordinals=Vec::new();let mut locations=BTreeMap::new();
-    for (slot,index) in indexes.iter().enumerate() {
-        let index=index.read().await;
-        let component=index.segments[0].clone();
-        {let mut shard=component.vector.write().await;
-            let active=shard.active.as_mut().ok_or_else(||storage("recovery statistics missing"))?;
-            active.retired.get_or_insert_with(Default::default);
-            for (local,key) in active.keys.iter().enumerate() {
-                let address=local.checked_mul(count).and_then(|n|n.checked_add(slot))
-                    .filter(|address|*address<address_budget)
-                    .ok_or_else(||storage("recovery address budget exceeded"))?;
-                if ordinals.len()<=address{ordinals.resize(address+1,String::new());}
-                ordinals[address]=key.clone();locations.insert(key.clone(),address);
+    let address=|local:usize,slot:usize|local.checked_mul(count).and_then(|n|n.checked_add(slot))
+        .filter(|address|*address<address_budget).ok_or_else(||storage("recovery address budget exceeded"));
+    let mut inventory_bytes=0u64;
+    let mut slots=0;
+    for (slot,component) in segments.iter().enumerate() {
+        let shard=component.vector.read().await;
+        let active=shard.active.as_ref().ok_or_else(||storage("recovery statistics missing"))?;
+        if let Some(last)=active.keys.len().checked_sub(1) {
+            slots=slots.max(address(last,slot)?+1);
+        }
+        for key in &active.keys {
+            inventory_bytes=inventory_bytes.checked_add(512+key.len() as u64*8)
+                .ok_or_else(||storage("recovery cache inventory overflow"))?;
+        }
+    }
+    inventory_bytes=inventory_bytes.checked_add(slots as u64*size_of::<String>() as u64)
+        .ok_or_else(||storage("recovery cache inventory overflow"))?;
+    let inventory=crate::storage::build_budget::reserve_memory(inventory_bytes).map_err(memory_error)?;
+    let inventory_scope=crate::resources::Scope::current().map(|scope|scope.bytes(inventory_bytes)).transpose().map_err(storage)?;
+    let mut ordinals=Vec::new();
+    ordinals.try_reserve_exact(slots).map_err(storage)?;
+    ordinals.resize(slots,String::new());
+    let mut locations=BTreeMap::new();
+    for (slot,component) in segments.iter().enumerate() {
+        let mut shard=component.vector.write().await;
+        let active=shard.active.as_mut().ok_or_else(||storage("recovery statistics missing"))?;
+        active.retired.get_or_insert_with(Default::default);
+        for (local,key) in active.keys.iter().enumerate() {
+            let address=address(local,slot)?;
+            ordinals[address]=key.clone();
+            if active.is_live(local) && locations.insert(key.clone(),address).is_some() {
+                return Err(storage("duplicate live recovery identity"));
             }
         }
-        lexical::visibility::PublishedSegment::publish(&component).await;
-        segments.push(component);
+        drop(shard);
+        // Keep the selected components' existing visibility; publish each
+        // disposable suffix component before adding the empty writer.
+        if slot>=prefix_count {lexical::visibility::PublishedSegment::publish(component).await;}
     }
-    let index=indexes[0].clone();
-    {let mut root=index.write().await;root.segments=segments;}
-    let mut view=view::RetrievalView::single(index, &ordinals);view.detached_cache=true;
+    index.write().await.segments=segments;
+    let mut view=view::RetrievalView::single(index,&ordinals);
+    view.detached_cache=true;
     view.retain_address_budget(inventory,inventory_scope);
     Ok((view,ordinals,locations))
 }
