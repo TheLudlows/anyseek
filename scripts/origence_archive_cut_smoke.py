@@ -26,16 +26,24 @@ def separate(left, right):
     return bool(a and b and a.isdisjoint(b) and left["device_id"] != right["device_id"])
 
 
+def sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_file(path):
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+
+
 def sync_tree(root):
     for directory, _, names in os.walk(root, topdown=False):
         for name in names:
-            with (Path(directory) / name).open("rb") as stream:
-                os.fsync(stream.fileno())
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            sync_file(Path(directory) / name)
+        sync_directory(directory)
 
 
 def checked_command(executable, *args, data=None, env=None, rejected=False):
@@ -163,6 +171,9 @@ def probe(args, source_root, medium, target, report):
         expected_manifest = medium / "expected-origence-b.json"
         output_json(expected_manifest, expected)
         report["expected_directory_sha256"] = expected["directory_sha256"]
+        # The B pair must already be durable before C is acknowledged.
+        sync_tree(medium)
+        sync_directory(medium.parent)
 
         report["phase"] = "acknowledge_c"
         with native(args.anyseek_binary, backend, port, secret) as (upstream, _):
@@ -183,13 +194,8 @@ def probe(args, source_root, medium, target, report):
         assert all(Path(part["path"]).resolve(strict=True).is_relative_to(medium) for part in parts), "WAL source left the backup medium"
         manifest = medium / "parts.json"
         output_json(manifest, parts)
-        sync_tree(medium)
-        # Flush the staging directory entry too; that entry lives in its parent.
-        fd = os.open(medium.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        sync_file(manifest)
+        sync_directory(medium)
 
         # Take only the disposable fixture source path offline. Restore does
         # not read from the former source path (or rename caller-owned data).
@@ -197,11 +203,9 @@ def probe(args, source_root, medium, target, report):
         source_root.rename(offline)
         assert not source_root.exists()
         report.update(source_taken_offline=True, source_offline_path=str(offline),
-                      base_seq=base_seq, restored_seq=cut, latest_acknowledged_seq=cut + 1,
+                      base_seq=base_seq, target_seq=cut, latest_acknowledged_seq=cut + 1,
                       archive_last_seq=last_archived, archive_windows=spans,
-                      anyseek_unarchived_sequences=cut + 1 - last_archived,
-                      paired_rpo_confirmed_turns=1,
-                      paired_rpo_between_receipts_ms=(witnessed_c - witnessed_b) * 1000)
+                      anyseek_unarchived_sequences=cut + 1 - last_archived)
 
         report["phase"] = "reject_invalid_archive"
         invalid = target / "invalid-parts.json"
@@ -265,7 +269,9 @@ def probe(args, source_root, medium, target, report):
                                        {"query": MARKER, "mode": "keyword", "routes": [{"route": "session"}]}), 200)
                 assert not other["items"]
                 restore_time_ms = (time.perf_counter() - restore_start) * 1000
-        report.update(status="verified", phase="complete", archived_turns=actual["archived"],
+        report.update(status="verified", phase="complete", restored_seq=cut, archived_turns=actual["archived"],
+                      paired_rpo_confirmed_turns=1,
+                      paired_rpo_between_receipts_ms=(witnessed_c - witnessed_b) * 1000,
                       directory_sha256=actual["directory_sha256"],
                       list_body_keyword_vector_and_isolation_verified=True,
                       original_turn_retained_after_source_delete_denial=True,
