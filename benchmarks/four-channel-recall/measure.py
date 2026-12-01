@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed synthetic four-channel recall controls through the native HTTP service."""
+"""Four-channel recall evaluation through the native HTTP service."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -143,7 +143,7 @@ def expand(fixture):
     return records, queries
 
 
-def validate_dataset(records, queries):
+def validate_dataset(records, queries, *, require_qrels=True):
     ids = {row["record_id"] for row in records}
     assert len(queries) == len({q["qid"] for q in queries}) and queries
     assert len(records) == len(ids)
@@ -153,8 +153,10 @@ def validate_dataset(records, queries):
     eligible = {row["record_id"] for row in records if row["document"]["scope"] == ["live"]}
     for q in queries:
         qid = q["qid"]
-        assert q["qrels"].keys() <= eligible and any(q["qrels"].values()), (qid, "qrels or scope")
-        assert all(type(grade) is int and 0 <= grade <= 3 for grade in q["qrels"].values()), (qid, "grade")
+        qrels = q.get("qrels", {})
+        assert isinstance(qrels, dict) and qrels.keys() <= eligible, (qid, "qrels or scope")
+        assert all(type(grade) is int and 0 <= grade <= 3 for grade in qrels.values()), (qid, "grade")
+        assert not require_qrels or any(qrels.values()), (qid, "positive qrel required for scoring")
         assert len(q["vector"]) == dimensions and any(q["vector"]) and all(map(math.isfinite, q["vector"])), (qid, "vector")
         assert q["time"]["from_ms"] < q["time"]["to_ms"], (qid, "time window")
     for row in records:
@@ -162,6 +164,22 @@ def validate_dataset(records, queries):
         assert row["expected"] == "Absent"
         assert vec is None or (len(vec) == dimensions and any(vec) and all(map(math.isfinite, vec)))
     return dimensions
+
+
+def review_pool(rows, queries, docs, corpus_sha256):
+    """Show document text, never retrieval scores, ranks, or route provenance."""
+    ids_by_query = {q["qid"]: set() for q in queries}
+    for row in rows:
+        ids_by_query[row["qid"]].update(row["ids"])
+    return [{
+        "qid": q["qid"],
+        "intent": q["intent"],
+        "candidates": [
+            {"record_id": rid, "body": docs[rid]["body"]}
+            for rid in sorted(ids_by_query[q["qid"]],
+                              key=lambda rid: (fingerprint([corpus_sha256, q["qid"], rid]), rid))
+        ],
+    } for q in queries]
 
 
 def request(q, mode, cutoff):
@@ -458,7 +476,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--fixture", type=Path)
-    inputs.add_argument("--dataset", type=Path, help="frozen Record rows and independently judged intents")
+    inputs.add_argument("--dataset", type=Path, help="frozen Record rows and query intents")
+    parser.add_argument("--pool-only", action="store_true",
+                        help="collect blind review candidates for --dataset without qrels or timing")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--binary-revision", help="full source commit used to build the supplied binary")
     parser.add_argument("--out", type=Path)
@@ -474,6 +494,10 @@ def main():
     parser.add_argument("--clients", type=int, default=4, help="closed-loop clients in each concurrent window")
     parser.add_argument("--validate-only", action="store_true", help="No process, network, or timing")
     a = parser.parse_args()
+    if a.pool_only:
+        if not a.dataset or a.load_rounds:
+            parser.error("--pool-only requires --dataset and does not support concurrent load")
+        a.rounds = a.warmup = 0
     source = json.loads((a.dataset or a.fixture or ROOT / "fixture.json").read_text(encoding="utf-8"))
     if a.dataset:
         records, queries = source["records"], source["queries"]
@@ -482,7 +506,7 @@ def main():
     else:
         records, queries = expand(source)
         embedding_space = "manual-operational-geometry-v1"
-    dimensions = validate_dataset(records, queries)
+    dimensions = validate_dataset(records, queries, require_qrels=not a.pool_only)
     cutoff = source["cutoff"]
     assert 5 <= cutoff <= 32
     modes = list(ROUTES)
@@ -490,13 +514,15 @@ def main():
     metadata = {
         "evaluation": source["provenance"], "fixture_sha256": fingerprint(source),
         "input_kind": "external" if a.dataset else "synthetic",
+        "pool_only": a.pool_only,
         "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "corpus_sha256": fingerprint(records), "queries_qrels_sha256": fingerprint(queries),
+        "query_inputs_sha256": fingerprint([{k: v for k, v in q.items() if k != "qrels"} for q in queries]),
         "documents": len(records), "queries": len(queries), "cutoff": cutoff, "dimensions": dimensions,
-        "positive_labels": sum(grade > 0 for q in queries for grade in q["qrels"].values()),
+        "positive_labels": sum(grade > 0 for q in queries for grade in q.get("qrels", {}).values()),
         "embedding_space_id": embedding_space,
         "request_manifest_sha256": fingerprint([request(q, mode, cutoff) for q in queries for mode in quality_modes]),
-        "quality_modes": quality_modes, "timed_modes": modes,
+        "quality_modes": quality_modes, "timed_modes": [] if a.pool_only else modes,
     }
     if a.validate_only:
         print(json.dumps(metadata, ensure_ascii=False, indent=2))
@@ -570,6 +596,22 @@ def main():
             if a.load_rounds:
                 load, load_invalid = route_load(query, queries, a.load_rounds, a.load_repeats,
                                                 a.clients, server.proc_pid, cpu, output)
+        if a.pool_only:
+            failures = sum(not row["ok"] for row in rows)
+            if failures:
+                print(f"{failures}/{len(rows)} pool requests failed; no review packet written",
+                      file=sys.stderr)
+                raise SystemExit(1)
+            packet = review_pool(rows, queries, docs, metadata["corpus_sha256"])
+            write_json(out / "review-pool.json", {
+                "corpus_sha256": metadata["corpus_sha256"],
+                "query_inputs_sha256": metadata["query_inputs_sha256"],
+                "request_manifest_sha256": metadata["request_manifest_sha256"],
+                "queries": packet,
+            })
+            print(f"{len(rows)} successful pool requests; cut {cut}; "
+                  f"{sum(len(q['candidates']) for q in packet)} review candidates")
+            return
         quality, latencies, deltas = summarize(rows, queries, cutoff)
         qrels = {q["qid"]: q["qrels"] for q in queries}
         positive_evidence = Counter(
