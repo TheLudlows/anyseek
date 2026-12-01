@@ -654,16 +654,22 @@ impl Reference {
         // captured is set only after full load/manifest validation and cannot
         // mutate. Reauthenticated inventory binds the exact originally validated
         // manifest/base/deltas, not a sequence-keyed mutable cache.
-        let (_path,manifest,_pool,_metadata)=self.authenticated_manifest(root,config.max_journal_bytes)?;
-        if manifest.seq!=captured.seq || checkpoint_codec::json_digest(manifest.state.config())?!=checkpoint_codec::json_digest(config)? {
-            return Err(storage("selected recovery proof identity mismatch"));
+        {
+            let _phase = maintenance::Phase::new("source_manifest_authentication", live.seq);
+            let (_path, manifest, _pool, _metadata) = self.authenticated_manifest(root, config.max_journal_bytes)?;
+            if manifest.seq != captured.seq || checkpoint_codec::json_digest(manifest.state.config())? != checkpoint_codec::json_digest(config)? {
+                return Err(storage("selected recovery proof identity mismatch"));
+            }
         }
         for package in self.segments.iter().chain(pending) {package.verify(root,closure_limit(config.max_journal_bytes)?)?;}
         let live_bytes = checkpoint_codec::length(config, live)?;
         checkpoint_codec::validate_referenced_size(live_bytes, checkpoint_codec::storage_bound(live, live_bytes)?, 0, config.max_journal_bytes)
             .map_err(|_| storage("live State proof exceeds authority budget"))?;
         let share_creates = index_manifest::pure_creates(live) && index_manifest::pure_creates(captured);
-        let mut replayed=captured.try_clone()?;
+        let mut replayed = {
+            let _phase = maintenance::Phase::new("source_replay_clone", live.seq);
+            captured.try_clone()?
+        };
         let expected=checkpoint_codec::json_digest(self)?;
         let mut first=true;
         #[derive(Debug)]
