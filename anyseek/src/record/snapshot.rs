@@ -50,8 +50,9 @@ pub(super) async fn create(
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "snapshot target exists").into(),
         ));
     }
-    checkpoint_codec::validate_size(
-        checkpoint_codec::length(&config, &state)?,
+    let expanded = checkpoint_codec::length(&config, &state)?;
+    checkpoint_codec::validate_referenced_size(
+        expanded, checkpoint_codec::storage_bound(&state, expanded)?,
         mutation::reserve_bytes(&state),
         config.max_journal_bytes,
     )

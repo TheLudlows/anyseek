@@ -112,8 +112,9 @@ impl Inner {
         candidate.history.floor = floor;
         candidate.time_watermark_ms = at;
         let snapshot_bytes = checkpoint_codec::length(&self.config, &candidate)?;
-        if checkpoint_codec::validate_size(
-            snapshot_bytes, mutation::reserve_bytes(&self.state),
+        let stored = if self.supports_queryable_tail() { checkpoint_codec::storage_bound(&candidate, snapshot_bytes)? } else { None };
+        if checkpoint_codec::validate_referenced_size(
+            snapshot_bytes, stored, mutation::reserve_bytes(&self.state),
             self.config.max_journal_bytes,
         )
         .is_err()

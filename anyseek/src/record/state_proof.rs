@@ -9,7 +9,7 @@ impl Serialize for Metadata<'_> {
     fn serialize<S:serde::Serializer>(&self,serializer:S)->Result<S::Ok,S::Error> {
         // Exhaustive destructuring makes adding any State field a compile-time
         // obligation here. Exactly the three serde-skipped fields are excluded.
-        let State {residency:_,lineage,history,
+        let State {checkpoint_base_bytes:_,residency:_,lineage,history,
             independent_snapshot,seq,epoch_watermark,time_watermark_ms,retired_operation_prefix,groups,expirations,
                         records:_,operations:_,
             operation_lookup:_,operation_epochs:_,lookup_bytes:_}=self.0;

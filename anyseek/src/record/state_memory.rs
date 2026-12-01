@@ -158,6 +158,7 @@ impl State {
             lease: reserve_memory(bytes).map_err(memory_error)?,
         }));
         Ok(Self {
+            checkpoint_base_bytes: self.checkpoint_base_bytes,
             lineage: self.lineage.clone(),
             history: self.history.clone(),
             groups: self.groups.clone(),

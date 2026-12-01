@@ -46,7 +46,7 @@ impl Image {
         if encoded.digest() != self.digest {
             return Err(storage("incremental state digest mismatch"));
         }
-        if encoded.length() as u64 > authority.min(self.config().max_journal_bytes) {
+        if encoded.length() as u64 > self.base.logical_limit(authority) {
             return Err(storage("incremental state byte budget exceeded"));
         }
         validate_restored_state(self.config(), state)?;
@@ -85,7 +85,7 @@ impl Image {
             Self::apply_block(&block.delta, &directory(&block.owner)?, pool, authority, self.config(), &mut state)?;
         }
         if state.records.has_sealed_base() {
-            if state_proof::length(&state)? as u64 > authority.min(self.config().max_journal_bytes) {
+            if state_proof::length(&state)? as u64 > self.base.logical_limit(authority) {
                 return Err(storage("incremental state byte budget exceeded"));
             }
             validate_restored_state(self.config(), &state)?;

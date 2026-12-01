@@ -95,6 +95,24 @@ type Frozen = segment::Package;
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {format:u32,seq:u64,state:anchor_image::Image,payloads:Closure}
+fn payload_extent(payloads: &Closure) -> Result<u64, RecordError> {
+    payloads.objects.values().try_fold(0u64, |sum, payload| {
+        sum.checked_add(payload.bytes).ok_or_else(|| storage("checkpoint payload extent overflow"))
+    })
+}
+fn checkpoint_extent(files: &Inventory, manifest: &Manifest) -> Result<usize, RecordError> {
+    let bytes = files.iter().filter(|file| file.path != "statistics").try_fold(payload_extent(&manifest.payloads)?, |sum, file| {
+        sum.checked_add(file.bytes).ok_or_else(|| storage("checkpoint State extent overflow"))
+    })?;
+    usize::try_from(bytes).map_err(storage)
+}
+fn validate_referenced_extent(files: &Inventory, manifest: &Manifest, limit: u64) -> Result<usize, RecordError> {
+    let bytes = checkpoint_extent(files, manifest)?;
+    if manifest.state.base.uses_stored_limit() && (!manifest.state.deltas.is_empty() || bytes as u64 > limit) {
+        return Err(storage("complete referenced checkpoint byte budget exceeded"));
+    }
+    Ok(bytes)
+}
 /// Raw bytes and decoded metadata have separate owners. Both reservations
 /// precede their allocations; the decoded owner survives every use of Image.
 fn read_manifest(path:&Path,limit:u64)->Result<(Manifest,crate::storage::build_budget::MemoryLease),RecordError> {
@@ -179,6 +197,12 @@ impl PressureReuse {
         eligible.sort_unstable_by(|a,b|b.active.keys.len().cmp(&a.active.keys.len())
             .then(a.package.id.cmp(&b.package.id)));
         let target=capacity::package_target(rows);
+        // A residency checkpoint selects State. The independent compactor
+        // can free future slots from the certified immutable segments, so
+        // there is no need to rebuild old rows just to leave two idle slots.
+        let frozen_limit = if inner.maintenance_requested == Some(maintenance::STATE_RESIDENCY_CAUSE) {
+            target
+        } else { target.saturating_sub(2) };
         let address_budget=capacity::address_slots()?;
         let mut covered=0usize;
         let mut keep=0usize;
@@ -191,7 +215,7 @@ impl PressureReuse {
             // Bound the interleaved array at the allowed live width, which
             // includes the writable component and both newly freed slots.
             let max_rows=largest.max(remaining.min(capacity::PACKAGE_RECORDS));
-            if frozen<=target.saturating_sub(2)
+            if frozen<=frozen_limit
                 && max_rows.checked_mul(target+1).is_some_and(|n|n<=address_budget) {
                 keep=i+1;
             }
@@ -456,7 +480,7 @@ impl Reference {
         let mut image_lease=None;
         let mut base_reason=if compact {"forced_full_base"} else if pool_compaction {"payload_pool_bound"}
             else {"missing_predecessor_or_journal"};
-        if !compact && !pool_compaction {
+        if !compact && !pool_compaction && encoded.length() as u64 <= config.max_journal_bytes {
             if let Some(previous)=previous.filter(|_|journal.is_some() || captured.is_some()) {
                 base_reason="missing_captured_proof";
                 if previous.captured.get().is_some() {
@@ -530,6 +554,13 @@ impl Reference {
             return Err(storage("complete anchor manifest byte budget exceeded"));
         }
         write_json(&prepared.join("manifest"),&manifest)?;
+        if manifest.state.deltas.is_empty() {
+            let files = files(&prepared, closure_limit(config.max_journal_bytes)?)?;
+            let physical = validate_referenced_extent(&files, &manifest, config.max_journal_bytes)?;
+            let payloads = payload_extent(&manifest.payloads)?;
+            log::info!("record_maintenance event=checkpoint_extent seq={} expanded_bytes={} payload_bytes={payloads} state_metadata_bytes={} stored_bytes={physical} limit={} referenced={}",
+                state.seq, encoded.length(), physical as u64 - payloads, config.max_journal_bytes, manifest.state.base.uses_stored_limit());
+        }
         drop(manifest);
         drop(image_lease);
         Ok::<_,RecordError>(Ok((state_blocks,previous_capture,metadata_lease)))
@@ -704,6 +735,7 @@ impl Reference {
         manifest.state.entity = adjacency;
         validate_config(manifest.state.config())?;
         let mut limits=budget(manifest.state.config())?;limits.bytes=limits.bytes.min(authority_budget);
+        validate_referenced_extent(&self.files, &manifest, limits.bytes)?;
         // PoolReader retains a separate copy of the closure while Manifest is
         // still used. Admit that copy before clone, not under the State lease.
         manifest_lease.grow(metadata_charge(checkpoint_codec::json_length(&manifest.payloads)?)?).map_err(memory_error)?;
@@ -786,7 +818,7 @@ impl Reference {
         let config=manifest.state.config().clone();
         let state=if local {
             let pool = Arc::new(state_values::OperationPool::new(pool)?);
-            manifest.state.read_local(&pool,authority_budget,|id|directory(root,id))?
+            self.read_rooted_state(root, &manifest, &pool, authority_budget)?
         } else {
             manifest.state.read(&pool,authority_budget,|id|directory(root,id))?
         };
@@ -794,6 +826,15 @@ impl Reference {
         let view=self.load_components(root,&path,authority_budget,&config,&state,manifest.payloads).await?;
         if self.captured.get().is_none() { let _=self.captured.set(state.try_clone()?); }
         Ok(Loaded{config,state,index:view.index,ordinals:view.ordinals,locations:view.locations,payloads:view.payloads})
+    }
+    fn read_rooted_state(&self, root: &Path, manifest: &Manifest, pool: &Arc<state_values::OperationPool>, authority: u64) -> Result<State, RecordError> {
+        let mut state = manifest.state.read_local(pool, authority, |id| directory(root,id))?;
+        let limit = authority.min(manifest.state.config().max_journal_bytes);
+        if manifest.state.base.is_disk_base() && manifest.state.deltas.is_empty() {
+            let bytes = validate_referenced_extent(&self.files, manifest, limit)?;
+            if bytes as u64 <= limit { state.checkpoint_base_bytes = Some(bytes); }
+        }
+        Ok(state)
     }
     // Authenticate the sealed package against the owned captured cut. Its State
     // stays alive throughout verification and becomes the candidate; do not
@@ -839,7 +880,7 @@ impl Reference {
         manifest.state.validate_encoded(encoded,config.max_journal_bytes)?;
         let rebased = if local {
             let pool = Arc::new(state_values::OperationPool::new(pool)?);
-            let rooted = manifest.state.read_local(&pool, config.max_journal_bytes, |id| directory(root, id))?;
+            let rooted = self.read_rooted_state(root, &manifest, &pool, config.max_journal_bytes)?;
             if rooted.seq != state.seq || rooted.lineage != state.lineage
                 || state_proof::length(&rooted)? != encoded.length() {
                 return Err(storage("prepared local root differs from certified cut"));

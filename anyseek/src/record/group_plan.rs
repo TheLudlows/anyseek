@@ -151,7 +151,7 @@ pub(super) fn prepare(state:&State, config:&RecordConfig, request:GroupReplace,
         let previous=state.records.load(&id)?;
         let previous=previous.as_deref();
         let write=RecordWrite{operation_id:request.operation_id.clone(),record_id:id,expected:ExpectedVersion::Any,document,vector_patch:None,temporal};
-        let input=mutation::Input{previous,operation:None,seq:state.seq,epoch_watermark:epoch,time_watermark_ms:state.time_watermark_ms,
+        let input=mutation::Input{checkpoint_storage:None,previous,operation:None,seq:state.seq,epoch_watermark:epoch,time_watermark_ms:state.time_watermark_ms,
             record_count:state.records.len(),operation_count:state.operations.len(),ttl_count:ttl};
         let _request_plan=mutation::reserve_request(&write)?;
         let mutation::PlannedRecord { record, .. } = mutation::prepare_record(&input,config,write,epoch,now)?;

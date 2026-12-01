@@ -640,6 +640,75 @@ mod tests {
         reopened.finish_service_shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn referenced_checkpoint_crosses_expanded_limit_and_authenticates_payloads() {
+        use crate::record::tests::wait_maintenance_idle;
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("records");
+        let mut settings = config();
+        settings.max_records = 100;
+        settings.max_operations = 120;
+        settings.max_record_bytes = 8192;
+        settings.max_journal_bytes = 512 * 1024;
+        let partition = RecordPartition::create(&root, settings.clone()).await.unwrap();
+        let create = |ordinal: usize| {
+            let key = format!("row-{ordinal:03}");
+            write(&key, &key, &format!("alpha {key} {}", "padding ".repeat(450)), ExpectedVersion::Absent)
+        };
+        for i in 0..64 { partition.write(create(i)).await.unwrap(); }
+        partition.compact_journal().await.unwrap();
+        for i in 64..72 { partition.write(create(i)).await.unwrap(); }
+        let latest = partition.operation(&create(71).operation_id).await.unwrap().unwrap();
+        {
+            let inner = partition.inner.lock().await;
+            assert!(inner.snapshot_bytes as u64 > settings.max_journal_bytes);
+            assert!(checkpoint_codec::storage_bound(&inner.state, inner.snapshot_bytes).unwrap().unwrap() as u64 <= settings.max_journal_bytes);
+        }
+        partition.compact_journal().await.unwrap();
+        let tombstone = write("delete-extra", "extra", "", ExpectedVersion::Match(1));
+        let mut tombstone = tombstone;
+        tombstone.document = None;
+        partition.write(write("create-extra", "extra", "alpha", ExpectedVersion::Absent)).await.unwrap();
+        let deleted = partition.write(tombstone.clone()).await.unwrap();
+        let group = GroupReplace {
+            operation_id: OperationId::new("group".into()), group_id: "g".into(), expected_group_version: 0,
+            records: vec![group_plan::GroupRecord { record_id: "member".into(),
+                document: write("unused", "member", "alpha", ExpectedVersion::Absent).document.unwrap(), temporal: None }],
+        };
+        let grouped = partition.replace_group(group.clone()).await.unwrap();
+        partition.compact_journal().await.unwrap();
+        let payload_path = {
+            let inner = partition.inner.lock().await;
+            let anchor = inner.anchor.as_ref().unwrap();
+            let manifest = root.join(format!("anchor-{}", anchor.identity())).join("manifest");
+            let wire: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+            assert_eq!(wire["state"]["base"]["format"], 13);
+            let id = inner.payloads.objects.keys().next().unwrap();
+            root.join(format!("payload-{id}"))
+        };
+        wait_maintenance_idle(&partition).await;
+        partition.finish_service_shutdown().await.unwrap();
+        drop(partition);
+        let reopened = RecordPartition::open(&root, settings.max_journal_bytes).await.unwrap();
+        assert_eq!(reopened.write(create(71)).await.unwrap(), latest);
+        assert_eq!(reopened.write(tombstone).await.unwrap(), deleted);
+        assert!(reopened.get("extra").await.unwrap().is_none());
+        assert_eq!(reopened.replace_group(group).await.unwrap(), grouped);
+        assert_eq!(reopened.get("row-071").await.unwrap().unwrap().document, create(71).document);
+        wait_maintenance_idle(&reopened).await;
+        reopened.finish_service_shutdown().await.unwrap();
+        drop(reopened);
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(payload_path).unwrap();
+        let mut byte = [0];
+        file.seek(SeekFrom::Start(16)).unwrap();
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(16)).unwrap();
+        file.write_all(&[byte[0] ^ 1]).unwrap();
+        file.sync_all().unwrap();
+        assert!(RecordPartition::open(&root, settings.max_journal_bytes).await.is_err());
+    }
+
     #[cfg(all(unix, feature = "fault-injection"))]
     #[tokio::test]
     async fn hard_kill_before_and_after_manifest_authority_unchanged() {

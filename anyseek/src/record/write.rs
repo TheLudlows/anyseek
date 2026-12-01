@@ -412,6 +412,9 @@ impl RecordPartition {
         let root = inner.journal.root().to_path_buf();
         let base_seq = inner.state.seq;
         let mut candidate = PlanningView::new(&inner.state)?;
+        if inner.supports_queryable_tail() {
+            candidate.checkpoint_storage = checkpoint_codec::storage_bound(&inner.state, inner.snapshot_bytes)?;
+        }
         let mut snapshot = inner.snapshot_bytes;
         let mut plans = Vec::new();
         let mut publication = Vec::new();

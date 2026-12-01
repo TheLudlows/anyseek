@@ -283,3 +283,46 @@ pub(super) fn validate_size(bytes: usize, reserve: usize, budget: u64) -> std::i
     PartitionJournal::validate_checkpoint_budget(total, budget)?;
     PartitionJournal::validate_initial(reserve, budget)
 }
+
+/// Bound the metadata/keys, payload entry and framing of a new body even if it
+/// shares no bytes with the selected pool. Only the proven immutable base is
+/// counted at its physical size. The final candidate checks its actual extent.
+pub(super) fn record_storage_bound(bytes: usize, row: &Record) -> Result<usize, RecordError> {
+    bytes.checked_add(row.record_id.len().saturating_mul(2)).and_then(|n| n.checked_add(768))
+        .ok_or_else(|| storage("checkpoint row storage overflow"))
+}
+
+pub(super) fn operation_storage_bound(bytes: usize, request: &RecordWrite) -> Result<usize, RecordError> {
+    // Each referenced body adds bounded JSON reference and pool directory
+    // metadata, and each operation has one length-framed metadata entry.
+    let bodies = usize::from(request.document.is_some()) + usize::from(request.vector_patch.is_some());
+    bytes.checked_add(64 + bodies * 384).ok_or_else(|| storage("checkpoint operation storage overflow"))
+}
+
+pub(super) fn storage_bound(state: &State, expanded_checkpoint: usize) -> Result<Option<usize>, RecordError> {
+    let Some(base) = state.checkpoint_base_bytes else { return Ok(None); };
+    // Preserve allowance for current non-body metadata, including group
+    // ownership, expirations and snapshot headers. This may include metadata
+    // already selected by the base, so it is an upper bound.
+    let metadata = expanded_checkpoint.checked_sub(state.value_bytes()?)
+        .ok_or_else(|| storage("checkpoint metadata size underflow"))?;
+    base.checked_add(state.records.recent_checkpoint_bytes)
+        .and_then(|n| n.checked_add(state.operations.recent_checkpoint_bytes))
+        .and_then(|n| n.checked_add(metadata))
+        .and_then(|n| n.checked_add(128 * 1024))
+        .map(Some).ok_or_else(|| storage("checkpoint storage bound overflow"))
+}
+
+pub(super) fn validate_referenced_size(expanded: usize, stored: Option<usize>, reserve: usize, budget: u64) -> std::io::Result<()> {
+    let legacy = validate_size(expanded, reserve, budget);
+    if legacy.is_ok() { return legacy; }
+    let Some(stored) = stored else { return legacy; };
+    if expanded as u64 > expanded_limit(budget) { return legacy; }
+    validate_size(stored, reserve, budget)
+}
+
+/// Separate bound on streamed verification work. Individual frames, payloads
+/// and every resident allocation retain their own pre-existing limits.
+pub(super) fn expanded_limit(budget: u64) -> u64 {
+    budget.saturating_mul(2).saturating_add(65536)
+}

@@ -62,6 +62,12 @@ impl std::fmt::Debug for SealedOperation {
 }
 
 impl StoredOperation {
+    fn recent_checkpoint_bytes(&self) -> Result<usize, RecordError> {
+        match self {
+            Self::Recent(op) => checkpoint_codec::operation_storage_bound(op.wire_bytes(), &op.request),
+            Self::Sealed(_) => Ok(0),
+        }
+    }
     fn metadata(&self) -> &Applied {
         match self {
             Self::Recent(op) => op,
@@ -120,6 +126,7 @@ impl StoredOperation {
 pub(super) struct Operations {
     values: Vec<StoredOperation>,
     bytes: usize,
+    pub(super) recent_checkpoint_bytes: usize,
 }
 
 impl Operations {
@@ -225,17 +232,21 @@ impl Operations {
             .bytes
             .checked_add(value.bytes())
             .ok_or_else(|| storage("history size overflow"))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes.checked_add(value.recent_checkpoint_bytes()?)
+            .ok_or_else(|| storage("recent operation storage overflow"))?;
         self.values.push(value);
         self.bytes = bytes;
         Ok(())
     }
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Applied) -> bool) {
         let bytes = &mut self.bytes;
+        let recent = &mut self.recent_checkpoint_bytes;
         self.values.retain(|value| {
             if keep(value.metadata()) {
                 true
             } else {
                 *bytes -= value.bytes();
+                *recent -= value.recent_checkpoint_bytes().expect("previously admitted operation expense");
                 false
             }
         });
@@ -255,6 +266,8 @@ impl Operations {
             .checked_sub(self.values[index].bytes())
             .and_then(|n| n.checked_add(next.bytes()))
             .ok_or_else(|| storage("history replacement overflow"))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes - self.values[index].recent_checkpoint_bytes()?
+            + next.recent_checkpoint_bytes()?;
         self.values[index] = next;
         Ok(())
     }
@@ -370,6 +383,7 @@ pub(super) struct Records {
     base: Option<Arc<state_rows::Base>>,
     values: Arc<RwLock<RecentRows>>,
     bytes: usize,
+    pub(super) recent_checkpoint_bytes: usize,
     keys_bytes: usize,
     sealed_keys_bytes: usize,
     count: usize,
@@ -513,6 +527,7 @@ impl Records {
             base: self.base.clone(),
             values: Arc::new(RwLock::new(self.recent_rows()?.clone())),
             bytes: self.bytes,
+            recent_checkpoint_bytes: self.recent_checkpoint_bytes,
             keys_bytes: self.keys_bytes,
             sealed_keys_bytes: self.sealed_keys_bytes,
             count: self.count,
@@ -830,6 +845,10 @@ impl Records {
         }
         let mut recent = self.values.write().map_err(|_| RecordError::RecoveryRequired)?;
         let previous = recent.get(id.as_str()).cloned();
+        let old_charge = previous.as_ref().map_or(Ok(0), |row| checkpoint_codec::record_storage_bound(row.wire_bytes(), row))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes.checked_sub(old_charge)
+            .and_then(|bytes| bytes.checked_add(checkpoint_codec::record_storage_bound(value.wire_bytes(), &value).ok()?))
+            .ok_or_else(|| storage("recent record storage overflow"))?;
         recent.insert_mut(id, value);
         self.bytes = bytes;
         if let Some(prepared) = prepared_ttl {

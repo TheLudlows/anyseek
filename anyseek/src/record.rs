@@ -287,6 +287,8 @@ struct Applied {
 #[serde(deny_unknown_fields)]
 struct State {
     #[serde(skip)]
+    checkpoint_base_bytes: Option<usize>,
+    #[serde(skip)]
     residency: Option<Arc<state_memory::Charge>>,
     lineage: String,
     history: history::HistoryState,

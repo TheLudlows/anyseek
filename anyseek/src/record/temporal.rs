@@ -310,7 +310,10 @@ impl Inner {
         let prepared = PreparedExpiration::prepare(&self.state, &event, self.snapshot_bytes)?;
         let snapshot_bytes = prepared.snapshot_bytes;
         let reserve = prepared.reserve_bytes;
-        checkpoint_codec::validate_size(snapshot_bytes, reserve, self.config.max_journal_bytes)
+        let stored = if self.supports_queryable_tail() {
+            checkpoint_codec::storage_bound(&self.state, self.snapshot_bytes)?.map(|base| base.saturating_add(8192 * event.targets.len()))
+        } else { None };
+        checkpoint_codec::validate_referenced_size(snapshot_bytes, stored, reserve, self.config.max_journal_bytes)
             .map_err(storage)?;
         let bytes = encode_entry(&Entry::Expired(event.clone()))?;
         self.ensure_journal_room(bytes.len(),reserve).await?;
