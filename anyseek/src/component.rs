@@ -442,6 +442,9 @@ impl VectorSegment {
             }
         }
         if ordinals.iter().flatten().any(|n| *n == u16::MAX) { return Err(storage("native merge omitted a source row")); }
+        if self.facets_size_sum != 0 {
+            self.facets_file.set_len(metadata_length(rows.len(), self.facets_size_sum)? as u64).map_err(read_error)?;
+        }
         self.copy_frozen_vectors(sources, &ordinals)?;
         self.string_set_to_single_term_id();
         self.active = Some(active);

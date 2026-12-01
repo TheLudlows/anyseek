@@ -29,7 +29,7 @@ struct FrozenPlan {
 
 impl FrozenPlan {
     async fn build(self, root: &Path, config: &RecordConfig, limit: u64)
-        -> Result<(view::MergeSources, VectorIndexArc), RecordError> {
+        -> Result<(view::MergeSources, VectorIndexArc, segment::Package), RecordError> {
         let sources = {
             let _phase = maintenance::Phase::new("native_merge_capture_unlocked", self.sequence);
             view::RetrievalView::capture_frozen_merge(&self.components, MAX_ROWS).await?.ok_or(RecordError::Busy)?
@@ -72,7 +72,8 @@ impl FrozenPlan {
             return Err(RecordError::Busy);
         }
         let _scratch = build_budget::admit_retained_memory(estimate)?;
-        let path = root.join(format!("cache-{:032x}", rand::random::<u128>()));
+        let id = format!("{:032x}", rand::random::<u128>());
+        let path = root.join(format!("segment-{id}"));
         let (index, vector) = crate::component::create_index_components(&path, config.index.clone(), &retrieval_schema(config)).await?;
         let (lexical, rows) = {
             let _phase = maintenance::Phase::new("native_merge_postings_unlocked", self.sequence);
@@ -80,7 +81,7 @@ impl FrozenPlan {
                 &[left.lexical.clone(), right.lexical.clone()], build_limit).await?
         };
         if rows.len() != sources.keys.len() { return Err(RecordError::Busy); }
-        {
+        let package = {
             let _phase = maintenance::Phase::new("native_merge_columns_unlocked", self.sequence);
             let mut target = vector.write().await;
             let left = left.vector.read().await;
@@ -89,13 +90,11 @@ impl FrozenPlan {
             io.run_blocking(|| {
                 target.copy_frozen_rows([&left, &right], &rows)?;
                 lexical.validate_merge_statistics(target.active.as_ref().ok_or_else(|| storage("copied native merge statistics missing"))?)?;
-                segment::sync_tree(&path)
-            })?;
-        }
+                segment::Package::seal(root, &path, id, limit)
+            })?
+        };
         log::info!("record_index_view event=native_merge_built seq={} input_rows={} input_bytes={input_bytes} admitted_bytes={estimate}", self.sequence, rows.len());
-        // This package can be selected by a disposable view, but it never
-        // becomes a package of a recovery checkpoint written by this version.
-        Ok((sources, crate::component::attach_lexical(index, vector, lexical).await))
+        Ok((sources, crate::component::attach_lexical(index, vector, lexical).await, package))
     }
 }
 
@@ -368,8 +367,8 @@ impl RecordPartition {
                 };
                 let native = plan.is_some();
                 let (sources, candidate, mut package, _resources) = if let Some(plan) = plan {
-                    let (sources, candidate) = plan.build(&root, &config, limit).await?;
-                    (sources, candidate, None, None)
+                    let (sources, candidate, package) = plan.build(&root, &config, limit).await?;
+                    (sources, candidate, Some(package), None)
                 } else {
                     let (sources, snapshot, retain_package, resources) = legacy.ok_or(RecordError::Busy)?;
                     let selected = authority.into_iter().filter(|package| sources.segments.iter().any(|segment| {

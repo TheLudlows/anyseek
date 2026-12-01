@@ -58,7 +58,7 @@ impl Runtime {
                 }
             }
             if source_rows.is_empty() { return Err(RecordError::Busy); }
-            let manifest = Manifest {
+            let mut manifest = Manifest {
                 format: FORMAT,
                 engine: ENGINE.into(),
                 cut: sources.iter().map(|(_, snapshot)| snapshot.cut).max_by_key(|cut| cut.sequence)
@@ -75,7 +75,22 @@ impl Runtime {
             let output = tantivy::indexer::merge_filtered_segments(
                 &segments, sources[0].0.settings().clone(), filters, directory.clone(),
             ).map_err(storage)?;
+            // Verify Tantivy preserved the physical source order, then replace
+            // just the two kinds of numeric fast field. The durable runtime
+            // keeps the legacy dense identity column and on-disk manifest.
+            let reader: IndexReader = output.reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(storage)?;
+            let stacked = capture(reader.searcher(), &manifest, None)?;
+            for (row, &(source, ordinal)) in source_rows.iter().enumerate() {
+                if stacked.lengths_for(row) != sources[source].1.lengths_for(ordinal) {
+                    return Err(storage("native merge changed source field lengths"));
+                }
+            }
+            let lengths = stacked.lengths.clone();
+            drop(stacked);
+            drop(reader);
+            write_dense_ordinals(&output, &lengths, &manifest.fields)?;
             drop(output);
+            manifest.source_ordinals = None;
             let bytes = serde_json::to_vec(&(
                 manifest, (&config.index, &config.schema, crate::tokenizer::standard::identity(config.index.tokenizer)),
             )).map_err(storage)?;
@@ -96,4 +111,29 @@ impl Runtime {
             Ok((merged, source_rows))
         })
     }
+}
+
+fn write_dense_ordinals(index: &NativeIndex, row_lengths: &[Vec<u64>], fields: &[String]) -> Result<(), RecordError> {
+    let schema = index.schema();
+    let identity = schema.get_field("identity").map_err(storage)?;
+    let lengths = (0..fields.len()).map(|i| schema.get_field(&format!("length_{i}")).map_err(storage))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut writer = tantivy::fastfield::FastFieldsWriter::from_schema_and_tokenizer_manager(
+        &schema, index.tokenizers().clone(),
+    ).map_err(storage)?;
+    for (row, values) in row_lengths.iter().enumerate() {
+        let mut document = TantivyDocument::default();
+        document.add_u64(identity, row as u64);
+        for (&field, &value) in lengths.iter().zip(values) {
+            document.add_u64(field, value);
+        }
+        writer.add_document(&document).map_err(storage)?;
+    }
+    let [segment]: [tantivy::Segment; 1] = index.searchable_segments().map_err(storage)?.try_into()
+        .map_err(|_| storage("native merge must emit exactly one segment"))?;
+    let component = tantivy::index::SegmentComponent::FastFields;
+    index.directory().delete(&segment.relative_path(component.clone())).map_err(storage)?;
+    let mut file = segment.open_write(component).map_err(storage)?;
+    writer.serialize(&mut file, None).map_err(storage)?;
+    tantivy::directory::TerminatingWrite::terminate(file).map_err(storage)
 }
