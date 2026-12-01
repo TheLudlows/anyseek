@@ -1,5 +1,6 @@
 //! A group has exactly one durable decision and one publication generation.
 use super::*;
+use super::write::{TailBudget, requires_recovery};
 use futures::FutureExt;
 impl RecordPartition {
     /// Return the retained group version, including an empty group's version.
@@ -8,7 +9,8 @@ impl RecordPartition {
         if !inner.healthy{return Err(RecordError::RecoveryRequired);}
         Ok(inner.state.groups.as_ref().and_then(|g|g.heads.get(group_id)).map(|h|h.version))
     }
-    /// Atomically replace one bounded group. Cancellation never cancels accepted work.
+    /// Atomically replace one bounded group and confirm it when searchable.
+    /// Cancellation never cancels accepted work.
     pub async fn replace_group(&self,request:GroupReplace)->Result<GroupReceipt,RecordError>{
         let bytes=checkpoint_codec::json_length(&request)?;
         if bytes>4*1024*1024 {return Err(RecordError::Rejected("group request byte budget exceeded".into()));}
@@ -20,9 +22,8 @@ impl RecordPartition {
             let _writer=p.writer.lock().await;
             let result=std::panic::AssertUnwindSafe(p.replace_group_owned(request)).catch_unwind().await
                 .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group writer unwound".into())));
-            if matches!(&result,Err(RecordError::OutcomeUnknown(_)|RecordError::DurablePending(_)|RecordError::RecoveryRequired)) {
-                let mut inner=p.inner.lock().await;inner.healthy=false;inner.index.abort_batch();
-                if let Ok(mut output)=inner.output.write(){output.fenced=true;}
+            if result.as_ref().err().is_some_and(requires_recovery) {
+                p.inner.lock().await.fence_failed_write();
             }
             drop(_writer);p.kick_maintenance().await;
             result
@@ -37,11 +38,15 @@ impl RecordPartition {
             .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group publication unwound".into())));
         if guard.is_none() {guard=Some(self.inner.lock().await);}
         let inner=guard.as_mut().unwrap();
-        if matches!(&result,Err(RecordError::OutcomeUnknown(_)|RecordError::DurablePending(_)|RecordError::RecoveryRequired)) {
-            inner.healthy=false;inner.index.abort_batch();
-            if let Ok(mut output)=inner.output.write(){output.fenced=true;}
-        } else if inner.healthy {
-            inner.publish_point_view(None)?;
+        if result.as_ref().err().is_some_and(requires_recovery) {
+            inner.fence_failed_write();
+        } else {
+            if result.is_err() {
+                inner.index.abort_batch();
+            }
+            if inner.healthy {
+                inner.publish_point_view(None)?;
+            }
         }
         drop(completion);
         result
@@ -64,16 +69,25 @@ impl RecordPartition {
         checkpoint_codec::validate_size(prepared.snapshot_bytes, prepared.reserve_bytes, inner.config.max_journal_bytes)
             .map_err(|_| RecordError::Rejected("group checkpoint budget exceeded".into()))?;
         inner.ensure_journal_room(payload.len(), prepared.reserve_bytes).await?;
-        inner.index.attach_cursors(self.indexes.clone());inner.index.drain_indexes().await?;
         let (growth, updates) = group_index_growth(&prepared, &inner.config)?;
-        if !inner.index.can_admit(growth,updates).await {inner.maintain_index_tail().await?;}
-        if !inner.index.can_admit(growth,updates).await{return Err(RecordError::Busy);}
-        let mut credits=Vec::new();
-        for r in &prepared.records {
-            let credit=if let Some(document)=&r.document {
-                Some((lexical::memory::Admission::Visible(inner.index.reserve_visible(document,&inner.config,&r.record_id,inner.journal.owner_guard()).await?),inner.index.reserve_component(r,&inner.config).await?))
-            }else{None};credits.push(credit);
+        let record_bytes = prepared.records.iter().filter(|row| row.document.is_some())
+            .try_fold(0usize, |bytes, row| bytes.checked_add(row.wire_bytes()).ok_or(RecordError::Busy))?;
+        // A valid group can exceed the queryable tail on its own. Publish
+        // those groups through the indexes without splitting their decision.
+        let use_tail = inner.supports_queryable_tail() && TailBudget::default().fits(record_bytes, updates);
+        if !use_tail {
+            inner.index.drain_indexes().await?;
         }
+        inner.index.begin_batch(self.indexes.clone(), Arc::downgrade(&self.inner)).await?;
+        let mut tail = if use_tail { Some(inner.tail_budget().await?) } else { None };
+        inner.admit_write_tail(&self.indexes, &mut tail, (growth, updates), (record_bytes, updates), true).await?;
+        let mut credits = Vec::with_capacity(prepared.records.len());
+        for record in &prepared.records {
+            // Admit the entire group together. Large groups use native credits
+            // for every member so the visible workspace cannot fill partway.
+            credits.push(inner.reserve_write_index(record, growth).await?);
+        }
+        inner.index.admit_batch_publication().await?;
         // Recheck deadlines after every fallible/awaiting admission, before authority.
         inner.observe_time()?;
         if prepared.records.iter().any(|r|r.document.is_some()&&r.temporal.expire_at_ms.is_some_and(|t|t<=inner.evaluation_time_ms)) {return Err(RecordError::Rejected("group deadline elapsed before commit".into()));}
@@ -115,21 +129,18 @@ impl RecordPartition {
         #[cfg(test)] if std::env::var("ANYSEEK_GROUP_CRASH_ROOT").ok().as_deref()==inner.journal.root().to_str(){std::process::exit(72);}
         #[cfg(test)] if inner.fail_after_durable {return Err(RecordError::DurablePending(seq));}
         let publication=async{
-            inner.index.begin_batch(self.indexes.clone(),Arc::downgrade(&self.inner)).await?;
             for (record,credit) in prepared.records.iter().zip(credits){
                 let (native,component)=credit.map_or((None,None),|(a,b)|(Some(a),Some(b)));
                 inner.replay_context().publish_group_member(record,seq,native,component,true).await?;
             }
-            inner.index.finish_batch(seq,self.indexes.clone()).await?;
-            inner.index.drain_indexes().await?;
             let snapshot_bytes = prepared.snapshot_bytes;
             let receipt = prepared.install(&mut inner.state)?;
             inner.snapshot_bytes = snapshot_bytes;
+            inner.index.finish_batch(seq, !use_tail).await?;
             #[cfg(test)]
             if let Some(view) = prepared_disk {
                 inner.disk_read_fixture = Some(view);
             }
-            self.indexes.immediate(seq);
             Ok::<_, RecordError>(receipt)
         }.await;
         publication.map_err(|_| RecordError::DurablePending(seq))
@@ -195,10 +206,59 @@ mod tests {
         assert_eq!(p.replace_group(next).await.unwrap(),newer);assert_eq!(p.group_version("group").await.unwrap(),Some(2));
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,2);
         let cleared=p.replace_group(request("clear",2,&[])).await.unwrap();assert_eq!(cleared.seq,3);assert_eq!(cleared.group_version,3);
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&p).await;
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,cfg.max_journal_bytes).await.unwrap();assert_eq!(p.group_version("group").await.unwrap(),Some(3));
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,0);p.finish_service_shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn oversized_group_confirms_one_decision_after_index_publication() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("records");
+        let mut cfg = super::super::tests::config();
+        cfg.max_record_bytes = 1024 * 1024;
+        cfg.max_journal_bytes = 32 * 1024 * 1024;
+        let p = RecordPartition::create(&root, cfg).await.unwrap();
+        let lanes = ["lexical", "vector"];
+        for lane in lanes {
+            std::fs::write(root.join(format!(".test-{lane}-consumer-pause")), b"pause").unwrap();
+        }
+        let mut command = request("large", 0, &["a", "b", "c"]);
+        for row in &mut command.records {
+            row.document.insert("payload".into(), "x".repeat(768 * 1024).into());
+        }
+        let mut writer = {
+            let p = p.clone();
+            let command = command.clone();
+            tokio::spawn(async move { p.replace_group(command).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for lane in lanes {
+                while !root.join(format!(".test-{lane}-consumer-started")).exists() {
+                    if writer.is_finished() {
+                        panic!("group finished before index publication: {:?}", (&mut writer).await);
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut writer).await.is_err());
+        for lane in lanes {
+            std::fs::remove_file(root.join(format!(".test-{lane}-consumer-pause"))).unwrap();
+        }
+        let receipt = tokio::time::timeout(Duration::from_secs(5), writer).await.unwrap().unwrap().unwrap();
+        assert_eq!((receipt.seq, receipt.group_version, receipt.record_count), (1, 1, 3));
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(1), 1, 1));
+        assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().count_total, 3);
+        assert_eq!(p.replace_group(command).await.unwrap(), receipt);
+        p.finish_service_shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn invalid_suffix_and_durable_failure_leave_no_half_group(){
         let temp=tempfile::tempdir().unwrap();let path=temp.path().join("records");let cfg=super::super::tests::config();

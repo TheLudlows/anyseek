@@ -3,7 +3,7 @@
 
 Both services run sequentially on CPU 0–1, client on 2–3. This measures small
 batch completion latency, not saturated ingestion throughput. AnySeek replies
-with committed receipts; Meili 202 is acceptance only. Indexes are checked separately.
+with applied receipts; Meili 202 confirms acceptance. Indexes are checked separately.
 """
 import argparse
 import hashlib
@@ -29,10 +29,17 @@ def request_with_busy_wait(e, method, path, body=None, timeout=180):
         attempt = {'status': code, 'http_ms': ms, 'response': result}
         attempts.append(attempt)
         e.event('http_attempt', method=method, path=path, attempt=len(attempts), **attempt)
+        busy = e.name == 'anyseek' and code == 429 and result.get('code', (result.get('error') or {}).get('code')) == 'busy'
         if 200 <= code < 300:
-            return code, result, (time.perf_counter() - started) * 1000, attempts
-        if (e.name != 'anyseek' or code != 429 or result.get('code', (result.get('error') or {}).get('code')) != 'busy'
-                or time.monotonic() >= deadline):
+            if e.name != 'anyseek' or not path.endswith('/batch'):
+                return code, result, (time.perf_counter() - started) * 1000, attempts
+            items = result.get('results', [])
+            if len(items) == len(body['writes']):
+                codes = {item.get('code') for item in items}
+                if codes == {'applied'}:
+                    return code, result, (time.perf_counter() - started) * 1000, attempts
+                busy = 'busy' in codes and codes <= {'applied', 'busy', 'not_attempted'}
+        if not busy or time.monotonic() >= deadline:
             raise RuntimeError(('request failed; no unknown-outcome retry', method, path, attempts))
         time.sleep(min(.05, max(0, deadline - time.monotonic())))
 
@@ -90,7 +97,7 @@ def run(engine, rows, queries, out, batch_size):
     summary['verified_business_receipts'] = 0
     summary['verified_meili_tasks'] = 0
     summary['completion_observation_model'] = (
-        'HTTP response with a committed receipt for every item. Separate index '
+        'HTTP response with an applied receipt for every item. Separate index '
         'timing observes lexical/vector watermarks; search is validated by later queries.'
         if engine == 'anyseek' else
         'Successful Meili task is the shared business/index-completion observation; no independently '
@@ -115,10 +122,10 @@ def run(engine, rows, queries, out, batch_size):
                     e.seq += 1
                     writes.append({'operation_id': op(e.seq), 'record_id': d['id'],
                                     'expected': 'Any', 'document': d})
-                code, result, ms, attempts = request_with_busy_wait(e, 'POST', '/api/v1/index/bench/ingest', {'records': writes})
+                code, result, ms, attempts = request_with_busy_wait(e, 'POST', '/api/v1/index/bench/batch', {'writes': writes})
                 e.event('accept', offset=offset, code=code, result=result, ms=ms)
                 assert code == 200 and len(result['results']) == len(writes), result
-                assert all(r['code'] == 'committed' and r.get('receipt') for r in result['results']), result
+                assert all(r['code'] == 'applied' and r.get('receipt') for r in result['results']), result
                 summary['acknowledged_records'] += len(writes)
                 summary['submit_attempts'] += len(attempts)
                 summary['submit_busy_rejections'] += len(attempts) - 1

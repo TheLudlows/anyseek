@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) struct Cursors {
     pub lexical: AtomicU64,
     pub vector: AtomicU64,
-    error: std::sync::Mutex<Option<String>>,
+    error: std::sync::RwLock<Option<String>>,
 }
 impl Cursors {
     pub fn recovered(sequence: u64) -> Arc<Self> {
@@ -22,18 +22,29 @@ impl Cursors {
     }
     pub fn error(&self) -> Option<String> {
         self.error
-            .lock()
+            .read()
             .map(|error| error.clone())
             .unwrap_or(Some("index consumer poisoned; reopen required".into()))
     }
+    pub(super) fn pin_health(&self) -> Result<std::sync::RwLockReadGuard<'_, Option<String>>, RecordError> {
+        let error = self.error.read().map_err(|_| RecordError::RecoveryRequired)?;
+        if error.is_some() {
+            return Err(RecordError::RecoveryRequired);
+        }
+        Ok(error)
+    }
     pub fn fail(&self, error: impl std::fmt::Display) {
-        if let Ok(mut failed) = self.error.lock() {
-            *failed = Some(error.to_string());
+        let reason = error.to_string();
+        if let Ok(mut failed) = self.error.write() {
+            *failed = Some(reason);
         }
     }
     pub fn immediate(&self, sequence: u64) {
         self.vector.fetch_max(sequence, Ordering::Release);
         self.lexical.fetch_max(sequence, Ordering::Release);
+    }
+    pub(super) fn caught_up(&self, sequence: u64) -> bool {
+        self.lexical.load(Ordering::Acquire) == sequence && self.vector.load(Ordering::Acquire) == sequence
     }
 }
 
@@ -255,11 +266,23 @@ struct Batch {
     inputs: Vec<Input>,
     sequence: u64,
 }
+pub(super) const MAX_PENDING_BATCHES: usize = 128;
+
 #[derive(Default)]
 struct Queue {
     batches: VecDeque<Batch>,
     running: bool,
     worker: Option<crate::resources::Task<()>>,
+}
+
+impl Queue {
+    fn require_room(&self) -> Result<(), RecordError> {
+        // Cursor-only batches also occupy queue slots.
+        if self.batches.len() >= MAX_PENDING_BATCHES {
+            return Err(RecordError::Busy);
+        }
+        Ok(())
+    }
 }
 #[derive(Clone)]
 pub(super) struct Consumer {
@@ -305,6 +328,13 @@ impl Consumer {
             root: _root,
         }
     }
+    pub(super) fn admit(&self) -> Result<(), RecordError> {
+        if self.cursors.error().is_some() {
+            return Err(RecordError::RecoveryRequired);
+        }
+        self.queue.lock().map_err(|_| RecordError::RecoveryRequired)?.require_room()
+    }
+
     pub fn submit(&self, inputs: Vec<Input>, sequence: u64) -> Result<(), RecordError> {
         if self.cursors.error().is_some() {
             return Err(RecordError::RecoveryRequired);
@@ -318,11 +348,7 @@ impl Consumer {
             .queue
             .lock()
             .map_err(|_| RecordError::RecoveryRequired)?;
-        // Native updates are independently limited to 128 per mutable tail;
-        // bound delete-only batches too, even when no postings change.
-        if queue.batches.len() >= 128 {
-            return Err(RecordError::Busy);
-        }
+        queue.require_room()?;
         queue.batches.push_back(Batch { inputs, sequence });
         if !queue.running {
             queue.running = true;

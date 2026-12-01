@@ -27,6 +27,11 @@ impl RecordPartition {
         prepared: PreparedBatch<'_>,
         scope: &mut AttemptScope,
     ) -> (tokio::sync::MutexGuard<'a, Inner>, Result<BatchResult, RecordError>) {
+        if !prepared.plans.is_empty()
+            && let Err(error) = inner.index.admit_batch_publication().await
+        {
+            return (inner, Err(error));
+        }
         let persistence = match inner.prepare_remote_batch(&prepared).await {
             Ok(Some(upload)) => {
                 drop(inner);

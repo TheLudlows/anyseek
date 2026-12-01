@@ -60,7 +60,7 @@ python3 scripts/release_panic_smoke.py --probe target/release/examples/runtime_p
 
 ## S3 无缓存与合同验收
 
-统一入口复用现有测试。`semantic` 分为 base、temporal、history、ingest 四个隔离服务根；`--faults` 另加 indexer、authorization。每次重启删除 `collections/*/*/*` 与 `*.object-cache` 缓存目录，保留 SQLite 协调元数据和 owner 锁。`storage` 覆盖 checkpoint、GC、共同备份与恢复中断；`contract` 运行显式 ignored 的不可变对象合同；`all` 顺序运行三类。
+统一入口复用现有测试。`semantic` 分为 base、temporal、history、batch 四个隔离服务根；`--faults` 另加 indexer、authorization。每次重启删除 `collections/*/*/*` 与 `*.object-cache` 缓存目录，保留 SQLite 协调元数据和 owner 锁。`storage` 覆盖 checkpoint、GC、共同备份与恢复中断；`contract` 运行显式 ignored 的不可变对象合同；`all` 顺序运行三类。
 
 ```sh
 cargo build -p anyseek --features fault-injection
@@ -93,7 +93,7 @@ python3 scripts/s3_acceptance.py --backend real --suite all \
 | static（所有变更） | S3 验收入口单元检查、全文测试源分区检查 |
 | static（控制台或后端变更） | 前后端边界 |
 | Console feedback（仅控制台变更，Linux） | 构建默认服务，运行控制台单测、构建、真实 API 浏览器测试和 bootstrap，上传控制台产物 |
-| core（Linux/Windows） | 精确 core 清单、五个删除/排名集成 target、同步与异步 HTTP、服务配置与 OpenAPI、local/S3-fixture 旧代次回收 |
+| core（Linux/Windows） | 精确 core 清单、五个删除和排名集成 target、HTTP 写入与回执、服务配置与 OpenAPI、local/S3-fixture 旧代次回收 |
 | lexical（Linux/Windows） | 独立运行 lexical_correctness，小规模成员与评分 oracle |
 | write-path（Linux/Windows） | 精确 fault-injection 写入、发布 fence 与关闭清单，每项隔离进程。Linux 另跑真实 SIGTERM |
 
@@ -160,7 +160,7 @@ target/debug/anyseek_server generate_openapi=true
 
 ### 服务内部模块
 
-[RecordPartition](../anyseek/src/record.rs) 负责记录持久化和检索，[异步索引实现](../anyseek/src/record/committed.rs) 负责持久业务结果与消费进度。库公开 `anyseek::sdk::LocalEngine`；内部类型与方法可用 `cargo doc -p anyseek --no-deps` 查看。语义与重试见[Record 契约](record-model.md)，所有权与故障见[架构](architecture.md)。
+[RecordPartition](../anyseek/src/record.rs) 负责记录持久化和检索。[Record 写入实现](../anyseek/src/record/committed.rs) 负责持久业务回执和消费进度。库公开 `anyseek::sdk::LocalEngine`。内部类型与方法可用 `cargo doc -p anyseek --no-deps` 查看。语义、重试、所有权与故障见 [Record 契约](record-model.md) 和 [架构](architecture.md)。
 
 ## 验证边界
 

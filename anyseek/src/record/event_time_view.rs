@@ -14,8 +14,7 @@ use tokio::{
     time::{Instant as Deadline, timeout_at},
 };
 
-const MAX_OVERLAY_ROWS: usize = 128;
-const MAX_OVERLAY_BYTES: usize = 2 * 1024 * 1024;
+use super::lexical::runtime_query::{MAX_OVERLAY_BYTES, MAX_OVERLAY_ROWS};
 const MAX_SUFFIX_SEQUENCES: u64 = 4096;
 const MAX_BASE_VISITS: usize = 4096;
 const MAX_RESULTS: usize = 128;
@@ -582,7 +581,7 @@ impl RecordPartition {
             .take(length)
             .map(|(id, hit)| {
                 work.charge(1)?;
-                let source = view.source(&id);
+                let source = view.source(&id)?;
                 Ok::<_, RecordError>((id, hit, source))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -860,7 +859,7 @@ impl RecordPartition {
                 if matches!(&lane, RetrievalLane::Lexical(_))
                     && let Some(corpus) = view.corpus.as_mut()
                 {
-                    timeout_at(deadline, corpus.materialize_wal_tail(&work))
+                    timeout_at(deadline, corpus.materialize_wal_tail(Some(&work)))
                         .await.map_err(|_| RecordError::Busy)??;
                 }
                 let mut filters = facets;
@@ -878,7 +877,7 @@ impl RecordPartition {
                                 corpus.uses_wal_tail() || corpus.pins_current_vectors()
                             }) {
                                 return work.clone().with_async_reads(
-                                    corpus.search_vector(vector, ann_mode, limit, &work),
+                                    corpus.search_vector(vector, ann_mode, limit, work.clone()),
                                 ).await;
                             }
                             crate::search::search_with_counts(
@@ -1173,11 +1172,8 @@ impl RetrievalPublication {
 }
 
 impl View {
-    fn source(&self, id: &str) -> state_values::RecordSource {
-        match self.suffix.binary_search_by(|row| row.record_id.as_str().cmp(id)) {
-            Ok(index) => state_values::RecordSource::Recent(self.suffix[index].clone()),
-            Err(_) => state_values::RecordSource::Sealed(self.base.clone()),
-        }
+    fn source(&self, id: &str) -> Result<state_values::RecordSource, RecordError> {
+        state_values::RecordSource::pinned(Some(&self.base), &self.suffix, id)
     }
 
     async fn capture(
@@ -1262,7 +1258,7 @@ impl View {
         }
         let (count, overlay_bytes) = {
             let recent = records.recent_rows()?;
-            if recent.len() > MAX_OVERLAY_ROWS {
+            if recent.size() > MAX_OVERLAY_ROWS {
                 return Err(EventTimeError::Budget(
                     "record suffix exceeds its row budget",
                 ));
@@ -1276,7 +1272,7 @@ impl View {
                             "record suffix exceeds its byte budget",
                         ))
                 })?;
-            (recent.len(), overlay_bytes)
+            (recent.size(), overlay_bytes)
         };
         let buffers =
             1024 + count * (size_of::<state_memory::Shared<Record>>() + size_of::<TailHit<'_>>());
@@ -1308,16 +1304,10 @@ impl View {
                     .filter(|seq| *seq >= certified.seq)
                     .ok_or(RecordError::Busy)?;
                 let segment_count = index.read().await.segments.len();
-                let recent = records.recent_rows()?;
-                work.charge(recent.len())?;
-                let rows = recent.values().filter(|row| {
-                    row.document.is_some() && inner.locations.get(&row.record_id)
-                        .is_some_and(|address| address % segment_count == 0)
-                }).cloned().collect();
-                Some(lexical::runtime_query::WalTail::new(
-                    index_seq, inner.locations.len(), rows,
-                    selection.facets.clone(), selection.temporal.clone(),
-                ))
+                Some(lexical::runtime_query::WalTail::capture(
+                    inner, index_seq, segment_count,
+                    selection.facets.clone(), selection.temporal.clone(), work,
+                )?)
             } else {
                 None
             };
@@ -1330,7 +1320,7 @@ impl View {
             Some(lexical::runtime_query::PinnedCorpus::capture(
                 index,
                 lexical::Cut { sequence: cut, evaluation_time_ms: evaluation },
-                filters.as_ref().map(|(filters, work)| (filters.as_slice(), *work)),
+                filters.as_ref().map(|(filters, work)| (filters.as_slice(), Some(*work))),
                 wal_tail,
                 has_lexical,
                 current_vectors,
@@ -1407,7 +1397,7 @@ impl View {
             clock: self.clock.clone(),
             observed: self.observed_time.clone(),
             certified_floor: self.certified_floor,
-            deadline,
+            deadline: Some(deadline),
             expires,
             monotonic_expiry: expires.and_then(|expiry| {
                 self.observed_at

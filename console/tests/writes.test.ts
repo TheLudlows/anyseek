@@ -39,6 +39,18 @@ const pending = (
   unresolved: false,
 });
 
+const batchResults = (options: RequestInit | undefined, codes: string[] = []) => {
+  const writes = JSON.parse(String(options?.body)).writes;
+  return new Response(JSON.stringify({ results: writes.map((write: { operation_id: unknown; record_id: string }, i: number) => {
+    const code = codes[i] ?? "applied";
+    return {
+      operation_id: write.operation_id, code,
+      ...(code === "applied" ? { receipt: { record_id: write.record_id } } : { status: code === "conflict" ? 409 : 503 }),
+    };
+  }) }));
+};
+const twoWindows = () => pending("[" + Array.from({ length: 65 }, () => '{"rank":9007199254740993}').join(",") + "]");
+
 test("document requests preserve i64 boundaries, nested numbers, exponents and escaping", () => {
   const numbers = [
     "-9223372036854775808",
@@ -132,19 +144,19 @@ test("response JSON and individual fields retain exact numeric source tokens", (
 });
 
 test("partial transport failure, reload and retry reuse byte-identical original requests", async () => {
-  const request = pending(),
+  const request = twoWindows(),
     sent: string[] = [];
   globalThis.fetch = async (_url, options) => {
     assert.equal(_url, "/api/v1/index/precision/batch");
     sent.push(String(options?.body));
     if (sent.length === 2) throw new Error("connection lost");
-    return new Response('{"results":[{"code":"applied","receipt":{"record_id":"r"}}]}');
+    return batchResults(options);
   };
   await assert.rejects(sendWrites(request, "key", "owner"));
   let saved = storage.get<PendingWrites>("pendingWrites")!;
-  assert.equal(saved.completed, 1);
+  assert.equal(saved.completed, 64);
   assert.equal(saved.unresolved, true);
-  const original = saved.requests[1].body;
+  const original = saved.requests[64].body;
   // Admission rejection of a previously unresolved request never proves failure.
   for (const [status, code] of [
     [400, "rejected"],
@@ -158,12 +170,12 @@ test("partial transport failure, reload and retry reuse byte-identical original 
     await assert.rejects(sendWrites(saved, "key", "owner"), ApiError);
     saved = storage.get<PendingWrites>("pendingWrites")!;
     assert.equal(saved.unresolved, true);
-    assert.equal(saved.rejected, false);
-    assert.equal(saved.requests[1].body, original);
+    assert.equal(saved.requests[64].outcome, "unknown");
+    assert.equal(saved.requests[64].body, original);
   }
   globalThis.fetch = async (_url, options) => {
     sent.push(String(options?.body));
-    return new Response('{"results":[{"code":"applied","receipt":{"record_id":"r"}}]}');
+    return batchResults(options);
   };
   await sendWrites(saved, "key", "owner");
   assert.equal(sent[1], sent[2]);
@@ -171,18 +183,20 @@ test("partial transport failure, reload and retry reuse byte-identical original 
 });
 
 test("single batch item failures never count HTTP 200 as success or dispatch the tail", async () => {
-  for (const code of ["conflict", "rejected", "outcome_unknown", "durable_pending", "recovery_required", "storage", "not_attempted"]) {
-    const request = pending();
+  for (const code of ["conflict", "rejected", "outcome_unknown", "durable_pending", "recovery_required", "storage", "busy", "not_attempted"]) {
+    const request = twoWindows();
     let calls = 0;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (_url, options) => {
       calls++;
-      return new Response(JSON.stringify({ results: [{ code, status: code === "conflict" ? 409 : 503 }] }));
+      return batchResults(options, Array(64).fill(code));
     };
     await assert.rejects(sendWrites(request, "key", "owner"), (error: unknown) => error instanceof ApiError && error.code === code);
     assert.equal(calls, 1);
     assert.equal(request.completed, 0);
-    assert.equal(request.rejected, ["conflict", "rejected"].includes(code));
-    assert.equal(request.unresolved, !["conflict", "rejected", "not_attempted"].includes(code));
+    const outcome = ["conflict", "rejected"].includes(code) ? "rejected"
+      : ["busy", "not_attempted"].includes(code) ? "not_attempted" : "unknown";
+    assert.equal(request.requests[0].outcome, outcome);
+    assert.equal(request.unresolved, !["conflict", "rejected", "busy", "not_attempted"].includes(code));
   }
 });
 
@@ -220,45 +234,38 @@ test("saved batch outcomes retain original identities and skip confirmed request
   restored = loadPendingWrites()!;
   assert.equal(restored.completed, 1);
   assert.equal(restored.unresolved, true);
-  assert.equal(restored.rejected, false);
+  assert.equal(restored.requests[1].outcome, "unknown");
   globalThis.fetch = async (_url, options) => {
     sent.push(String(options?.body));
-    return new Response('{"results":[{"code":"applied","receipt":{"record_id":"r"}}]}');
+    return batchResults(options);
   };
   await sendWrites(restored, "key", "owner");
-  assert.deepEqual(sent, [task.requests[1].body, task.requests[1].body, task.requests[2].body].map(body => '{"writes":[' + body + "]}"));
+  const retry = '{"writes":[' + task.requests.slice(1).map(request => request.body).join(",") + "]}";
+  assert.deepEqual(sent, [retry, retry]);
   assert.equal(loadPendingWrites(), null);
 });
 
-test("both transports retain persisted unknown identity if saving a confirmation fails", async () => {
+test("a saved legacy import keeps its original identity when saving confirmation fails", async () => {
   const { loadPendingWrites } = await import("../src/pending-writes.ts");
-  for (const delivery of [undefined, "ingest"] as const) {
-    let request = pending('{"body":"one"}');
-    request.delivery = delivery;
-    const original = request.requests[0].body;
-    const setItem = sessionStorage.setItem;
-    globalThis.fetch = async (_url, options) => {
-      assert.equal(options?.body, delivery ? '{"records":[' + original + "]}" : '{"writes":[' + original + "]}");
-      // Dispatch was saved, but the confirmation cannot be persisted.
-      sessionStorage.setItem = () => { throw new Error("confirmation quota"); };
-      const record = JSON.parse(original);
-      return new Response(delivery ? JSON.stringify({ results: [{ operation_id: record.operation_id,
-        code: "committed", receipt: { record_id: record.record_id } }] }) : JSON.stringify({ results: [{ code: "applied", receipt: { record_id: record.record_id } }] }));
-    };
-    await assert.rejects(sendWrites(request, "key", "owner"), /confirmation quota/);
-    sessionStorage.setItem = setItem;
-    request = loadPendingWrites()!;
-    assert.equal(request.completed, 0);
-    assert.equal(request.unresolved, true);
-    globalThis.fetch = async () => {
-      const record = JSON.parse(original);
-      return new Response(delivery ? JSON.stringify({ results: [{ operation_id: record.operation_id,
-        code: "rejected" }] }) : '{"code":"rejected"}', { status: 400 });
-    };
-    await assert.rejects(sendWrites(request, "key", "owner"));
-    request = loadPendingWrites()!;
-    assert.equal(request.unresolved, true);
-    assert.equal(request.rejected, false);
-    assert.equal(request.requests[0].body, original);
-  }
+  storage.set("pendingWrites", { ...pending('{"body":"one"}'), delivery: "ingest" });
+  let request = loadPendingWrites()!;
+  const original = request.requests[0].body;
+  const setItem = sessionStorage.setItem;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "/api/v1/index/precision/batch");
+    assert.equal(options?.body, '{"writes":[' + original + "]}");
+    sessionStorage.setItem = () => { throw new Error("confirmation quota"); };
+    return batchResults(options);
+  };
+  await assert.rejects(sendWrites(request, "key", "owner"), /confirmation quota/);
+  sessionStorage.setItem = setItem;
+  request = loadPendingWrites()!;
+  assert.equal(request.completed, 0);
+  assert.equal(request.unresolved, true);
+  globalThis.fetch = async () => new Response('{"code":"rejected"}', { status: 400 });
+  await assert.rejects(sendWrites(request, "key", "owner"));
+  request = loadPendingWrites()!;
+  assert.equal(request.unresolved, true);
+  assert.equal(request.requests[0].outcome, "unknown");
+  assert.equal(request.requests[0].body, original);
 });

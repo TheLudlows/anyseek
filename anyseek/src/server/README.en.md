@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.md)
 
-Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. Successful items in synchronous `/batch` are durable and visible. `/ingest` returns durable business receipts and advances indexes asynchronously. See [writes and retries](#stable-identities-writes-and-retries). The web console is a separate process.
+Manage collections and records by tenant namespace through the HTTP API. The service provides full-text, vector, and hybrid retrieval. For local collections with archiving disabled, batch writes and group replacements confirm durable commits visible to ordinary queries. The web console is a separate process. [Writes and retries](#stable-identities-writes-and-retries)
 
 The [Record contract](../../../docs/record-model.en.md) defines responsibilities and consistency boundaries. See the [roadmap and acceptance evidence](../../../docs/roadmap.en.md) for pending work and verification scope.
 
@@ -96,7 +96,7 @@ Collection ID and record ID are string application identities. Internal DocID is
 - Write with `{operation_id,record_id,expected,document}`. Supply `document` explicitly. An object fully replaces the record and `null` deletes it.
 - `expected` is `"Absent"`, `{"Match":N}`, or `"Any"`. Re-creating a deleted record advances its version so old conditions cannot match new content.
 - An operation ID is `{epoch,nonce}`. The epoch is UTC days since the Unix epoch. Retries are allowed in the current and preceding day. Issuing on the current day normally provides at least a 24-hour window. Control operations reserve the `sys:` nonce prefix.
-- A successful synchronous `/batch` item is durable and visible without a subsequent PATCH. Committed items from `/ingest` guarantee a durable business outcome and index asynchronously. PATCH collection is an online full checkpoint independent of write confirmation. Retention and safe GC determine operation history, and a manual checkpoint cannot clear receipts still within the window.
+- A success receipt for a local collection with archiving disabled confirms a durable commit visible to ordinary queries. PATCH collection runs an independent online checkpoint. Receipts within the retry window are retained through manual checkpoints.
 
 Save the complete request before sending it. Retry with the original ID, conditions, and content. An identical request returns its original receipt, while changed content conflicts. Missing or expired receipts do not justify resubmitting a write with a new ID.
 
@@ -111,13 +111,15 @@ Save the complete request before sending it. Retry with the original ID, conditi
 
 The UI saves the original request and unconfirmed status in sessionStorage before sending. A lost response, reload, or later rejection does not unlock an unknown write. Only an explicit rejection without a previous unknown result can release the rejected item and remaining unsent items. Clients are responsible for backing up pending requests.
 
-Use `statistics.active_records` for the active record count. Query indexing progress through `/ingest`.
+Use `statistics.active_records` for the active record count. Query indexing progress through `GET /ingest`.
 
-## Synchronous writes
+## Batch writes
 
-The synchronous write endpoint is `POST /api/v1/index/{id}/batch`. Even a single item uses `{"writes":[RecordWrite]}`. The `/doc` POST/PATCH/DELETE aliases are removed. Reads through `/doc/{record_id}` and status remain available. Supports inserts, conditional updates with expected, explicit `document:null` deletion, and late vectors with `vector_patch`.
+`POST /api/v1/index/{id}/batch` accepts `{"writes":[RecordWrite,...]}`. A single item uses the same structure. The endpoint supports inserts, conditional updates with `expected`, explicit `document:null` deletion, and late vectors with `vector_patch`. Use `/doc/{record_id}` to read by ID.
 
-Each batch has 1..100 items executed independently and in order. It is not a transaction, and successful items are not rolled back. A non-2xx outer status is a request-level failure. With HTTP 200, check each item in `results`. Only `code=applied` with a `receipt` confirms durability and visibility. After `conflict` or `rejected`, continue. On `outcome_unknown`, `durable_pending`, required recovery, or storage failure, stop later items and return `not_attempted` for the tail. Unknown is distinct from failure. Retry with the original Operation ID and complete RecordWrite. For requests the browser already has pending, only the batch wrapper is added, preserving original numbers and identities.
+Each batch has 1–100 items and a 2 MiB HTTP body limit. Items execute independently in input order, and confirmed items remain committed. Each partition has a submission queue capped at 64 in-flight items and 4 MiB. Adjacent write windows from concurrent requests can share one durable publication. A non-2xx outer status is a request-level failure. With HTTP 200, check each item in `results`. Only `code=applied` with a `receipt` confirms durability and visibility. After `conflict` or `rejected`, continue. On `outcome_unknown`, `durable_pending`, required recovery, or storage failure, stop later items and return `not_attempted` for the tail. Unknown is distinct from failure. Retry with the original Operation ID and complete RecordWrite. A disconnected HTTP client leaves accepted writes running. An item returns `busy` when capacity is unavailable. Retry it with the original Operation ID.
+
+For local collections with archiving disabled, reserve queryable tail capacity before appending to the WAL. Return a receipt after publishing the commit position and its tail. Full-text and vector indexes catch up independently in the background. When both have caught up, writes can seal the old segment and use the successor’s capacity. Batch writes and group replacements for archive-enrolled and S3 collections wait for both indexes to publish. Valid groups that exceed an entire tail budget also wait for both indexes to publish.
 
 ## Atomic group replacement
 
@@ -139,42 +141,19 @@ Generate `operation_id` using the same current epoch rules as ordinary Record wr
 
 Success returns `atomic: true`, the original operation ID, and a `receipt` with `seq`, `group_id`, `group_version`, and `record_count`. For timeouts or unknown results, repeat the complete original request and operation ID to get its original receipt. Do not use a new ID to guess an earlier result. `GET /api/v1/index/{id}/group?group_id=guide` returns the current group version. A group that has never existed returns 404. The group ID is an opaque application value. URL-encode it as a query parameter. A current version lookup is distinct from an operation outcome lookup.
 
-Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. Ordinary `/batch` and `/ingest` still write independent Records with `atomic: false` and cannot bypass existing group member ownership.
+Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. `/batch` returns `atomic: false`. Group replacement manages the ownership of existing group members.
 
-## Writes with asynchronous indexing
+## Index progress and query visibility
 
-`POST /api/v1/index/{id}/ingest` accepts `{"records":[RecordWrite,...]}` with 1..64 items. Each carries its stable Record ID, version condition, and Operation ID. Explicitly provide an object or null as the document, or submit vector_patch. The HTTP body limit remains 2 MiB. The partition queue bounds admission to 64 total in-flight items and 4 MiB of serialized requests and refuses excess work.
+`GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. For queries that depend on published indexes, check that the required consumers have reached the receipt's sequence and handle index_error and recovery_required. Consumer watermarks can differ. committed_seq is null when recovery is required.
 
-Returns `atomic:false`, `searchability:"asynchronous"`, and `results` aligned to input positions. HTTP 200 indicates determinate per-item business results and does not mean all items succeeded.
+Ordinary full-text, vector, and hybrid queries can fix `visible_seq` for local collections with archiving disabled, including new collections without a certified sealed base. When both consumers have caught up, scoring uses the captured index view. When a consumer lags, scoring uses the published index prefix and committed tail. A new collection with a single mutable segment scores from the committed tail. The vector lane uses the requested `all` or `nprobe` mode for published segments and scores tail vectors directly using the collection's precision and quantization. Ordinary queries scan up to four eligible vector segments concurrently. Scoring, field ordering, and readback use the same cut. A subsequent successful ordinary group replacement is visible to the next query. Queries with TTL also use this view and recheck expiration before delivery. Queries share the canonical Record directory at the selected cut. While a consumer lags, the mutable segment used for tail scoring holds up to 128 row slots and 2 MiB of live records. In this scope, acknowledged inserts, updates, and deletes affect all three query modes before the index consumers catch up. A query can return retryable `busy` if mutable vector publication rewrites its captured range before scoring.
 
-| results[].code | Meaning and action |
-| --- | --- |
-| committed | Includes a durable Record receipt, operation_id, and expires_at. Full-text and vector consumers may not yet have reached receipt.seq. |
-| rejected | Definitive rejection for this item, with the reason in error. Later items can proceed. |
-| outcome_unknown | Publication outcome is unknown. Save the original request and look up after recovery or retry with the same identity. |
-| not_attempted | No authoritative publication was attempted during this request. A prior attempt with the same identity may have committed. |
+Ordinary queries recheck the collection generation, publication state, index consumer health, and request deadline before HTTP headers, the body frame, and local SDK return. A deleted or recreated collection invalidates the original generation with `unauthorized`. Publication or index consumer failures return `recovery_required` before headers are sent. A delivery timeout returns `output_timeout`. If headers are already sent, a failed delivery check terminates the body. Service credentials are checked at admission, and upstream services authorize users.
 
-Interruption can produce 429/503 and retain known per-item receipts. Save and inspect the response body first. Do not rebuild the entire request or assign new Operation IDs based only on HTTP status. HTTP cancellation does not cancel durable tasks whose ownership has already transferred.
+Cold recovery can rebuild indexed records into a single initial segment that exceeds the mutable segment budget. That segment uses live readback validation until the first rotation publishes a common index prefix.
 
-Reuse the `requests/write.json` saved in the next section to generate one batch request file.
-
-```sh
-python3 - <<'PYCODE'
-import json
-from pathlib import Path
-write = json.loads(Path('requests/write.json').read_text())
-with Path('requests/ingest.json').open('x') as output:
-    json.dump({'records': [write]}, output)
-PYCODE
-curl -X POST "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT" -H 'Content-Type: application/json' --data-binary @requests/ingest.json
-curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT"
-```
-
-The example reuses the original operation. A request already written synchronously returns the same receipt without creating another record. Resend the saved file directly on an unknown result.
-
-`GET /api/v1/index/{id}/ingest` returns committed_seq, lexical_seq, vector_seq, index_error, and recovery_required. To search through a particular commit, check that required consumers have reached at least that receipt.seq and handle index_error/recovery_required. Consumer watermarks can differ and need not be globally equal. committed_seq is null when recovery is required.
-
-Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up the Record receipt for synchronous and asynchronous writes. Absence or expiry does not prove that an operation never committed. See `commit_writes` and `committed_progress` in [service internals](../../../docs/development.en.md#service-internals).
+Use `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` to look up a batch item’s Record receipt. An absent or expired receipt can represent an earlier committed operation. Replay the original group request to retrieve a group replacement receipt. [Service internals](../../../docs/development.en.md#service-internals)
 
 ## Runnable HTTP examples
 
@@ -311,7 +290,7 @@ Business validity is the half-open interval [valid_from_ms,valid_to_ms) and does
 
 Observed time within a process is monotonic. Restarts preserve only persisted write and maintenance watermarks. An expired record not yet reclaimed could become visible after a wall-clock rollback past its deadline. Large clock deviations return clock_uncertain. Text can still exist in the WAL and backups. TTL does not guarantee privacy erasure.
 
-Search filters TTL at capture time and revalidates candidates using the latest time after scoring, so expiration can shorten a page. count_total is the observed count from the captured index and not an exact count at final time. Expired index rows can affect BM25 corpus statistics until background reclamation. Crossing the earliest TTL during pagination conflicts on continuation and requires restarting iteration.
+Search filters TTL at capture time and revalidates candidates using the latest time after scoring. Expiration can shorten a page. `count_total` still reports the count from the captured search, and the `statistics` of a fixed view describe that same capture. If another hit expires after a fixed query response is prepared, HTTP and the local SDK prevent delivery of that response. Expired index rows can affect BM25 corpus statistics until background reclamation. Crossing the earliest TTL during pagination conflicts on continuation and requires restarting iteration.
 
 `/doc/{record_id}/status` retains the current technical version, visible/deleted/expired state, and pending_vector_fields. See the [Record contract](../../../docs/record-model.en.md) for all boundaries and the [roadmap and acceptance evidence](../../../docs/roadmap.en.md) for verification status.
 

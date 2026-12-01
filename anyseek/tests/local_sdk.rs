@@ -376,10 +376,18 @@ async fn local_sdk_event_time_projection_shares_filters_and_survives_reopen() {
             .iter()
             .map(|n| row(&format!("r-{n}"), 20, "take", None))
             .collect();
-        engine
-            .replace_group(tenant, collection, group(&format!("tail-{i}"), rows))
-            .await
-            .unwrap();
+        let request = group(&format!("tail-{i}"), rows);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match engine.replace_group(tenant, collection, request.clone()).await {
+                    Ok(_) => break,
+                    Err(error) if error.code() == "busy" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(error) => panic!("fixture group failed: {error:?}"),
+                }
+            }
+        }).await.unwrap();
     }
     let exhausted = engine
         .query_event_time(tenant, collection, parse())

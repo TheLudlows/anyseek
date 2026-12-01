@@ -32,7 +32,10 @@ async fn entered(root: &Path, gate: &str) {
     }).await.unwrap();
 }
 async fn seeded(root: &Path) -> RecordPartition {
-    let p = RecordPartition::create(root, config()).await.unwrap();
+    seeded_partition(root, true).await
+}
+async fn seeded_partition(root: &Path, fixed: bool) -> RecordPartition {
+    let p = query::query_test_partition(root, fixed).await;
     for id in ["a", "b"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
     freeze(&p).await;
     for id in ["c", "d"] { p.write(write(id, id, "alpha", ExpectedVersion::Absent)).await.unwrap(); }
@@ -62,10 +65,16 @@ async fn merge_install_discards_concurrent_updates_and_deletes() {
 }
 
 #[tokio::test]
-async fn readback_observes_physical_statistics_after_same_sequence_merge() {
+async fn readback_statistics_follow_the_selected_view_after_same_sequence_merge() {
+    for fixed in [false, true] {
+        assert_readback_statistics_after_merge(fixed).await;
+    }
+}
+
+async fn assert_readback_statistics_after_merge(fixed: bool) {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("records");
-    let p = seeded(&root).await;
+    let p = seeded_partition(&root, fixed).await;
     update_delete(&p).await;
     let (sources, candidate) = prepare(&p).await;
     let before = p.statistics().await.unwrap();
@@ -83,7 +92,8 @@ async fn readback_observes_physical_statistics_after_same_sequence_merge() {
     std::fs::remove_file(root.join(gate)).unwrap();
     let result = query.await.unwrap().unwrap();
     assert_eq!(result.visible_seq, after.visible_seq);
-    assert_eq!(result.statistics.physical_versions, after.physical_versions);
+    let selected = if fixed { before } else { after };
+    assert_eq!(result.statistics.physical_versions, selected.physical_versions);
     assert_eq!(result.hits.iter().map(|h| h.record.record_id.as_str()).collect::<BTreeSet<_>>(),
                BTreeSet::from(["c", "d"]));
 }
@@ -126,16 +136,14 @@ async fn old_reader_retirement_survives_merge_rotation_and_second_merge() {
         let found = held.await.unwrap();
         mutation.expect("captured lexical scoring must release component guards");
         let found = found.unwrap();
-        let expected = if gate == ".test-query-scoring-pause" {
-            // The captured handle intentionally shares its then-mutable tail;
-            // e was appended to that tail before scoring resumed.
-            BTreeSet::from(["c", "d", "e"])
-        } else { BTreeSet::from(["c", "d"]) };
+        let expected = BTreeSet::from(["a", "b", "c", "d"]);
+        assert_eq!(found.visible_seq, 4);
         if result_type == ResultType::Count { assert!(found.hits.is_empty()); }
         else { assert_eq!(found.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(), expected); }
-        if gate == ".test-query-scoring-pause" { assert_eq!(found.count_total, 3, "retire before old-reader Top-K"); }
-        else { assert_eq!(found.count_total, 4, "count describes the captured native population"); }
-        assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().hits.len(), 3);
+        assert_eq!(found.count_total, 4);
+        let fresh = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!(fresh.hits.iter().map(|h| h.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+                   BTreeSet::from(["c", "d", "e"]));
     }
 }
 
@@ -225,13 +233,17 @@ async fn same_version_vector_patch_retires_premerge_reader_row() {
     }
     std::fs::remove_file(root.join(gate)).unwrap();
     let found = held.await.unwrap().unwrap();
-    // The then-mutable tail is shared, so the newly appended patch is eligible;
-    // only its original source row must be masked before Top-K.
+    // The physical row has retired for new readers. The in-flight query
+    // still owns the older read view and record source.
+    assert_eq!(found.visible_seq, 2);
     assert_eq!(found.count_total, 2);
     assert_eq!(found.hits.len(), 2);
-    assert!(found.hits.iter().find(|hit| hit.record.record_id == "a").unwrap()
+    assert!(!found.hits.iter().find(|hit| hit.record.record_id == "a").unwrap()
         .record.document.as_ref().unwrap().contains_key("vector"));
-    assert_eq!(p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().count_total, 2);
+    let fresh = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+    assert_eq!(fresh.count_total, 2);
+    assert!(fresh.hits.iter().find(|hit| hit.record.record_id == "a").unwrap()
+        .record.document.as_ref().unwrap().contains_key("vector"));
 }
 
 #[tokio::test]

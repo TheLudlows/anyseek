@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-通过 HTTP API 按租户命名空间管理集合和记录，提供全文、向量与混合检索。同步 `/batch` 成功项持久且可见；`/ingest` 返回持久业务回执，索引异步推进，详见[写入与重试](#稳定身份写入和重试)。Web 控制台为独立进程。
+通过 HTTP API 按租户命名空间管理集合和记录，提供全文、向量与混合检索。本地无归档集合的批量写入和整组替换在记录持久化且普通查询可见后返回成功回执。Web 控制台为独立进程。[写入与重试](#稳定身份写入和重试)
 
 [Record 契约](../../../docs/record-model.md)说明职责与一致性边界；[路线与验收证据](../../../docs/roadmap.md)记录剩余工作与验证范围。
 
@@ -96,7 +96,7 @@ collection ID、record ID 是字符串业务身份，内部 DocID 不作为 HTTP
 - 写入：`{operation_id,record_id,expected,document}`。`document` 必须显式提供；对象完整替换，`null` 删除。
 - `expected` 为 `"Absent"`、`{"Match":N}` 或 `"Any"`。删除后重建继续推进版本，避免旧条件命中新内容。
 - 操作 ID 是 `{epoch,nonce}`，epoch 是自 Unix epoch 起的 UTC 日数。当前日和前一日可重试；正常当日签发至少有 24 小时窗口。控制操作保留 `sys:` nonce 前缀。
-- 同步 `/batch` 成功表示 durable + visible，不需随后 PATCH。`/ingest` 的 committed 项只保证持久业务结果，索引异步推进。PATCH collection 是在线完整 checkpoint，不是确认写入的第二步；操作历史由保留期限及安全 GC 条件决定，不能通过手工 checkpoint 清空窗口内回执。
+- 本地无归档集合的写入成功回执确认持久提交和普通查询可见。PATCH collection 可独立执行在线 checkpoint。操作历史由保留期限及安全 GC 条件决定，手工 checkpoint 无法清空仍在重试窗口内的回执。
 
 发送前保存完整请求。重试必须复用原 ID、原条件和原内容；相同请求返回原回执，更换内容会冲突。不能因查询不到回执或操作过期就重新生成 ID 补写。
 
@@ -111,13 +111,17 @@ collection ID、record ID 是字符串业务身份，内部 DocID 不作为 HTTP
 
 UI 在发送前将原请求和未确认状态保存到 sessionStorage；丢响应、刷新、后续拒绝不会解锁未知写入。只有未经历未知结果的明确拒绝才能释放被拒绝项及未发送余项。客户端备份这些待处理请求的方式由调用方负责。
 
-集合活动记录数统一读取 `statistics.active_records`；索引消费进度通过 `/ingest` 查询。
+集合活动记录数统一读取 `statistics.active_records`，索引消费进度通过 `GET /ingest` 查询。
 
-## 同步写入
+## 批量写入
 
-同步写入只提供 `POST /api/v1/index/{id}/batch`，单条也使用 `{"writes":[RecordWrite]}`；不再提供 `/doc` 的 POST/PATCH/DELETE 写入别名。读取 `/doc/{record_id}` 与状态查询保留。支持新增、expected 条件更新、显式 `document:null` 删除和 `vector_patch` 补写。
+`POST /api/v1/index/{id}/batch` 接收 `{"writes":[RecordWrite,...]}`，单条使用同一个请求结构。支持新增、`expected` 条件更新、显式 `document:null` 删除和 `vector_patch` 补写。按 ID 读取使用 `/doc/{record_id}`。
 
-每批 1..100 项，按序独立执行，非事务；已成功项不会回滚。外层非 2xx 是请求级失败；HTTP 200 仍须逐项检查 `results`：只有 `code=applied` 且带 `receipt` 才确认持久且可见。`conflict`/`rejected` 后继续；`outcome_unknown`、`durable_pending`、恢复要求或存储故障停止后续，尾部返回 `not_attempted`。结果未知不等于失败，重试必须保留原 Operation ID 和完整 RecordWrite。浏览器已有待确认请求只添加 batch 外层，不改变原始数字或身份。
+每批 1–100 项，HTTP 请求体上限为 2 MiB。各项按输入顺序独立执行，已提交的项保留。每个分区的提交队列有 64 项和 4 MiB 的在途额度，并发请求的相邻写入窗口可以合并持久化。
+
+HTTP 非 2xx 表示请求级失败。收到 HTTP 200 后，逐项检查 `results`。有 `applied` 和 `receipt` 的项已持久化且可查。`conflict` 和 `rejected` 后继续处理后续项。遇到 `outcome_unknown`、`durable_pending`、恢复要求或存储故障时停止后续尝试，未执行项返回 `not_attempted`。用原 Operation ID 和完整 RecordWrite 重试或核对未知结果。HTTP 连接断开后，已经接管的写入会继续执行。额度不足时，该项返回 `busy`，使用原 Operation ID 重试。
+
+无归档的本地集合在追加 WAL 前预留可查尾段额度，发布提交水位及对应尾段后返回回执。全文和向量索引在后台各自追平，追平后可以封存旧段并使用新段额度。归档集合与 S3 的批量写入和整组替换等待两路索引发布。超过一个尾段预算的有效组也等待两路索引发布。
 
 ## 整组原子替换
 
@@ -139,42 +143,19 @@ UI 在发送前将原请求和未确认状态保存到 sessionStorage；丢响�
 
 成功返回 `atomic: true`、原 operation ID 和 `receipt`（`seq`、`group_id`、`group_version`、`record_count`）。超时或结果未知时，重用同一 operation ID 与完整原请求取得原回执，不能生成新 ID 猜测重试结果。`GET /api/v1/index/{id}/group?group_id=guide` 返回当前组版本；从未存在的组返回 404。group ID 是不透明业务值，请按 URL 查询参数编码。当前版本查询不是某次操作的结果查询。
 
-两个接口都使用 `apikey` 服务凭据和 `X-AnySeek-Tenant` 命名空间，请求作用于该租户的当前集合代次。普通 `/batch` 与 `/ingest` 仍是独立 Record 写入，`atomic: false`，不能用它们绕过已有组成员的归属约束。
+两个接口都使用 `apikey` 服务凭据和 `X-AnySeek-Tenant` 命名空间，请求作用于该租户的当前集合代次。`/batch` 返回 `atomic: false`，已有组成员的归属仍由整组替换管理。
 
-## 异步索引写入
+## 索引进度与查询可见性
 
-`POST /api/v1/index/{id}/ingest` 接收 `{"records":[RecordWrite,...]}`，每次 1..64 项；每项携带自己的稳定 Record ID、条件版本和 Operation ID。文档显式为对象或 null，也可提交 vector_patch。HTTP body 仍为 2 MiB；partition 队列按在途项目总数 64 和序列化请求总量 4 MiB 有界准入，超额拒绝。
+`GET /api/v1/index/{id}/ingest` 返回 committed_seq、lexical_seq、vector_seq、index_error 和 recovery_required。查询依赖已发布索引时，检查所需消费者水位至少达到该 receipt.seq，并处理 index_error 与 recovery_required。各索引水位可以不同。恢复必需时 committed_seq 为 null。
 
-返回 `atomic:false`、`searchability:"asynchronous"` 和与输入位置对应的 `results`。HTTP 200 只表示本次取得确定的逐项业务结果，不表示每项均成功：
+本地无归档集合的普通全文、向量和混排查询可以固定 `visible_seq`，包括尚未生成认证封存基座的新建集合。两路索引追平时，从固定的索引视图评分。索引落后时，从已发布的索引前缀与已提交尾段共同评分，新建集合只有一个可变写入段时从已提交尾段评分。向量查询和混排的向量通道对已发布段使用请求指定的 `all` 或 `nprobe`，对尾段按集合精度与量化配置直接评分。 普通查询最多并行扫描四个有匹配范围的向量段。评分、字段排序和回读使用同一切点，之后成功的普通组替换由下一次查询看到。含 TTL 的查询也使用这个视图，并在交付前复查到期时间。查询共享所选切点的规范记录目录。索引落后时用于补评分的可变段最多有 128 个位置和 2 MiB 的有效记录。满足这些条件时，已确认的新增、更新和删除可以在索引消费者追平前参与三种查询。如果可变向量布局在评分前改写了固定范围，查询返回可重试的 `busy`。
 
-| results[].code | 含义与处理 |
-| --- | --- |
-| committed | 附带持久 Record receipt、operation_id 和 expires_at；不保证全文/向量已消费到 receipt.seq |
-| rejected | 本项明确业务拒绝，error 中保留具体原因；后续项可以继续执行 |
-| outcome_unknown | 本次发布结果不明，保存原请求，恢复后查账或原身份重试 |
-| not_attempted | 本次未尝试权威发布；不否定同身份早先尝试可能已提交 |
+普通查询在 HTTP 响应头、正文数据帧以及本地 SDK 返回结果前复查原集合代次、发布状态、索引消费者状态和请求期限。集合删除或同名重建会使原代次返回 `unauthorized`。发布或索引消费失败时，查询在交付响应头前返回 `recovery_required`。交付超时返回 `output_timeout`。响应头已发出时，交付检查失败会终止正文。服务凭据在准入时验证，上游负责用户权限。
 
-中断可返回 429/503，并保留已经确定的逐项回执。先保存并检查响应 body，不以 HTTP 状态整体重建请求或重新分配 Operation ID。HTTP 取消不取消已接管的持久任务。
+冷恢复可能把已索引记录重建到一个超出可变段预算的初始索引。首次轮转发布共同索引前缀前，该索引使用实时回读校验。
 
-复用下节预先保存的 `requests/write.json`，生成一次批请求文件：
-
-```sh
-python3 - <<'PYCODE'
-import json
-from pathlib import Path
-write = json.loads(Path('requests/write.json').read_text())
-with Path('requests/ingest.json').open('x') as output:
-    json.dump({'records': [write]}, output)
-PYCODE
-curl -X POST "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT" -H 'Content-Type: application/json' --data-binary @requests/ingest.json
-curl "$BASE/api/v1/index/demo/ingest" -H "apikey: $API_KEY" -H "X-AnySeek-Tenant: $TENANT"
-```
-
-示例复用同一原始操作，已通过同步接口写入过的请求返回原回执，不创建第二条记录；未知结果直接重发保存的文件。
-
-`GET /api/v1/index/{id}/ingest` 返回 committed_seq、lexical_seq、vector_seq、index_error 和 recovery_required。需要搜索包含某个提交时，检查所需消费者水位至少达到该 receipt.seq，并处理 index_error/recovery_required；各索引水位可以不同，不要求全局统一。恢复必需时 committed_seq 为 null。
-
-同步写入和异步导入统一通过 `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` 查询 Record 业务回执。缺席或过期不能证明先前未提交。实现对应 `commit_writes` 和 `committed_progress`，见[服务内部模块](../../../docs/development.md#服务内部模块)。
+批量写入的 Record 回执可通过 `GET /api/v1/index/{id}/operation/{epoch}/{nonce}` 查询。缺席或过期仍可能对应先前已提交的操作。整组替换通过重发同一操作获取原回执。[服务内部模块](../../../docs/development.md#服务内部模块)
 
 ## 可直接执行的 HTTP 示例
 
@@ -324,7 +305,7 @@ Service archive/root 清理是明确的离线操作，不提供删除运行根�
 
 本进程观察时间不回退。重启仅保留已持久化的写入/维护水位；尚未回收的到期正文可能因墙钟回退跨过 deadline 而重新可见。大幅时间偏差返回 clock_uncertain。正文还可存在于 WAL 和备份中，TTL 不承诺隐私删除。
 
-检索在捕获时刻过滤 TTL，并在评分后按最新时间重验候选，期间到期可能短页；count_total 是捕获索引的观测数，不是最终时刻精确总数。后台回收前的过期索引仍可能影响 BM25 语料统计。分页跨越最早 TTL 会使 continuation 冲突，需要重启遍历。
+检索在捕获时刻过滤 TTL，并在评分后按最新时间重验候选。记录在此期间到期可能使返回页变短，`count_total` 仍反映捕获视图的检索计数，固定视图的 `statistics` 也对应捕获时刻。如果固定查询响应准备好后命中又到期，HTTP 和本地 SDK 会阻止该响应继续交付。后台回收前的过期索引仍可能影响 BM25 语料统计。分页跨越最早 TTL 会使 continuation 冲突，需要重启遍历。
 
 `/doc/{record_id}/status` 保留当前技术版本、visible/deleted/expired 状态和 pending_vector_fields。完整边界见[Record 契约](../../../docs/record-model.md)，验证状态见 [路线与验收证据](../../../docs/roadmap.md)。
 

@@ -286,10 +286,10 @@ mod tests {
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
     async fn query_finalize_budget_and_inner_join_do_not_cycle() {
-        for release_inner in [true,false] {
+        for (release_inner, fixed_view) in [(true, false), (false, false), (false, true)] {
             let temp=tempfile::tempdir().unwrap();let root=temp.path().join("records");
-            let p=RecordPartition::create(&root,config()).await.unwrap();
-            p.write(write("seed","seed","seed",ExpectedVersion::Absent)).await.unwrap();
+            let p = crate::record::query::query_test_partition(&root, fixed_view).await;
+            p.write(write("seed", "seed", "seed", ExpectedVersion::Absent)).await.unwrap();
             let native=p.inner.lock().await.index.test_index().read().await.segments[0].lexical.clone();
             native.join_visible().await.unwrap(); // Writer capacity already admitted.
             let pause=native.package_path().join(".test-visible-pause");std::fs::write(&pause,b"pause").unwrap();
@@ -300,7 +300,7 @@ mod tests {
                     text:"no_such_term".into(),vector:None,mode:crate::search::SearchMode::Lexical,
                     query_type:crate::search::QueryType::Intersection,offset:0,length:100,
                     result_type:crate::search::ResultType::TopkCount,fields:vec![],filters:vec![],sort:vec![],temporal:None,
-                },None,None).await
+                },None,None).await.map(|(result, _)| result)
             });
             tokio::time::timeout(std::time::Duration::from_secs(5),async {
                 while !root.join(".test-query-candidates-pause-entered").exists(){tokio::time::sleep(std::time::Duration::from_millis(1)).await;}
@@ -309,7 +309,15 @@ mod tests {
             let held=crate::storage::build_budget::fill_memory_for_test();
             std::fs::remove_file(&gate).unwrap();std::fs::remove_file(&pause).unwrap();
             let start=std::time::Instant::now();
-            let joined=if release_inner {
+            let joined=if fixed_view {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+                    .await.expect("fixed readback must finish while Inner is held").unwrap().unwrap();
+                assert_eq!(result.visible_seq, receipt.seq);
+                assert!(result.hits.is_empty());
+                let joined = tokio::time::timeout(std::time::Duration::from_secs(8), inner.index.join_materializers()).await.unwrap();
+                drop(inner);
+                joined
+            } else if release_inner {
                 let short=tokio::time::timeout(std::time::Duration::from_millis(100),inner.index.join_materializers()).await;
                 if let Ok(result)=short {result.unwrap();}assert!(!query.is_finished());drop(inner);
                 let result=query.await.unwrap();assert!(result.is_ok(),"releasing Inner must let query finish: {result:?}");
@@ -321,7 +329,7 @@ mod tests {
                 eprintln!("held Inner query result={result_query:?}");result
             };
             let reason=native.live.lock().unwrap().error.clone();
-            eprintln!("cycle diagnostic release_inner={release_inner} elapsed={:?} joined={joined:?} live_error={reason:?} receipt={receipt:?}",start.elapsed());
+            eprintln!("cycle diagnostic release_inner={release_inner} fixed_view={fixed_view} elapsed={:?} joined={joined:?} live_error={reason:?} receipt={receipt:?}",start.elapsed());
             drop(held);
             // A temporary query-owned budget must not poison acknowledged data.
             assert!(reason.is_none(),"Inner/query budget cycle permanently fenced materializer: {reason:?}");

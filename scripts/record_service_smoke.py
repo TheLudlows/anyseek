@@ -10,7 +10,7 @@ def operation():
     return {'epoch':int(time.time()//86400),'nonce':uuid.uuid4().hex}
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--startup-timeout',type=float,default=15.0,help='local service readiness deadline in seconds (cold S3 uses at least 120)');parser.add_argument('--faults',action='store_true');parser.add_argument('--cold-restarts',action='store_true');parser.add_argument('--section',choices=['startup','base','temporal','history','indexer','authorization','ingest']);args=parser.parse_args()
+    parser=argparse.ArgumentParser();parser.add_argument('--server',required=True);parser.add_argument('--startup-timeout',type=float,default=15.0,help='local service readiness deadline in seconds (cold S3 uses at least 120)');parser.add_argument('--faults',action='store_true');parser.add_argument('--cold-restarts',action='store_true');parser.add_argument('--section',choices=['startup','base','temporal','history','indexer','authorization','batch']);args=parser.parse_args()
     if args.section == 'startup':
         os.environ['ANYSEEK_STORAGE_BACKEND'] = 'local'
     binary=str(pathlib.Path(args.server).resolve())
@@ -102,7 +102,7 @@ def main():
         def section(name):
             import importlib
             exercise=importlib.import_module('record_'+name+'_smoke').exercise
-            if name == 'ingest':
+            if name == 'batch':
                 exercise(call,restart_with,root.parent,args.faults,base,service_key)
             else:
                 exercise(call,restart_with,root.parent,args.faults)
@@ -574,7 +574,7 @@ def main():
             client_exercise(base,service_key,client_requests)
             call('DELETE','/api/v1/backups/'+early['backup_id'],{'operation_id':operation()})
             if args.section=='base':return
-            section('ingest')
+            section('batch')
             from record_temporal_smoke import exercise as temporal_exercise
             temporal_exercise(call,restart_with,root.parent,args.faults)
             from record_history_smoke import exercise as history_exercise

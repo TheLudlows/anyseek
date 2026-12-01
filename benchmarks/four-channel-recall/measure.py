@@ -288,9 +288,9 @@ def populate(server, records, dimensions, embedding_space, oid, master):
     for start in range(0, len(records), 24):
         batch = [dict(row, operation_id=oid(epoch, "recall-" + row["record_id"]))
                  for row in records[start:start + 24]]
-        response, _ = server.call("POST", INDEX + "/ingest", {"records": batch})
+        response, _ = server.call("POST", INDEX + "/batch", {"writes": batch})
         receipts = response["results"]
-        assert len(receipts) == len(batch) and all(x["code"] == "committed" for x in receipts), response
+        assert len(receipts) == len(batch) and all(x["code"] == "applied" for x in receipts), response
         expected_seq = list(range(start + 1, start + len(batch) + 1))
         assert [x["receipt"]["seq"] for x in receipts] == expected_seq, response
         assert [x["receipt"]["record_id"] for x in receipts] == [row["record_id"] for row in batch], response

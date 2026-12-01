@@ -277,32 +277,32 @@ def wait_cut(evidence, server, phase, collection, seq, timeout=180):
     raise TimeoutError(f"index catch-up did not reach {collection}/{seq}: {progress}")
 
 
-def ingest_load_batch(evidence, server, collection, records, retry_busy, load_deadline):
-    body = {"records": records}
+def load_batch(evidence, server, collection, records, retry_busy, load_deadline):
+    body = {"writes": records}
     positions = {row["record_id"]: position for position, row in enumerate(records)}
     committed = {}
     deadline = time.monotonic() + LOAD_BUSY_DEADLINE_S
     if load_deadline is not None:
         deadline = min(deadline, load_deadline)
     while True:
-        response, attempt = evidence.call(server, "load", f"{collection}_ingest", "POST",
-                                          path_for(collection) + "/ingest", body)
+        response, attempt = evidence.call(server, "load", f"{collection}_batch", "POST",
+                                          path_for(collection) + "/batch", body)
         previous = -1
         for item in response.get("results", []):
-            if item["code"] != "committed" or not item.get("receipt"):
+            if item["code"] != "applied" or not item.get("receipt"):
                 continue
             receipt = item["receipt"]
             identity = receipt["record_id"]
             position = positions.get(identity, -1)
             if (position <= previous or item["operation_id"] != records[position]["operation_id"]
                     or committed.setdefault(identity, receipt) != receipt):
-                raise RuntimeError("async committed receipt identity, order or replay changed")
+                raise RuntimeError("batch receipt identity, order or replay changed")
             previous = position
         retryable = (
             (attempt["status"] == 429 and attempt.get("error_code") == "busy"
-             and set(attempt["item_codes"]) <= {"committed", "not_attempted"})
+             and not attempt["item_codes"])
             or (attempt["status"] == 200 and attempt["busy_items"] > 0
-                and set(attempt["item_codes"]) <= {"committed", "busy", "not_attempted"})
+                and set(attempt["item_codes"]) <= {"applied", "busy", "not_attempted"})
         )
         if not (retry_busy and retryable and time.monotonic() < deadline):
             return response, attempt, [committed[row["record_id"]] for row in records
@@ -327,8 +327,8 @@ def load(evidence, server, collection, count, epoch, run, *, retry_busy=False, b
         records = [{"record_id": f"r{i:09d}", "operation_id": oid(epoch, f"load-{i}"),
                     "expected": "Absent", "document": document(i)}
                    for i in range(begin, min(begin + INGEST_BATCH, count))]
-        body = {"records": records}
-        response, attempt, confirmed = ingest_load_batch(evidence, server, collection, records, retry_busy, deadline)
+        body = {"writes": records}
+        response, attempt, confirmed = load_batch(evidence, server, collection, records, retry_busy, deadline)
         progress["confirmed"] += len(confirmed)
         if confirmed:
             cutoff = confirmed[-1]["seq"]
@@ -432,7 +432,7 @@ def activity(evidence, server, epoch, iterations, phase, barrier=None):
         noise = {"record_id": f"noise-{group}", "operation_id": oid(epoch, f"noise-add-{group}"),
                  "expected": "Absent", "document": document(i)}
         response, row = evidence.call(server, phase, "async_write", "POST",
-                                      path + "/ingest", {"records": [noise]}, detail=True)
+                                      path + "/batch", {"writes": [noise]}, detail=True)
         if not row["success"]:
             continue
         receipt = response["results"][0]["receipt"]

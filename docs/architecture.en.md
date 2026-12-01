@@ -29,9 +29,7 @@ The Catalog uses four tables in `metadata.sqlite` for collections, backup owners
 
 ## Writes and queries
 
-`/batch` handles synchronous HTTP writes. Single and multiple items use `write_batch` without separate paths. Rust `write` submits one request through the same batch executor. Each success means durable and visible, and the batch is not transactional. `/ingest` maps to `commit_writes`, which confirms durable business outcomes only, with independent full-text and vector consumers. There is one Record WAL. See the [Record contract](record-model.en.md#identity-versions-and-retries) for outcomes and retries.
-
-Internally, delivery is synchronous or asynchronous. Single and multiple synchronous writes use the same batch publication path. Synchronous delivery waits for both consumers to publish. Asynchronous delivery returns after submitting consumer work. The batch still shares a WAL commit.
+For a local collection with archiving disabled, `/batch` and group replacement share one success condition. Writes admit queryable tail capacity before persisting the WAL. They publish the commit position and its canonical records before returning a receipt. Full-text and vector consumers catch up independently. Batch writes confirm items individually, and group replacement publishes all members through one WAL decision. [Record contract](record-model.en.md#identity-versions-and-retries)
 
 Ordinary writes reserve capacity for canonical values, containers, full-text publication workspace, and vector/metadata components before WAL. PreparedBatch binds to the actual writer/Inner lock identity. Planning retains only this batch's successful prefix and target records. Recovery and maintenance still validate fully. See the [ordinary-write commit anchor](record-model.en.md#commit-anchor-for-ordinary-writes) for the complete proof.
 
@@ -41,19 +39,21 @@ Both local and S3 backends remain. The executor orchestrates planning, persisten
 
 ### WAL-backed queryable full-text tail
 
-The full-text read view combines a pinned native Searcher and bounded immutable analyzed deltas. Eligible writes publish those deltas after authoritative persistence, so synchronous writes can participate in queries before native materialization. Deltas retain term positions, field length, and exact record identity, and search with the native base under the same scoring, filtering, and ordering rules. They establish no independent business commit authority.
+The full-text read view combines a pinned native Searcher and bounded immutable analyzed deltas. Eligible writes publish a queryable commit after persistence, making the records searchable before native materialization. Deltas retain term positions, field length, and exact record identity and follow the same scoring, filtering, and ordering rules as the native base. The Record WAL is the commit authority.
 
 Background materialization owns the native writer, input, and reservations. It writes Tantivy files outside the foreground publication lock, then atomically hands off the native snapshot and remaining deltas. Pinned readers retain the old snapshot and leases. The tail is bounded to 128 rows and an explicit 64 MiB buffer budget. Deltas pinned by readers still count, and pressure creates backpressure before WAL. Records too large for queryable deltas use the native publication path with the same reserved workspace. Writes can still require file I/O.
 
-The full-text consumer publishes through a queryable delta or native fallback and does not flush a second time at batch end. A receipt-only replay within the published watermark creates no empty consumer task. Commits with no new index rows, such as deletion, still advance progress.
+The full-text consumer publishes input through a queryable delta or native publication. Receipt-only replays return the durable result directly. Delete-only commits still advance both consumers, and queue capacity is checked before WAL commit.
 
-Deltas from the asynchronous consumer can be queried before native materialization. A response from `/ingest` does not guarantee consumption through that commit. A materialization failure fences search. Durable receipts recover by reopening and replaying WAL. Checkpoint, segmentation, and shutdown wait for materialization when needed. Tail sealing does not replace an authoritative checkpoint.
+Ordinary queries on local collections with archiving disabled can read confirmed records from the committed tail before both consumers catch up. A materialization failure fences search. Reopening and replaying the WAL recovers durable receipts. Checkpoint, segment rotation, and shutdown wait for materialization when needed. Tail sealing publishes derived indexes.
 
 ### Query views and locks
 
 HTTP document GET and exact-ID reads in the embedded SDK use the same published Record primary directory. A keyed lookup checks the bounded committed overrides, including tombstones, before the sealed primary index. A reader pins just the selected row or sealed files and can read acknowledged data during normal write preparation. Batch and group writes publish a complete view before acknowledgement. Output still checks partition failure and current ownership.
 
-Under a short Record guard, queries capture derived topology and evaluation_time. They score outside the guard, then pin the bounded set of candidate sources under a second guard. A pinned source retains the sealed files or an immutable recent row for readback and projection outside the guard. Delivery rechecks publication, group revision, current identity and TTL. Component ordinal is an address only. Consumer progress can differ. Ordinary queries do not present one immutable business snapshot across lanes, record reads, and statistics. Updates or expiry can shorten pages.
+Ordinary full-text, vector, and hybrid queries on local collections with archiving disabled capture the commit watermark, component snapshots, authoritative record directory, and any needed tail under the Record guard. Scoring, record readback, and statistics use that cut. Scoring and readback run outside the guard. When indexes lag, the query scores up to 128 positions and 2 MiB of live records from the mutable segment. Subsequent group replacements appear in the next query. Delivery rechecks collection generation, publication state, the original deadline, and TTL. Expiring hits may shorten a page. A component ordinal is an internal address.
+
+Remote collections, archive-enrolled collections, and cold-recovered collections that temporarily exceed fixed-view limits use candidate identity revalidation. After scoring, the query briefly retakes the guard to pin candidate sources and then reads the records outside the guard. Delivery rechecks publication, group revision, current identity, and TTL.
 
 Pure full-text Count, default ordering, and queries sorted only by `_id`/`_score` release vector and metadata component read locks after capturing identities and the lexical snapshot. Hybrid and field sorting retain the relevant component locks. Scoring and candidate readback use separate blocking phases. Count-only requests have no candidate bodies to read.
 

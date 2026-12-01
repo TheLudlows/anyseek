@@ -60,7 +60,7 @@ Test variables use the `ANYSEEK_` prefix, such as `ANYSEEK_TEST_ROOT`. The norma
 
 ## Cache-free S3 and contract acceptance
 
-A common entry point reuses existing tests. `semantic` isolates base, temporal, history, and ingest into four service roots. `--faults` adds indexer and authorization. Each restart removes `collections/*/*/*` and `*.object-cache` caches and retains the SQLite coordination metadata and owner lock. `storage` covers checkpoint, GC, joint backups, and interrupted restores. `contract` runs explicitly ignored immutable-object contract tests. `all` runs all three in sequence.
+A common entry point reuses existing tests. `semantic` isolates base, temporal, history, and batch into four service roots. `--faults` adds indexer and authorization. Each restart removes `collections/*/*/*` and `*.object-cache` caches and retains the SQLite coordination metadata and owner lock. `storage` covers checkpoint, GC, joint backups, and interrupted restores. `contract` runs explicitly ignored immutable-object contract tests. `all` runs all three in sequence.
 
 ```sh
 cargo build -p anyseek --features fault-injection
@@ -93,7 +93,7 @@ These lanes reflect [.github/workflows/ci.yml](../.github/workflows/ci.yml). `PR
 | static (all changes) | S3 acceptance runner unit checks and lexical test source partition |
 | static (console or backend changes) | Frontend/backend boundary |
 | Console feedback (console-only changes, Linux) | Build the default service, run console unit tests, build, browser tests against the real API and bootstrap, and upload the console artifacts |
-| core (Linux/Windows) | Exact core manifest, five deletion/ranking integration targets, synchronous and asynchronous HTTP, service config and OpenAPI, and old generation reclamation on local and S3 fixture backends |
+| core (Linux/Windows) | Exact core manifest, five deletion and ranking integration targets, HTTP writes and receipts, service config and OpenAPI, and old generation reclamation on local and S3 fixture backends |
 | lexical (Linux/Windows) | Standalone lexical_correctness with small membership and scoring oracles |
 | write-path (Linux/Windows) | Exact fault-injection write, publication fence, and shutdown manifest, one isolated process per case. Linux also exercises real SIGTERM. |
 
@@ -160,7 +160,7 @@ The outputs are next to the executable, typically `target/debug/openapi.json` an
 
 ### Service internals
 
-[RecordPartition](../anyseek/src/record.rs) handles record persistence and search. The [asynchronous index implementation](../anyseek/src/record/committed.rs) manages durable business outcomes and consumer progress. The library exposes `anyseek::sdk::LocalEngine`. View internal types and methods with `cargo doc -p anyseek --no-deps`. See the [Record contract](record-model.en.md) for semantics and retry, and the [architecture](architecture.en.md) for ownership and failures.
+RecordPartition handles persistence and search. The Record write implementation manages durable business receipts and consumer progress. The library exposes `anyseek::sdk::LocalEngine`. Run `cargo doc -p anyseek --no-deps` to view internal types and methods. [RecordPartition](../anyseek/src/record.rs) · [Write implementation](../anyseek/src/record/committed.rs) · [Record contract](record-model.en.md) · [Architecture](architecture.en.md)
 
 ## Verification boundaries
 

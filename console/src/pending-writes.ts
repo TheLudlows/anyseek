@@ -1,17 +1,15 @@
 import { storage } from "./api.ts";
 import type { EmbeddingConfig } from "./embeddings.ts";
 
-type Outcome = "committed" | "rejected" | "unknown" | "not_attempted";
-type PendingRequest = { body: string; embedded?: boolean; outcome?: Outcome };
+export type WriteOutcome = "committed" | "rejected" | "unknown" | "not_attempted";
+type PendingRequest = { body: string; embedded?: boolean; outcome?: WriteOutcome };
 export type PendingWrites = {
   owner: string;
   collection: string;
   requests: PendingRequest[];
-  delivery?: "ingest";
   embedding?: { config: EmbeddingConfig; dimensions: number };
   completed: number;
   unresolved: boolean;
-  rejected?: boolean;
 };
 
 export function loadPendingWrites() {
@@ -27,21 +25,20 @@ export function clearPendingWrites() {
 function saveOutcomes(pending: PendingWrites) {
   pending.completed = pending.requests.filter((item) => item.outcome === "committed").length;
   pending.unresolved = pending.requests.some((item) => item.outcome === "unknown");
-  pending.rejected = !pending.unresolved && pending.requests.some((item) => item.outcome === "rejected");
   savePendingWrites(pending);
 }
 
 export function beginWriteAttempt(pending: PendingWrites, batch: PendingRequest[]) {
   const unknownBefore = batch.map((item) => item.outcome === "unknown");
   batch.forEach((item) => { item.outcome = "unknown"; });
-  // Persist original identities and unknown outcomes before either transport.
+  // Persist original identities and unknown outcomes before dispatch.
   // A storage failure prevents dispatch; a lost response remains retryable.
   saveOutcomes(pending);
   return unknownBefore;
 }
 
 export function finishWriteAttempt(
-  pending: PendingWrites, batch: PendingRequest[], unknownBefore: boolean[], outcomes: Outcome[],
+  pending: PendingWrites, batch: PendingRequest[], unknownBefore: boolean[], outcomes: WriteOutcome[],
 ) {
   batch.forEach((item, i) => {
     // A later rejection cannot prove that an earlier unknown attempt failed.

@@ -16,7 +16,7 @@ HTTP and web UI data requests share the service's Record/catalog implementation.
 | Identity and writes | Stable Record IDs, version conditions, tombstones, ABA prevention, and retries using the original operation_id |
 | Original data | The authoritative state retains the complete Document and original vectors. schema.store controls query projection. Persistence of the original data is independent of this setting. |
 | Browsing | An empty query browses active records, including vector-only collections. The iterator pages by stable ID. A change to visible_seq or crossing the view's earliest TTL invalidates its cursor. |
-| Persistence | Local Segment plus tail, or SQLite/S3 object commits with remote checkpoints and GC. Synchronous writes are durable and visible. The asynchronous indexing endpoint returns a durable business result. Real S3 and system power loss still require acceptance. |
+| Persistence | Local segments and committed tails, or SQLite/S3 object commits with remote checkpoints and GC. Local writes with archiving disabled confirm durable commits visible to ordinary queries. Real S3 and system power loss still require acceptance. |
 | Service authentication and tenant namespaces | The upstream gateway handles user permissions. AnySeek validates the service credential and isolates collections, backups, and receipts using the trusted tenant header. It does not register or issue tenant keys. |
 | Backups | Independent collection snapshots, backup retirement, full service/catalog backup, and restoration to a new root that has never been started |
 

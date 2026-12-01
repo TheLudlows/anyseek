@@ -314,9 +314,12 @@ impl PinnedFacets {
     pub(crate) fn capture(
         shard: &VectorSegment,
         filters: &[FacetFilter],
-        work: &crate::search::QueryWork,
+        work: Option<&crate::search::QueryWork>,
     ) -> Result<Self, RecordError> {
-        let bytes = metered_workspace_bytes(shard, filters, work)?;
+        let bytes = match work {
+            Some(work) => metered_workspace_bytes(shard, filters, work)?,
+            None => workspace_bytes(shard, filters).map_err(RecordError::Rejected)?,
+        };
         let memory = crate::record::build_budget::admit_memory(
             bytes, crate::resources::Scope::current().as_ref(),
         )?;

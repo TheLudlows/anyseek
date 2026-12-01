@@ -32,7 +32,7 @@ export function prepareEmbeddedWrites(source: string, owner: string, collection:
     else inputText(document, config.textFields);
     return { ...request, embedded };
   });
-  return { owner, collection: collection.id, requests, completed: 0, unresolved: false, delivery: "ingest",
+  return { owner, collection: collection.id, requests, completed: 0, unresolved: false,
     embedding: { config: { ...config, textFields: [...config.textFields] }, dimensions: collection.vector_dimensions! } };
 }
 export async function generatePendingEmbeddings(pending: PendingWrites, owner: string, collection: Collection,

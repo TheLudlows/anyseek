@@ -1,5 +1,6 @@
-"""Real HTTP committed ingestion, original-identity recovery and lost responses."""
+"""Real HTTP batch writes, original-identity recovery and lost responses."""
 import json
+import os
 import pathlib
 import socket
 import time
@@ -21,31 +22,39 @@ def exercise(call, restart, directory, faults, base, master):
 
     client = anyseekClient(base, "test")
     client.set_default_key(master)
+    def submit(rows):
+        return client.batch('committed', {'writes': rows})
+
     collection, = set(root.glob('collections/*/*/*')) - existing
+    local = os.environ.get('ANYSEEK_STORAGE_BACKEND', 'local') == 'local'
+    pause_indexes = faults and local
     pauses = [collection / ('.test-' + lane + '-consumer-pause') for lane in ['lexical', 'vector']]
-    if faults:
+    if pause_indexes:
         for pause in pauses:
             pause.write_text('pause')
     first, conflict, later = write('r'), write('r'), write('s')
-    call('POST', path + '/ingest', {'records': []}, status=400)
-    result = client.ingest('committed', [first, conflict, later])
-    assert [r['code'] for r in result['results']] == ['committed', 'rejected', 'committed'], result
-    assert result['results'][1]['error']['code'] == 'conflict'
-    progress = client.ingest_progress('committed')
+    call('POST', path + '/batch', {'writes': []}, status=400)
+    result = submit([first, conflict, later])
+    assert [r['code'] for r in result['results']] == ['applied', 'conflict', 'applied'], result
+    assert result['results'][1]['code'] == 'conflict'
+    progress = client.index_progress('committed')
     assert progress['committed_seq'] == 2, progress
     assert not any(k in progress for k in ['durable_seq', 'completed_seq', 'materialized_seq'])
-    if faults:
+    if pause_indexes:
         assert progress['lexical_seq'] == progress['vector_seq'] == 0, progress
         for pause in pauses:
             pause.unlink()
+        print('PASS local batch receipts confirm queryable writes while both index consumers are paused', flush=True)
+    if not local:
+        assert progress['lexical_seq'] == progress['vector_seq'] == 2, progress
     assert not (collection / 'intake').exists()
     receipt = result['results'][0]['receipt']
     assert client.operation_status('committed', first['operation_id'])['receipt'] == receipt
     restart({})
-    replay = client.ingest('committed', [first, conflict, later])
+    replay = submit([first, conflict, later])
     assert replay['results'][0]['receipt'] == receipt
     assert replay['results'][2]['receipt'] == result['results'][2]['receipt']
-    print('PASS committed ingest HTTP: mixed results, later execution, Record progress, retry and restart', flush=True)
+    print('PASS batch HTTP: mixed results, later execution, Record progress, retry and restart', flush=True)
     if not faults:
         return
 
@@ -63,20 +72,20 @@ def exercise(call, restart, directory, faults, base, master):
             time.sleep(.01)
     a, b = write('cross-a'), write('cross-b')
     with ThreadPoolExecutor(max_workers=3) as pool:
-        left = pool.submit(client.ingest, 'committed', [a]); queued(1)
-        right = pool.submit(client.ingest, 'committed', [b]); queued(2)
-        conflict_future = pool.submit(client.ingest, 'committed', [write('cross-a')]); queued(3)
+        left = pool.submit(submit, [a]); queued(1)
+        right = pool.submit(submit, [b]); queued(2)
+        conflict_future = pool.submit(submit, [write('cross-a')]); queued(3)
         pause_queue.unlink()
         assert left.result()['results'][0]['receipt']['record_id'] == 'cross-a'
         assert right.result()['results'][0]['receipt']['record_id'] == 'cross-b'
-        assert conflict_future.result()['results'][0]['code'] == 'rejected'
+        assert conflict_future.result()['results'][0]['code'] == 'conflict'
     assert [int(line.split()[1]) for line in trace.read_text().splitlines()] == [2], trace.read_text()
     # Same two new commands submitted serially require two physical publications.
     # The queue gate above creates deterministic backlog, not a latency benchmark.
     trace.unlink()
     restart({'ANYSEEK_RECORD_BATCH_TRACE': str(trace)})
     for identity in ['serial-a', 'serial-b']:
-        assert client.ingest('committed', [write(identity)])['results'][0]['code'] == 'committed'
+        assert submit([write(identity)])['results'][0]['code'] == 'applied'
     assert [int(line.split()[1]) for line in trace.read_text().splitlines()] == [1, 1], trace.read_text()
     print('PASS publication comparison: two queued commands = 1 WAL publication; two serial commands = 2', flush=True)
     # Failure in another request must not downgrade a known replay's HTTP result.
@@ -85,35 +94,35 @@ def exercise(call, restart, directory, faults, base, master):
     restart({'ANYSEEK_COMMITTED_PAUSE_FILE': str(pause_queue), 'ANYSEEK_RECORD_FAULT': 'after_durable',
              'ANYSEEK_RECORD_FAULT_NONCE': unknown['operation_id']['nonce']})
     with ThreadPoolExecutor(max_workers=3) as pool:
-        known = pool.submit(call, 'POST', path + '/ingest', {'records': [a]}); queued(1)
-        uncertain = pool.submit(call, 'POST', path + '/ingest', {'records': [unknown]}, status=503); queued(2)
-        untouched = pool.submit(call, 'POST', path + '/ingest', {'records': [write('cross-unknown'), tail]}, status=503); queued(4)
+        known = pool.submit(call, 'POST', path + '/batch', {'writes': [a]}); queued(1)
+        uncertain = pool.submit(call, 'POST', path + '/batch', {'writes': [unknown]}); queued(2)
+        untouched = pool.submit(call, 'POST', path + '/batch', {'writes': [write('cross-unknown'), tail]}); queued(4)
         pause_queue.unlink()
-        assert known.result()['results'][0]['code'] == 'committed'
-        assert uncertain.result()['results'][0]['code'] == 'outcome_unknown'
+        assert known.result()['results'][0]['code'] == 'applied'
+        assert uncertain.result()['results'][0]['code'] == 'durable_pending'
         assert [r['code'] for r in untouched.result()['results']] == ['not_attempted', 'not_attempted']
     restart({})
-    assert client.ingest('committed', [unknown, tail])['results'][0]['code'] == 'committed'
+    assert submit([unknown, tail])['results'][0]['code'] == 'applied'
     print('PASS cross-request HTTP batching: one durable publication, independent replies, conflicts and uncertain ranges', flush=True)
 
     # A pre-publication Busy must preserve an already-known replay in the same request.
     busy = write('busy-with-replay')
     restart({'ANYSEEK_RECORD_FAULT': 'busy_before_append', 'ANYSEEK_RECORD_FAULT_NONCE': busy['operation_id']['nonce']})
-    interrupted = call('POST', path + '/ingest', {'records': [a, busy]}, status=429)
-    assert [row['code'] for row in interrupted['results']] == ['committed', 'not_attempted'], interrupted
+    interrupted = call('POST', path + '/batch', {'writes': [a, busy]})
+    assert [row['code'] for row in interrupted['results']] == ['applied', 'busy'], interrupted
     restart({})
-    assert client.ingest('committed', [busy])['results'][0]['code'] == 'committed'
+    assert submit([busy])['results'][0]['code'] == 'applied'
     print('PASS Busy preserves the earlier replay receipt and original-ID retry', flush=True)
 
     # Authorization owns work even if the client drops the socket while waiting.
-    pause = pathlib.Path(directory) / 'ingest-authorized-pause'
+    pause = pathlib.Path(directory) / 'batch-authorized-pause'
     pause.write_text('pause')
     restart({'ANYSEEK_AUTHORIZED_PAUSE_COLLECTION': 'committed', 'ANYSEEK_AUTHORIZED_PAUSE_FILE': str(pause)})
     lost = write('lost')
-    payload = json.dumps({'records': [lost]}).encode()
+    payload = json.dumps({'writes': [lost]}).encode()
     address = urlsplit(base)
     stream = socket.create_connection((address.hostname, address.port), timeout=5)
-    stream.sendall((f'POST {path}/ingest HTTP/1.1\r\nHost: localhost\r\napikey: {master}\r\nX-AnySeek-Tenant: test\r\n'
+    stream.sendall((f'POST {path}/batch HTTP/1.1\r\nHost: localhost\r\napikey: {master}\r\nX-AnySeek-Tenant: test\r\n'
                     f'Content-Type: application/json\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n').encode() + payload)
     deadline = time.monotonic() + 10
     while not pause.with_suffix('.started').exists():
@@ -128,25 +137,30 @@ def exercise(call, restart, directory, faults, base, master):
         assert time.monotonic() < deadline, 'cancelled request did not commit'
         time.sleep(.02)
     restart({})
-    assert client.ingest('committed', [lost])['results'][0]['receipt'] == status['receipt']
+    assert submit([lost])['results'][0]['receipt'] == status['receipt']
 
-    for fault in ['busy_before_append', 'after_append_unknown', 'after_durable']:
+    for fault, outcome in [
+        ('busy_before_append', 'busy'),
+        ('after_append_unknown', 'outcome_unknown'),
+        ('after_durable', 'durable_pending'),
+    ]:
         new, conflict_new, suffix = write(fault), write(fault), write(fault + '-tail')
+        conflict_new['expected'] = {'Match': 99}
         commands = [first, conflict, new, conflict_new, suffix]
         restart({'ANYSEEK_RECORD_FAULT': fault, 'ANYSEEK_RECORD_FAULT_NONCE': new['operation_id']['nonce']})
-        code = 429 if fault == 'busy_before_append' else 503
-        result = call('POST', path + '/ingest', {'records': commands}, status=code)
-        expected = ['committed', 'rejected', 'not_attempted' if code == 429 else 'outcome_unknown', 'not_attempted', 'not_attempted']
-        assert [r['code'] for r in result['results']] == expected, result
-        if code == 503:
-            progress = client.ingest_progress('committed')
+        result = submit(commands)
+        assert result['results'][0]['receipt'] == receipt
+        assert result['results'][1]['code'] == 'conflict', result
+        assert result['results'][2]['code'] == outcome, result
+        if outcome == 'busy':
+            assert [r['code'] for r in result['results'][3:]] == ['conflict', 'applied'], result
+        else:
+            assert [r['code'] for r in result['results'][3:]] == ['not_attempted', 'not_attempted'], result
+            progress = client.index_progress('committed')
             assert progress['recovery_required'] and progress['committed_seq'] is None, progress
-        # The client must return the entire 429/503 envelope, not discard receipts.
-        again = client.ingest('committed', commands)
-        assert len(again['results']) == len(commands), again
         restart({})
-        retried = client.ingest('committed', commands)
-        assert [r['code'] for r in retried['results']] == ['committed', 'rejected', 'committed', 'rejected', 'committed'], retried
+        retried = submit(commands)
+        assert [r['code'] for r in retried['results']] == ['applied', 'conflict', 'applied', 'conflict', 'applied'], retried
         assert retried['results'][0]['receipt'] == receipt
         assert client.operation_status('committed', new['operation_id'])['receipt'] == retried['results'][2]['receipt']
-    print('PASS committed ingest HTTP faults: paused indexes, disconnect, 429/503 item scopes, original-id restart recovery', flush=True)
+    print('PASS batch HTTP faults: disconnect, busy and uncertain item scopes, original-id restart recovery', flush=True)

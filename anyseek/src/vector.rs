@@ -505,6 +505,16 @@ pub(crate) fn normalize_external_cosine(
     }
 }
 
+pub(crate) fn score_normalization(is_i8: bool, quantization: Quantization, similarity: VectorSimilarity) -> f32 {
+    if is_i8 && (quantization == Quantization::None
+        || (quantization == Quantization::ScalarQuantizationI8 && similarity == VectorSimilarity::Cosine))
+    {
+        SIMILARITY_NORMALIZATION_64_I8
+    } else {
+        1.0
+    }
+}
+
 pub(crate) fn uses_vector_scale(quantization: Quantization, similarity: VectorSimilarity) -> bool {
     quantization != Quantization::None
         && (similarity != VectorSimilarity::Cosine || quantization == Quantization::TurboQuantI8)
@@ -563,8 +573,8 @@ pub(crate) struct TopK<'a> {
     full_scans: usize,
 }
 
-impl TopK<'_> {
-    fn charge_selection(&self, work: Option<&QueryWork>) -> Result<(), RecordError> {
+impl<'a> TopK<'a> {
+    pub(crate) fn charge_selection(&self, work: Option<&QueryWork>) -> Result<(), RecordError> {
         if let Some(work) = work {
             // push can scan every retained item, plus two rank comparisons.
             work.charge(self.len + 2)?;
@@ -572,7 +582,7 @@ impl TopK<'_> {
         Ok(())
     }
 
-    fn new(
+    pub(crate) fn new(
         k: usize,
         similarity_threshold_option: Option<f32>,
         vector_similarity: VectorSimilarity,
@@ -618,9 +628,14 @@ impl TopK<'_> {
         }
     }
 
+    pub(crate) fn with_keys(mut self, keys: &'a [String]) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn push(
+    pub(crate) fn push(
         &mut self,
         doc_id: usize,
         field_id: u32,
@@ -719,7 +734,61 @@ impl TopK<'_> {
             false
         }
     }
+    pub(crate) fn into_result(
+        mut self,
+        similarity: VectorSimilarity,
+        normalization: f32,
+        work: Option<&QueryWork>,
+    ) -> Result<ResultObject, RecordError> {
+        let keys = self.keys;
+        let compare = |a: &Item, b: &Item| {
+            crate::active::rank_with_keys(keys, b.score, b.doc_id, a.score, a.doc_id)
+        };
+        let items = &mut self.items[..self.len];
+        if let Some(work) = work {
+            crate::search::sort_with_work(items, work, compare)?;
+            work.charge(items.len())?;
+        } else {
+            items.sort_by(compare);
+        }
+        #[cfg(feature = "vb")]
+        let scale = |score: f32| if similarity == VectorSimilarity::Euclidean {
+            -score
+        } else {
+            ((score * normalization) + 1.0) * 0.5
+        };
+        #[cfg(not(feature = "vb"))]
+        let _ = (similarity, normalization);
+        let results = items.iter().map(|item| min_heap::Result {
+            doc_id: item.doc_id,
+            score: item.score,
+            #[cfg(feature = "vb")]
+            field_id: item.field_id,
+            #[cfg(feature = "vb")]
+            chunk_id: item.chunk_id,
+            #[cfg(feature = "vb")]
+            level_id: item.level_id,
+            #[cfg(feature = "vb")]
+            cluster_id: item.cluster_id,
+            #[cfg(feature = "vb")]
+            cluster_score: scale(item.cluster_score),
+            #[cfg(feature = "vb")]
+            vector_score: scale(item.score),
+            #[cfg(feature = "vb")]
+            lexical_score: 0.0,
+            #[cfg(feature = "vb")]
+            source: ResultSource::Vector,
+        }).collect();
+        Ok(ResultObject {
+            results,
+            result_count: self.len,
+            result_count_total: self.result_count_total,
+            observed_vector_count: self.observed_vector_count,
+            ..Default::default()
+        })
+    }
 }
+
 
 impl VectorSegment {
     pub(crate) async fn index_vector_segment(&mut self, doc_id: usize, document: &Document) {
@@ -1487,8 +1556,6 @@ impl SearchVectorSegment for VectorSegmentArc {
         selected: Option<SelectedVectorRows<'_>>,
         shared_matches: Option<&mut Option<FacetMatches>>,
     ) -> Result<ResultObject, RecordError> {
-        let mut result_object: ResultObject = Default::default();
-
         let shard_ref = self.read().await;
         if shard_ref.failed { return Err(RecordError::RecoveryRequired); }
         let prefix = selected.and_then(|rows| rows.prefix);
@@ -1520,7 +1587,7 @@ impl SearchVectorSegment for VectorSegmentArc {
         let non_affine = shard_ref.max_vector_value == f32::MIN;
 
         if !shard_ref.is_vector_indexing || indexed_vectors == 0 {
-            return Ok(result_object);
+            return Ok(ResultObject::default());
         }
 
         let mut field_filter_set: AHashSet<u16> = AHashSet::new();
@@ -1550,14 +1617,9 @@ impl SearchVectorSegment for VectorSegmentArc {
 
         // Only raw I8 and scalar-quantized cosine use the fixed 127^2 scale.
         // F32 and scale-restored quantized similarities use floating-point units.
-        let similarity_normalization = if vector_type == Precision::I8
-            && (shard_ref.quantization == Quantization::None
-                || (shard_ref.quantization == Quantization::ScalarQuantizationI8
-                    && vector_similarity == VectorSimilarity::Cosine)) {
-            SIMILARITY_NORMALIZATION_64_I8
-        } else {
-            1.0
-        };
+        let similarity_normalization = score_normalization(
+            vector_type == Precision::I8, shard_ref.quantization, vector_similarity,
+        );
         let mut top_k = TopK::new(length, similarity_threshold, vector_similarity, similarity_normalization);
         top_k.keys = shard_ref.active.as_ref().map(|active| active.keys.as_slice());
         let mut matches = shared_matches.and_then(|matches| {
@@ -1801,52 +1863,8 @@ impl SearchVectorSegment for VectorSegmentArc {
         }
 
         if let Some(work) = work { work.charge(0)?; }
-        let compare = |a: &Item, b: &Item| shard_ref.rank(b.score, b.doc_id, a.score, a.doc_id);
-        let items = &mut top_k.items[..top_k.len];
-        if let Some(work) = ann_work {
-            crate::search::sort_with_work(items, work, compare)?;
-            work.charge(items.len())?;
-        } else {
-            items.sort_by(compare);
-        }
-
-        for item in top_k.items[..top_k.len].iter() {
-            let result = min_heap::Result {
-                doc_id: item.doc_id,
-                score: item.score,
-                #[cfg(feature = "vb")]
-                field_id: item.field_id,
-                #[cfg(feature = "vb")]
-                chunk_id: item.chunk_id,
-                #[cfg(feature = "vb")]
-                level_id: item.level_id,
-                #[cfg(feature = "vb")]
-                cluster_id: item.cluster_id,
-                #[cfg(feature = "vb")]
-                cluster_score: if shard_ref.vector_similarity == VectorSimilarity::Euclidean {
-                    -item.cluster_score
-                } else {
-                    ((item.cluster_score * similarity_normalization) + 1.0) * 0.5
-                },
-                #[cfg(feature = "vb")]
-                vector_score: if shard_ref.vector_similarity == VectorSimilarity::Euclidean {
-                    -item.score
-                } else {
-                    ((item.score * similarity_normalization) + 1.0) * 0.5
-                },
-                #[cfg(feature = "vb")]
-                lexical_score: 0.0,
-                #[cfg(feature = "vb")]
-                source: ResultSource::Vector,
-            };
-            result_object.results.push(result);
-        }
-
-        result_object.result_count = top_k.len;
-        result_object.result_count_total = top_k.result_count_total;
-        result_object.observed_vector_count = top_k.observed_vector_count;
+        let mut result_object = top_k.into_result(vector_similarity, similarity_normalization, ann_work)?;
         result_object.observed_cluster_count = observed_cluster_count;
-
         Ok(result_object)
     }
 }

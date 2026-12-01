@@ -52,7 +52,7 @@ N-gram 是相邻两个或三个词项组成的索引项，用于词法短语检�
 
 生产 Tantivy 评分保留 BM25F/Bm25fProximity、字段 boost、k1/b 与解码长度量化。Shared 使用共享平均长度，PerField 将各字段分母改为该字段非空解码长度的平均值；空总体使用 1。词项 DF 按同一读取 cut 的活动 Record 群体跨字段、tail 与冻结组件统计，退休记录不参与。
 
-TTL 在 Top-K 前排除过期候选；后台回收退休其索引行之前，这些行仍可能影响语料统计。元数据过滤只限制候选，不重定义统计总体。同步/异步可见性以[Record 契约](record-model.md)为准，checkpoint 和原生 commit 不建立第二个业务可见性开关。
+TTL 在 Top-K 前排除过期候选；后台回收退休其索引行之前，这些行仍可能影响语料统计。元数据过滤限制候选，语料统计仍按所选视图计算。本地无归档集合的查询可以合并已发布索引和已提交尾段，以读取成功回执覆盖的写入。写入确认和索引进度见 [Record 契约](record-model.md)。
 
 独立公式 oracle 位于 `anyseek/tests/common/ngram_oracle.rs` 与 `anyseek/tests/lexical_correctness.rs`，覆盖 boost、不等 DF、Shared/PerField 与持久化状态。
 

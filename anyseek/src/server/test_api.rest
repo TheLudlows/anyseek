@@ -56,6 +56,10 @@ Content-Type: application/json
 
 {"writes":[{"operation_id":{"epoch":{{epoch}},"nonce":"rest-batch-2"},"record_id":"r2","expected":"Absent","document":{"body":"hello world","category":"note"}}]}
 
+### Read the commit sequence and both index sequences
+GET {{base_url}}/api/v1/index/{{collection_id}}/ingest
+apikey: {{api_key}}
+
 ### Filter and project; results are hits[].record
 POST {{base_url}}/api/v1/index/{{collection_id}}/query
 apikey: {{api_key}}

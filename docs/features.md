@@ -16,7 +16,7 @@ HTTP/Web UI 数据请求统一由服务内部的 Record/catalog 处理；旧低�
 | 身份和写入 | 稳定 Record ID、版本条件、墓碑、防 ABA、原 operation_id 重试 |
 | 原始数据 | 权威状态保留完整 Document 和原始向量；schema.store 控制查询投影，不控制原始数据持久保存 |
 | 浏览 | 空查询浏览活动记录，包括纯向量 collection；iterator 按稳定 ID 分页，visible_seq 改变或跨越视图最早 TTL 使 cursor 失效 |
-| 持久化 | 本地 Segment + tail，或 SQLite/S3 对象提交、远端 checkpoint 与 GC；同步写入 durable + visible；异步索引入口返回持久业务结果；真实 S3/系统断电尚待验收 |
+| 持久化 | 本地 Segment 与提交尾段，或 SQLite/S3 对象提交、远端 checkpoint 与 GC。无归档的本地写入在持久化且普通查询可见后确认。真实 S3 和系统断电尚待验收 |
 | 服务认证与租户命名空间 | 用户权限由上游网关处理；AnySeek 校验服务凭据，按可信租户头隔离集合、备份及回执，不注册或签发租户 Key |
 | 备份 | collection 独立快照、备份退役、完整 service/catalog 备份、新未启动根恢复 |
 

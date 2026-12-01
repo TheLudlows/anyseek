@@ -46,7 +46,7 @@ for (const language of ['zh', 'en'] as const) {
   });
 }
 
-test('ingest acknowledgement replaces the old snapshot without claiming new writes are searchable', async ({page}) => {
+test('batch receipt refreshes index status while consumers are still behind', async ({page}) => {
   const collection={id:'docs',name:'docs',schema:[],statistics:{active_records:0},limits:{}};
   const operation={epoch:Math.floor(Date.now()/86400000),nonce:'original-operation'};
   const original='{"operation_id":'+JSON.stringify(operation)+',"record_id":"original-record","expected":"Absent","document":{"n":9007199254740993}}';
@@ -55,15 +55,14 @@ test('ingest acknowledgement replaces the old snapshot without claiming new writ
   const gate=new Promise<void>(resolve=>{release=resolve;});
   await page.route('**/api/v1/**',async route=>{
     const path=new URL(route.request().url()).pathname;
-    if(path.endsWith('/ingest')) {
-      if(route.request().method()==='POST') {
-        posted=route.request().postData()!;
-        await gate;
-        committed=1;
-        return route.fulfill({json:{results:[{code:'committed',operation_id:operation,receipt:{record_id:'original-record',seq:1}}]}});
-      }
-      return route.fulfill({json:{committed_seq:committed,lexical_seq:0,vector_seq:0,index_error:null,recovery_required:false}});
+    if(path.endsWith('/batch')) {
+      posted=route.request().postData()!;
+      await gate;
+      committed=1;
+      return route.fulfill({json:{results:[{code:'applied',operation_id:operation,receipt:{record_id:'original-record',seq:1}}]}});
     }
+    if(path.endsWith('/ingest'))
+      return route.fulfill({json:{committed_seq:committed,lexical_seq:0,vector_seq:0,index_error:null,recovery_required:false}});
     return route.fulfill({json:path.endsWith('/iterator')?{records:[],next:null}:path.endsWith('/index')?[collection]:collection});
   });
   await page.goto('/');
@@ -80,9 +79,9 @@ test('ingest acknowledgement replaces the old snapshot without claiming new writ
   await dialog.getByRole('button',{name:'重试原始写入'}).click();
   await expect.poll(()=>posted).not.toBe('');
   await expect(dialog.getByRole('region',{name:'运行状态'})).toHaveCount(0);
-  expect(posted).toBe('{"records":['+original+']}');
+  expect(posted).toBe('{"writes":['+original+']}');
   release();
-  await expect(dialog).toContainText('已确认提交 1 条，索引正在异步更新。');
+  await expect(dialog).toContainText('已确认写入 1 条，回执已持久化。');
   await expect(dialog).toContainText('索引尚未追平');
   await expect(dialog).not.toContainText('索引已追平此提交快照');
 });

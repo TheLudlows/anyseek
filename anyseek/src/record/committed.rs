@@ -1,6 +1,7 @@
 //! Ordered non-atomic commits with synchronous or asynchronous index publication.
 use super::write::IndexDelivery;
 use super::*;
+use std::borrow::Cow;
 mod independent;
 pub use independent::IndependentItem;
 
@@ -40,12 +41,14 @@ pub struct CommittedProgress {
 }
 impl RecordPartition {
     /// Commit independent commands in order, continuing after business rejection.
-    /// Cancellation does not cancel the owned execution. Indexing is asynchronous.
+    /// Local collections with archiving disabled make confirmed commands visible
+    /// to ordinary queries before both indexes catch up. Other backends confirm
+    /// the durable canonical result. Cancelling the waiter preserves accepted work.
     pub async fn commit_writes(
         &self,
         requests: Vec<RecordWrite>,
     ) -> Result<CommittedBatch, RecordError> {
-        enqueue(self.clone(), requests).await
+        enqueue(self.clone(), Cow::Owned(requests), IndexDelivery::Asynchronous).await
     }
     /// Commit up to 64 independent commands and publish both indexes before
     /// confirming new receipts. Definite rejections do not end the batch;
@@ -98,17 +101,25 @@ impl Queue {
 }
 struct Queued {
     requests: Vec<RecordWrite>,
+    delivery: IndexDelivery,
     count: usize,
     bytes: usize,
     reply: tokio::sync::oneshot::Sender<Result<CommittedBatch, RecordError>>,
     _memory: crate::storage::build_budget::MemoryLease,
 }
-pub(super) async fn enqueue(
+async fn enqueue(
     partition: RecordPartition,
-    requests: Vec<RecordWrite>,
+    requests: Cow<'_, [RecordWrite]>,
+    delivery: IndexDelivery,
 ) -> Result<CommittedBatch, RecordError> {
     let bytes = request_bytes(&requests)?;
-    let memory = crate::storage::build_budget::reserve_memory(bytes as u64)
+    // A borrowed window belongs to a request that may still need to retry its
+    // known-unattempted suffix. Charge the owned copy before creating it.
+    let estimated_memory = match &requests {
+        Cow::Borrowed(_) => bytes as u64 * 32,
+        Cow::Owned(_) => bytes as u64,
+    };
+    let memory = crate::storage::build_budget::reserve_memory(estimated_memory)
         .map_err(|_| RecordError::Busy)?;
     let (reply, receive) = tokio::sync::oneshot::channel();
     {
@@ -123,7 +134,8 @@ pub(super) async fn enqueue(
         queue.bytes += bytes;
         let count = requests.len();
         queue.pending.push_back(Queued {
-            requests,
+            requests: requests.into_owned(),
+            delivery,
             count,
             bytes,
             reply,
@@ -198,8 +210,9 @@ async fn run_queue(partition: RecordPartition) -> Vec<Delivery> {
                 queue.running = false;
                 return Vec::new();
             };
+            let delivery = first.delivery;
             let mut group = vec![first];
-            while !queue.pending.is_empty() {
+            while queue.pending.front().is_some_and(|request| request.delivery == delivery) {
                 group.push(queue.pending.pop_front().unwrap());
             }
             group
@@ -212,13 +225,13 @@ async fn run_queue(partition: RecordPartition) -> Vec<Delivery> {
         if partition.inner.lock().await.journal.root().join(".test-committed-panic").exists() {
             panic!("injected committed worker panic before publication");
         }
-        let result = execute(partition.clone(), requests).await;
+        let bytes = group.iter().map(|request| request.bytes).sum::<usize>();
+        let result = execute(&partition, &requests, bytes, group[0].delivery).await;
         #[cfg(feature = "fault-injection")]
         if partition.inner.lock().await.journal.root().join(".test-committed-panic-after-publication").exists() {
             panic!("injected committed worker panic after publication");
         }
         let count = group.iter().map(|r| r.count).sum::<usize>();
-        let bytes = group.iter().map(|r| r.bytes).sum::<usize>();
         let mut replies = Vec::new();
         match result {
             Ok(batch) => {
@@ -272,14 +285,14 @@ async fn run_queue(partition: RecordPartition) -> Vec<Delivery> {
 fn request_bytes(requests: &[RecordWrite]) -> Result<usize, RecordError> {
     if requests.is_empty() || requests.len() > 64 {
         return Err(RecordError::Rejected(
-            "ingest requires 1..64 commands".into(),
+            "write window requires 1..64 commands".into(),
         ));
     }
     requests.iter().try_fold(0usize, |total, request| {
         total
             .checked_add(checkpoint_codec::json_length(request)?)
             .filter(|n| *n <= 4 * 1024 * 1024)
-            .ok_or_else(|| RecordError::Rejected("ingest exceeds 4 MiB".into()))
+            .ok_or_else(|| RecordError::Rejected("write window exceeds 4 MiB".into()))
     })
 }
 #[cfg(test)]
@@ -288,17 +301,18 @@ impl RecordPartition {
         self.committed_queue.lock().unwrap().records
     }
 }
-pub(super) async fn execute(
-    partition: RecordPartition,
-    requests: Vec<RecordWrite>,
+async fn execute(
+    partition: &RecordPartition,
+    requests: &[RecordWrite],
+    bytes: usize,
+    delivery: IndexDelivery,
 ) -> Result<CommittedBatch, RecordError> {
     // run_queue already owns this request, its resource context and activity.
-    // Keep the former executor budget and panic boundary without another task.
-    let bytes = request_bytes(&requests)?;
+    // Keep the executor budget and panic boundary in the same task.
     let _memory = crate::storage::build_budget::reserve_memory(bytes as u64)
         .map_err(|_| RecordError::Busy)?;
     use futures::FutureExt;
-    std::panic::AssertUnwindSafe(execute_owned(&partition, &requests, IndexDelivery::Asynchronous))
+    std::panic::AssertUnwindSafe(execute_owned(partition, requests, delivery))
         .catch_unwind().await
         .map_err(|_| RecordError::OutcomeUnknown("Record batch owner unwound".into()))
 }

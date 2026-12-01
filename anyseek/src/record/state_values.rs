@@ -326,7 +326,24 @@ impl PreviousRow {
         }
     }
 }
-type RecentRows = BTreeMap<String, Shared<Record>>;
+pub(super) type RecentRows = rpds::RedBlackTreeMapSync<String, Shared<Record>>;
+
+/// Own the exact directory selected by a query. The tree shares untouched
+/// paths, and each retained Record continues to own its body reservation.
+pub(super) struct RecordSnapshot {
+    base: Option<Arc<state_rows::Base>>,
+    recent: RecentRows,
+    _memory: crate::resources::MemoryReservation,
+}
+
+impl RecordSnapshot {
+    pub(super) fn source(&self, id: &str) -> Result<RecordSource, RecordError> {
+        if let Some(row) = self.recent.get(id) {
+            return Ok(RecordSource::Recent(row.clone()));
+        }
+        self.base.clone().map(RecordSource::Sealed).ok_or(RecordError::Busy)
+    }
+}
 
 /// O(1) pin of the committed directory. Readers select a single source under
 /// the publication fence, then keep only that row or the sealed package.
@@ -371,6 +388,17 @@ pub(super) enum RecordSource {
     Sealed(Arc<state_rows::Base>),
 }
 impl RecordSource {
+    pub(super) fn pinned(
+        base: Option<&Arc<state_rows::Base>>,
+        suffix: &[Shared<Record>],
+        id: &str,
+    ) -> Result<Self, RecordError> {
+        match suffix.binary_search_by(|row| row.record_id.as_str().cmp(id)) {
+            Ok(index) => Ok(Self::Recent(suffix[index].clone())),
+            Err(_) => base.cloned().map(Self::Sealed).ok_or(RecordError::Busy),
+        }
+    }
+
     pub(super) fn find(&self, id: &str) -> Result<Option<CurrentRow<'_>>, RecordError> {
         match self {
             Self::Recent(row) => Ok(Some(CurrentRow::Recent(Cow::Borrowed(row)))),
@@ -495,6 +523,9 @@ impl Records {
     pub(super) fn has_sealed_base(&self) -> bool {
         self.base.is_some()
     }
+    pub(super) fn sealed_base(&self) -> Option<&Arc<state_rows::Base>> {
+        self.base.as_ref()
+    }
     pub(super) fn event_time_base(&self) -> Option<&Arc<state_rows::Base>> {
         self.base.as_ref().filter(|base| base.event_time.is_some())
     }
@@ -508,13 +539,22 @@ impl Records {
         self.values.read().map_err(|_| RecordError::RecoveryRequired)
     }
 
+    pub(super) fn snapshot(&self) -> Result<RecordSnapshot, RecordError> {
+        let recent = self.recent_rows()?;
+        // Reserve metadata for every node this reader could retain. The
+        // estimate includes the entry, pointers and the key (up to 256 bytes).
+        let bytes = (recent.size() as u64 + 1) * 512;
+        let memory = build_budget::admit_memory(bytes, crate::resources::Scope::current().as_ref())?;
+        Ok(RecordSnapshot { base: self.base.clone(), recent: recent.clone(), _memory: memory })
+    }
+
     pub(super) fn lookup(&self) -> RecordLookup {
         RecordLookup { base: self.base.as_ref().map(Arc::downgrade), recent: Arc::downgrade(&self.values) }
     }
 
     #[cfg(test)]
     pub(super) fn recent_count(&self) -> usize {
-        self.recent_rows().unwrap().len()
+        self.recent_rows().unwrap().size()
     }
     pub(super) fn from_base(base: state_rows::Base) -> Result<Self, RecordError> {
         let mut result = Self::default();
@@ -789,8 +829,9 @@ impl Records {
                 .ok_or(RecordError::Busy)?;
             self.count = self.count.checked_add(1).ok_or(RecordError::Busy)?;
         }
-        let previous = self.values.write().map_err(|_| RecordError::RecoveryRequired)?
-            .insert(id, value);
+        let mut recent = self.values.write().map_err(|_| RecordError::RecoveryRequired)?;
+        let previous = recent.get(id.as_str()).cloned();
+        recent.insert_mut(id, value);
         self.bytes = bytes;
         if let Some(prepared) = prepared_ttl {
             self.deadlines.insert(prepared);

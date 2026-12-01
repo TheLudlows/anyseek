@@ -97,7 +97,6 @@ impl RetrievalView {
         let input=input.checked_mul(32).ok_or_else(||storage("component input estimate overflow"))?;
         index_consumers::ComponentCredit::from_estimates(&admission,input,retained,&record.record_id)
     }
-    pub(super) fn attach_cursors(&mut self,cursors:Arc<index_consumers::Cursors>){self.cursors=Some(cursors);}
     /// Checkpoint file transactions must not contend with this view's own
     /// materializers for the same subject's bounded native I/O permits.
     pub(super) async fn join_materializers(&self)->Result<(),RecordError>{
@@ -317,6 +316,11 @@ impl RetrievalView {
         self.frozen_through
     }
 
+    // Both consumers may be behind the ordinals reserved by a durable batch.
+    pub(super) fn submitted_tail_rows(&self) -> usize {
+        self.reserved_rows.unwrap_or(0)
+    }
+
     pub(super) async fn stable_tail_path(&self, root: &Path) -> Option<PathBuf> {
         let path = PathBuf::from(&self.tail.read().await.index_path_string);
         let name = path.file_name()?.to_str()?;
@@ -457,11 +461,22 @@ impl RetrievalView {
     pub(super) fn abort_batch(&mut self) {
         self.batch=false; self.batch_inputs.clear(); self.batch_vectors.clear();
     }
-    pub(super) async fn finish_batch(&mut self,sequence:u64,_cursors:Arc<index_consumers::Cursors>) -> Result<(),RecordError> {
-        self.batch=false;
-        self.publish_batch_prefix(sequence).await
+    pub(super) async fn admit_batch_publication(&mut self) -> Result<(), RecordError> {
+        // The partition writer is the only producer. Consumers can only free
+        // space until this writer submits its durable batch.
+        self.initialize_async().await?;
+        self.lexical.as_ref().ok_or(RecordError::RecoveryRequired)?.admit()?;
+        self.vector.as_ref().ok_or(RecordError::RecoveryRequired)?.admit()
     }
-    pub(super) async fn publish_batch_prefix(&mut self,sequence:u64) -> Result<(),RecordError> {
+    pub(super) async fn finish_batch(&mut self, sequence: u64, wait_for_indexes: bool) -> Result<(), RecordError> {
+        self.batch = false;
+        self.publish_batch_prefix(sequence).await?;
+        if wait_for_indexes {
+            self.drain_indexes().await?;
+        }
+        Ok(())
+    }
+    async fn publish_batch_prefix(&mut self,sequence:u64) -> Result<(),RecordError> {
         self.initialize_async().await?;
         self.lexical.as_ref().ok_or(RecordError::RecoveryRequired)?.submit(std::mem::take(&mut self.batch_inputs),sequence)?;
         self.vector.as_ref().ok_or(RecordError::RecoveryRequired)?.submit(std::mem::take(&mut self.batch_vectors),sequence)

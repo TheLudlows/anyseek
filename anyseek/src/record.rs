@@ -1646,13 +1646,22 @@ impl RecordPartition {
         })
         .await
     }
-    /// Retrieve independent cache observations, then revalidate current records.
+    /// Search the partition and return validated Record results.
     pub async fn query(&self, query: RecordQuery) -> Result<RecordSearch, RecordError> {
-        self.query_output(query, None, None).await
+        self.query_output(query, None).await
     }
     pub(crate) async fn query_output(
-        &self, query: RecordQuery, fields: Option<Vec<String>>, request_id: Option<&str>,
+        &self, query: RecordQuery, fields: Option<Vec<String>>,
     ) -> Result<RecordSearch, RecordError> {
+        let (result, expiry) = self.query_with_delivery(query, fields, None).await?;
+        if let Some(expiry) = expiry {
+            expiry.check()?;
+        }
+        Ok(result)
+    }
+    pub(crate) async fn query_with_delivery(
+        &self, query: RecordQuery, fields: Option<Vec<String>>, request_id: Option<&str>,
+    ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
         let permit = self.admission.clone().try_acquire_owned().map_err(|_| {
             query::observe_busy(request_id, "partition_admission", RecordError::Busy)
         })?;

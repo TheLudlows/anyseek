@@ -1,6 +1,7 @@
 //! Shared bounded Record execution. Successful results are durable business decisions.
 //! Index publication can be synchronous or asynchronous; both use the same canonical commit path.
 use super::*;
+use crate::record::lexical::runtime_query::{MAX_OVERLAY_BYTES, MAX_OVERLAY_ROWS};
 use futures::FutureExt;
 mod planning;
 mod persistence;
@@ -35,7 +36,7 @@ impl From<RecordError> for BatchFailure {
         }
     }
 }
-fn requires_recovery(error: &RecordError) -> bool {
+pub(super) fn requires_recovery(error: &RecordError) -> bool {
     matches!(
         error,
         RecordError::RecoveryRequired
@@ -83,10 +84,29 @@ impl<'a> BoundedInputs<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexDelivery {
     Synchronous,
     Asynchronous,
+}
+
+/// Capacity held by the writer for a complete queryable publication.
+#[derive(Default)]
+pub(super) struct TailBudget {
+    bytes: usize,
+    rows: usize,
+}
+
+impl TailBudget {
+    pub(super) fn fits(&self, bytes: usize, rows: usize) -> bool {
+        self.bytes.saturating_add(bytes) <= MAX_OVERLAY_BYTES
+            && self.rows.saturating_add(rows) <= MAX_OVERLAY_ROWS
+    }
+
+    fn add(&mut self, bytes: usize, rows: usize) {
+        self.bytes += bytes;
+        self.rows += rows;
+    }
 }
 
 // This borrow is the ordinary write's basis proof. The owned writer was acquired
@@ -180,7 +200,7 @@ impl RecordPartition {
                     return Err(RecordError::RecoveryRequired);
                 }
                 inner.observe_time()?;
-                inner.index.attach_cursors(partition.indexes.clone());
+                let base_seq = inner.state.seq;
                 let synchronous = !matches!(delivery, IndexDelivery::Asynchronous);
                 if synchronous {
                     inner.index.drain_indexes().await?;
@@ -190,7 +210,7 @@ impl RecordPartition {
                     .begin_batch(partition.indexes.clone(), Arc::downgrade(&partition.inner))
                     .await?;
                 drop(inner);
-                let prepared = partition.prepare_batch(&writer, requests).await;
+                let prepared = partition.prepare_batch(&writer, requests, delivery).await;
                 inner = partition.inner.lock().await;
                 if let Ok(prepared) = &prepared {
                     scope.replayed = prepared
@@ -247,33 +267,25 @@ impl RecordPartition {
                         stop: Some(error),
                     },
                 };
-                // Consumers do not acquire Inner. Synchronous batches join them
-                // under this guard; asynchronous ingestion returns after submission.
-                inner
-                    .output
-                    .write()
-                    .map_err(|_| RecordError::RecoveryRequired)?
-                    .fenced = true;
                 let sequence = inner.state.seq;
-                let publication = async {
-                    inner.index.finish_batch(sequence, partition.indexes.clone()).await?;
-                    if synchronous {
-                        // The owned writer and output fence survive cancellation
-                        // and remain held until both consumers have published.
-                        inner.index.drain_indexes().await?;
+                if sequence == base_seq {
+                    // Replays and refused writes already have a submitted cut.
+                    if partition.indexes.error().is_some() {
+                        inner.fence_failed_write();
+                        return Err(RecordError::RecoveryRequired);
                     }
-                    Ok::<_, RecordError>(())
-                }.await;
-                if let Err(error) = publication {
-                    inner.healthy = false;
-                    log::error!(
-                        "Record batch publication failed at sequence {}: {:?}",
-                        inner.state.seq,
-                        error
-                    );
-                    return Err(RecordError::DurablePending(inner.state.seq));
+                    inner.index.abort_batch();
+                } else {
+                    // Synchronous callers join the same publication that local
+                    // queryable writes let the consumers complete in the background.
+                    inner.output.write().map_err(|_| RecordError::RecoveryRequired)?.fenced = true;
+                    if let Err(error) = inner.index.finish_batch(sequence, synchronous).await {
+                        inner.fence_failed_write();
+                        log::error!("Record batch publication failed at sequence {sequence}: {error:?}");
+                        return Err(RecordError::DurablePending(sequence));
+                    }
+                    inner.publish_point_view(Some(false))?;
                 }
-                inner.publish_point_view(Some(false))?;
                 interrupted.map_or(Ok(batch), Err)
             })
             .catch_unwind()
@@ -304,7 +316,74 @@ impl RecordPartition {
 }
 
 impl Inner {
-    fn fence_failed_write(&mut self) {
+    pub(super) fn supports_queryable_tail(&self) -> bool {
+        self.remote.is_none() && self.archive.is_none()
+    }
+
+    pub(super) async fn tail_budget(&self) -> Result<TailBudget, RecordError> {
+        let rows = self.index.submitted_tail_rows();
+        if rows > MAX_OVERLAY_ROWS {
+            // A cold rebuild can fill the initial component. Seal it before
+            // admitting new work against a bounded tail.
+            return Ok(TailBudget { bytes: 0, rows });
+        }
+        let segments = self.index.component_count().await;
+        let recent = self.state.records.recent_rows()?;
+        let bytes = self.ordinary_tail_rows(&recent, segments).try_fold(0usize, |total, row| {
+            total.checked_add(row?.wire_bytes()).ok_or(RecordError::Busy)
+        })?;
+        Ok(TailBudget { bytes, rows })
+    }
+
+    pub(super) async fn admit_write_tail(
+        &mut self,
+        cursors: &index_consumers::Cursors,
+        tail: &mut Option<TailBudget>,
+        (component_bytes, component_rows): (u64, usize),
+        (record_bytes, record_rows): (usize, usize),
+        may_rotate: bool,
+    ) -> Result<(), RecordError> {
+        let fits = |tail: &Option<TailBudget>| tail.as_ref().is_none_or(|tail| tail.fits(record_bytes, record_rows));
+        if fits(tail) && self.index.can_admit(component_bytes, component_rows).await {
+            return Ok(());
+        }
+        if may_rotate {
+            // Never stall a tail admission refusal on an unindexed prefix.
+            if tail.is_some() && !cursors.caught_up(self.state.seq) {
+                return Err(RecordError::Busy);
+            }
+            self.maintain_index_tail().await?;
+            if let Some(tail) = tail {
+                *tail = TailBudget::default();
+            }
+        }
+        if fits(tail) && self.index.can_admit(component_bytes, component_rows).await {
+            Ok(())
+        } else {
+            Err(RecordError::Busy)
+        }
+    }
+
+    pub(super) async fn reserve_write_index(
+        &self,
+        record: &Record,
+        growth: u64,
+    ) -> Result<Option<(lexical::memory::Admission, index_consumers::ComponentCredit)>, RecordError> {
+        let Some(document) = &record.document else { return Ok(None) };
+        let component = self.index.reserve_component(record, &self.config).await?;
+        let owner = self.journal.owner_guard();
+        let lexical = if growth <= crate::storage::build_budget::EXPLICIT_BUFFERS {
+            lexical::memory::Admission::Visible(
+                self.index.reserve_visible(document, &self.config, &record.record_id, owner).await?,
+            )
+        } else {
+            // Reserve native progress even while earlier work owns visible credits.
+            lexical::memory::Admission::Fallback(self.index.reserve_fallback(record, owner).await?)
+        };
+        Ok(Some((lexical, component)))
+    }
+
+    pub(super) fn fence_failed_write(&mut self) {
         self.healthy = false;
         self.index.abort_batch();
         if let Ok(mut output) = self.output.write() {
@@ -318,6 +397,7 @@ impl RecordPartition {
         &self,
         writer: &'writer tokio::sync::OwnedMutexGuard<()>,
         requests: &[RecordWrite],
+        delivery: IndexDelivery,
     ) -> Result<PreparedBatch<'writer>, RecordError> {
         // A guard from another partition cannot authorize this captured basis.
         if !Arc::ptr_eq(tokio::sync::OwnedMutexGuard::mutex(writer), &self.writer) {
@@ -344,6 +424,11 @@ impl RecordPartition {
         let mut journal_bytes = 0usize;
         let mut expires_at:Option<u64>=None;
         let mut container_bound = inner.state.container_bytes(snapshot)?;
+        let mut tail = if matches!(delivery, IndexDelivery::Asynchronous) && inner.supports_queryable_tail() {
+            Some(inner.tail_budget().await?)
+        } else {
+            None
+        };
         drop(inner);
         for request in requests {
             let plan = async {
@@ -413,14 +498,9 @@ impl RecordPartition {
                 let native = updates_total
                     .checked_add(updates)
                     .ok_or_else(|| storage("batch native bound overflow"))?;
-                if !inner.index.can_admit(total, native).await {
-                    if plans.is_empty() {
-                        inner.maintain_index_tail().await?;
-                    }
-                    if !inner.index.can_admit(total, native).await {
-                        return Err(RecordError::Busy);
-                    }
-                }
+                let record_bytes = prepared.record.document.as_ref().map_or(0, |_| prepared.record.wire_bytes());
+                inner.admit_write_tail(&self.indexes, &mut tail, (total, native),
+                    (record_bytes, updates), plans.is_empty()).await?;
                 // One physical frame per decision; account for every 24-byte header.
                 let physical = journal_bytes
                     .checked_add(bytes.len())
@@ -477,15 +557,9 @@ impl RecordPartition {
                 // TTL decision. Unrelated expired bodies await background GC.
                 let prior_deadline=input.previous
                     .filter(|r|temporal::visible(r,evaluation_time_ms)).and_then(|r|r.temporal.expire_at_ms);
-                if let Some(document)=&prepared.record.document {
-                    prepared.component=Some(inner.index.reserve_component(&prepared.record,&inner.config).await?);
-                    prepared.lexical=Some(if growth<=crate::storage::build_budget::EXPLICIT_BUFFERS {
-                        lexical::memory::Admission::Visible(inner.index.reserve_visible(document,&inner.config,&prepared.record.record_id,inner.journal.owner_guard()).await?)
-                    }else{
-                        // Later escrows must count this row even while an
-                        // asynchronous fallback has not published its base yet.
-                        lexical::memory::Admission::Fallback(inner.index.reserve_fallback(&prepared.record,inner.journal.owner_guard()).await?)
-                    });
+                if let Some((lexical, component)) = inner.reserve_write_index(&prepared.record, growth).await? {
+                    prepared.lexical = Some(lexical);
+                    prepared.component = Some(component);
                 }
                 let next_deadline=Some(&*prepared.record)
                     .filter(|r|r.document.is_some()).and_then(|r|r.temporal.expire_at_ms);
@@ -495,6 +569,12 @@ impl RecordPartition {
                 container_bound = container_bound.max(container);
                 growth_total = total;
                 updates_total = native;
+                // This writer owns the admitted prefix until WAL and publication.
+                // Count new live rows conservatively even when they replace a
+                // row in the same prefix. Retirements use the existing masks.
+                if let Some(tail) = &mut tail {
+                    tail.add(record_bytes, updates);
+                }
                 journal_bytes = physical;
                 publication.push(Some(prepared));
                 Ok(plan)
@@ -621,7 +701,6 @@ impl RecordPartition {
             .enumerate()
             .filter_map(|(i, result)| result.as_ref().ok().filter(|r| r.seq > base_seq).map(|_| i))
             .collect();
-        inner.index.attach_cursors(self.indexes.clone());
         persistence.commit(inner, &payloads, sequence).await?;
         #[cfg(feature = "fault-injection")]
         if let Some(path) = std::env::var_os("ANYSEEK_RECORD_BATCH_TRACE") {
@@ -695,7 +774,127 @@ async fn pause_write(root: &std::path::Path, stage: &str) {
 mod tests {
     use super::*;
     use crate::record::tests::{config, write};
+    use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn receipt_replays_and_full_cursor_queues_leave_the_partition_queryable() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("records");
+        let mut settings = config();
+        settings.max_operations = 512;
+        settings.max_journal_bytes = 32 * 1024 * 1024;
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let lanes = ["lexical", "vector"];
+        let gates = lanes.map(|lane| root.join(format!(".test-{lane}-consumer-pause")));
+        for gate in &gates {
+            std::fs::write(gate, b"pause").unwrap();
+        }
+        let seed = write("seed", "live", "alpha", ExpectedVersion::Absent);
+        let first = p.write_independent_batch(vec![seed.clone()]).await.unwrap();
+        let [IndependentItem::Applied(receipt)] = first.as_slice() else { panic!("{first:?}") };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for lane in lanes {
+                while !root.join(format!(".test-{lane}-consumer-started")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }).await.unwrap();
+
+        let capacity = index_consumers::MAX_PENDING_BATCHES;
+        for _ in 0..=capacity {
+            let replay = p.write_independent_batch(vec![seed.clone()]).await.unwrap();
+            assert!(matches!(&replay[..], [IndependentItem::Applied(replayed)] if replayed == receipt));
+        }
+        let delete = |i| {
+            let mut row = write(&format!("delete-{i}"), "deleted", "", ExpectedVersion::Any);
+            row.document = None;
+            row
+        };
+        for i in 0..capacity {
+            let result = p.write_independent_batch(vec![delete(i)]).await.unwrap();
+            assert!(matches!(&result[..], [IndependentItem::Applied(_)]), "{result:?}");
+        }
+        let next = delete(capacity);
+        let result = p.write_independent_batch(vec![next.clone()]).await.unwrap();
+        assert!(matches!(&result[..], [IndependentItem::Failed(RecordError::Busy)]), "{result:?}");
+        assert!(p.operation(&next.operation_id).await.unwrap().is_none());
+        let group = GroupReplace {
+            operation_id: OperationId::new("empty-group".into()),
+            group_id: "empty".into(),
+            expected_group_version: 0,
+            records: vec![],
+        };
+        assert_eq!(p.replace_group(group.clone()).await, Err(RecordError::Busy));
+        assert_eq!(p.group_version("empty").await.unwrap(), None);
+        let cut = capacity as u64 + 1;
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(cut), 0, 0));
+        let found = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!((found.visible_seq, found.count_total), (cut, 1));
+
+        for gate in &gates {
+            std::fs::remove_file(gate).unwrap();
+        }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        let result = p.write_independent_batch(vec![next]).await.unwrap();
+        assert!(matches!(&result[..], [IndependentItem::Applied(receipt)] if receipt.seq == cut + 1));
+        assert_eq!(p.replace_group(group).await.unwrap().seq, cut + 2);
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        super::super::tests::wait_maintenance_idle(&p).await;
+        p.finish_service_shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_ingest_refuses_full_tail_before_wal_and_retries_after_index_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("records");
+        let mut settings = config();
+        settings.max_record_bytes = 1024 * 1024;
+        settings.max_journal_bytes = 32 * 1024 * 1024;
+        let p = RecordPartition::create(&root, settings).await.unwrap();
+        let gates = ["lexical", "vector"].map(|lane| root.join(format!(".test-{lane}-consumer-pause")));
+        for gate in &gates {
+            std::fs::write(gate, b"pause").unwrap();
+        }
+        let request = |id| {
+            let mut row = write(id, id, "alpha", ExpectedVersion::Absent);
+            row.document.as_mut().unwrap().insert("payload".into(), "x".repeat(768 * 1024).into());
+            row
+        };
+        for (id, seq) in [("first", 1), ("second", 2)] {
+            let result = p.commit_writes(vec![request(id)]).await.unwrap();
+            assert!(matches!(&result.results[..], [CommittedItem::Committed(receipt)] if receipt.seq == seq), "{result:?}");
+        }
+        let third = request("third");
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(5), p.commit_writes(vec![third.clone()]))
+            .await.unwrap().unwrap();
+        assert!(matches!(&refused.results[..], [CommittedItem::NotAttempted])
+            && matches!(refused.stop, Some(RecordError::Busy)), "{refused:?}");
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(2), 0, 0));
+        assert!(p.operation(&third.operation_id).await.unwrap().is_none());
+        assert!(p.get("third").await.unwrap().is_none());
+
+        for gate in &gates { std::fs::remove_file(gate).unwrap(); }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        for gate in &gates { std::fs::write(gate, b"pause").unwrap(); }
+        let accepted = p.commit_writes(vec![third.clone()]).await.unwrap();
+        assert!(matches!(&accepted.results[..], [CommittedItem::Committed(receipt)] if receipt.seq == 3), "{accepted:?}");
+        let progress = p.committed_progress().await;
+        assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(3), 2, 2));
+        let found = p.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap();
+        assert_eq!(found.visible_seq, 3);
+        assert_eq!(found.hits.iter().map(|hit| hit.record.record_id.as_str()).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["first", "second", "third"]));
+        for gate in &gates { std::fs::remove_file(gate).unwrap(); }
+        p.inner.lock().await.index.drain_indexes().await.unwrap();
+        assert_eq!(p.operation(&third.operation_id).await.unwrap().unwrap().seq, 3);
+        super::super::tests::wait_maintenance_idle(&p).await;
+        p.finish_service_shutdown().await.unwrap();
+    }
 
     #[tokio::test]
     async fn planning_requires_the_same_partition_writer() {
@@ -704,14 +903,14 @@ mod tests {
         let b=RecordPartition::create(&root.path().join("b"),config()).await.unwrap();
         let wrong=b.writer.clone().lock_owned().await;
         let request=write("new","r","alpha",ExpectedVersion::Absent);
-        assert!(matches!(a.prepare_batch(&wrong,std::slice::from_ref(&request)).await,Err(RecordError::RecoveryRequired)));
+        assert!(matches!(a.prepare_batch(&wrong,std::slice::from_ref(&request),IndexDelivery::Synchronous).await,Err(RecordError::RecoveryRequired)));
         drop(wrong);
         let writer=a.writer.clone().lock_owned().await;
         let mut target=b.inner.lock().await;
         let mut scope=AttemptScope::default();
-        let prepared=a.prepare_batch(&writer,std::slice::from_ref(&request)).await.unwrap();
+        let prepared=a.prepare_batch(&writer,std::slice::from_ref(&request),IndexDelivery::Synchronous).await.unwrap();
         assert!(matches!(a.commit_batch(&mut target,prepared,&mut scope,persistence::Prepared::Local).await,Err(RecordError::RecoveryRequired)),"wrong Inner guard");
-        let prepared=a.prepare_batch(&writer,std::slice::from_ref(&request)).await.unwrap();
+        let prepared=a.prepare_batch(&writer,std::slice::from_ref(&request),IndexDelivery::Synchronous).await.unwrap();
         assert!(matches!(b.commit_batch(&mut target,prepared,&mut scope,persistence::Prepared::Local).await,Err(RecordError::RecoveryRequired)),"wrong writer guard");
         drop(target);drop(writer);
         assert_eq!(a.write(request).await.unwrap().seq,1);
@@ -966,7 +1165,7 @@ mod tests {
         // including the vector-only revision followed by an ordinary body update.
         let writer=p.writer.clone().lock_owned().await;
         let mut oracle=p.inner.lock().await.state.try_clone().unwrap();
-        let prepared = p.prepare_batch(&writer, &requests).await.unwrap();
+        let prepared = p.prepare_batch(&writer, &requests, IndexDelivery::Synchronous).await.unwrap();
         assert_eq!(prepared.publication.len(), 4);
         for (plan, retained) in prepared.plans.iter().zip(&prepared.publication) {
             let mutation::PreparedWrite::Append { applied, .. } = plan else { panic!("append expected") };

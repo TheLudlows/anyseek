@@ -52,7 +52,7 @@ See [NgramSet and FrequentwordType](../anyseek/src/index.rs) and [CreateIndexReq
 
 Production Tantivy scoring retains BM25F/Bm25fProximity, field boosts, k1/b, and decoded length quantization. Shared uses a common average length. PerField changes each field's denominator to the average of that field's nonempty decoded lengths. An empty population uses 1. Term DF counts the active Record population at the same read cut across fields, tails, and frozen components, excluding retired records.
 
-TTL excludes expired candidates before Top-K. Their index rows can still affect corpus statistics until background reclamation. Metadata filtering restricts candidates without redefining the statistical population. Synchronous and asynchronous visibility follow the [Record contract](record-model.en.md). Checkpoints and native commits do not create a second business visibility switch.
+TTL excludes expired candidates before Top-K. Their index rows can still affect corpus statistics until background reclamation. Metadata filters restrict candidates and corpus statistics still follow the selected view. For local collections with archiving disabled, queries can combine the published indexes with the committed tail to see acknowledged writes. The [Record contract](record-model.en.md) defines write confirmation and index progress.
 
 The independent formula oracle in `anyseek/tests/common/ngram_oracle.rs` and `anyseek/tests/lexical_correctness.rs` covers boosts, unequal DF, Shared/PerField, and persistence states.
 

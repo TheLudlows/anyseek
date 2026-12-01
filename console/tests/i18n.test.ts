@@ -15,7 +15,7 @@ test('language preference persists and placeholders preserve user text', () => {
 });
 test('storage failure permits switching and saved notices follow language',()=>{
   Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{setItem(){throw new Error('blocked');}}});
-  setLanguage('en'); assert.equal(localizeNotice('已确认提交 12 条，索引正在异步更新。'),'Confirmed submission of 12 records. Indexes are updating asynchronously.');
+  setLanguage('en'); assert.equal(localizeNotice('已确认写入 12 条，回执已持久化。'),'Confirmed the durable receipts for 12 records.');
   setLanguage('zh'); assert.equal(localizeNotice('Collection example deleted.'),'集合 example 已删除。');
 });
 test('all UI translation keys exist and keep their placeholders',()=>{
