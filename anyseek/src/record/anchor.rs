@@ -150,7 +150,8 @@ impl PressureReuse {
 
     pub(super) async fn capture(inner:&Inner)->Result<Option<Self>,RecordError> {
         let rows=inner.state.records.len();
-        if !Self::eligible_state(inner) || inner.maintenance_requested!=Some(cache_merge::CHECKPOINT_CAUSE)
+        if !Self::eligible_state(inner) || !matches!(inner.maintenance_requested,
+            Some(cache_merge::CHECKPOINT_CAUSE | maintenance::STATE_RESIDENCY_CAUSE))
             || (inner.anchor.is_none() && inner.index.merge_packages.is_empty()) {
             return Ok(None);
         }
@@ -379,6 +380,9 @@ impl Frozen {
 }
 impl Reference {
     pub(super) fn identity(&self)->&str {&self.id}
+    pub(super) fn rooted_value_bytes(&self) -> Result<usize, RecordError> {
+        self.captured.get().map_or(Ok(0), State::value_bytes)
+    }
     pub(super) fn retained_packages(&self)->&[segment::Package] {&self.segments}
     pub(super) fn remote_files(&self,payloads:&Closure)->Result<Vec<(String,u64,[u8;32])>,RecordError>{
         let mut result=Vec::new();

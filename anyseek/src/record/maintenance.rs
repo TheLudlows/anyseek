@@ -746,6 +746,8 @@ impl Inner {
         RecordError::Busy
     }
 }
+pub(super) const STATE_RESIDENCY_CAUSE: &str = "state_residency";
+
 impl RecordPartition {
     /// A bounded service sweep may ask for expiry/history reclamation. Busy
     /// partitions are skipped; logical TTL exclusion does not depend on this.
@@ -756,6 +758,22 @@ impl RecordPartition {
         if inner.state.records.may_have_due_ttl(evaluation)
             || history::committed_floor(&inner.state,evaluation,inner.config.history.retention_ms).is_some() {
             inner.maintenance_requested.get_or_insert("time_reclamation");
+        }
+        if inner.maintenance_requested.is_none_or(|cause| cause == cache_merge::EARLY_CAUSE)
+            && inner.supports_queryable_tail() && index_manifest::pure_creates(&inner.state) {
+            // Retained canonical copies remain live until a recovery checkpoint
+            // seals their payloads. Leave room for proving and loading the next
+            // State while keeping the existing process and HTTP ceilings.
+            let rooted = inner.anchor.as_ref().map_or(Ok(0), anchor::Reference::rooted_value_bytes);
+            if let (Ok(whole), Ok(rooted), Ok((shared_used, shared_limit))) = (
+                inner.state.value_bytes(), rooted, crate::storage::build_budget::shared_memory_usage(),
+            ) {
+                let recent = (whole.saturating_sub(rooted) as u64).saturating_mul(32);
+                if recent >= shared_limit / 3 {
+                    log::info!("record_maintenance cause={STATE_RESIDENCY_CAUSE} seq={} recent_value_charge={recent} shared_used={shared_used} shared_limit={shared_limit}", inner.state.seq);
+                    inner.maintenance_requested = Some(STATE_RESIDENCY_CAUSE);
+                }
+            }
         }
         self.schedule_maintenance(&mut inner);
     }

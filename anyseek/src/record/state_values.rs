@@ -203,15 +203,14 @@ impl Operations {
         let document = take(request, "document")?;
         let patch = take(request, "vector_patch")?;
         let metadata: Applied = snapshot_json::from_value(operation).map_err(storage)?;
-        let metadata_bytes = checkpoint_codec::json_length(&metadata)?
-            .checked_add(512)
-            .ok_or(RecordError::Busy)?;
-        let lease = reserve_memory(
-            (metadata_bytes as u64)
-                .checked_mul(32)
-                .ok_or(RecordError::Busy)?,
-        )
-        .map_err(memory_error)?;
+        // The payload JSON is on disk. The retained Applied contains only
+        // fixed fields and three owned strings, plus payload object IDs.
+        let metadata_bytes = [metadata.request.operation_id.nonce.capacity(),
+            metadata.request.record_id.capacity(), metadata.receipt.record_id.capacity()]
+            .into_iter().chain(document.iter().chain(&patch).map(|reference| reference.object.capacity()))
+            .try_fold(size_of::<SealedOperation>() + 256, usize::checked_add)
+            .and_then(|bytes| bytes.checked_mul(2)).ok_or(RecordError::Busy)?;
+        let lease = reserve_memory(metadata_bytes as u64).map_err(memory_error)?;
         self.append(StoredOperation::Sealed(Arc::new(SealedOperation {
             metadata,
             pool,

@@ -598,6 +598,48 @@ mod tests {
         reopened.finish_service_shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn residency_checkpoint_reuses_native_compaction_and_seals_receipt_values() {
+        use crate::record::tests::wait_maintenance_idle;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("records");
+        let settings = config();
+        let partition = RecordPartition::create(&root, settings.clone()).await.unwrap();
+        for ordinal in 0..6 {
+            let key = format!("row-{ordinal}");
+            partition.write(write(&key, &key, "alpha", ExpectedVersion::Absent)).await.unwrap();
+            rotate(&partition).await;
+        }
+        wait_maintenance_idle(&partition).await;
+        let expected = write("row-0", "row-0", "alpha", ExpectedVersion::Absent);
+        let original = partition.operation(&expected.operation_id).await.unwrap().unwrap();
+        let package = {
+            let mut inner = partition.inner.lock().await;
+            let native = inner.index.merge_packages.first().unwrap().clone();
+            let path = native.path(&root).unwrap().join("native/record-native.json");
+            let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(manifest[0].get("source_ordinals").is_none());
+            inner.maintenance_requested = Some(maintenance::STATE_RESIDENCY_CAUSE);
+            partition.schedule_maintenance(&mut inner);
+            native
+        };
+        wait_maintenance_idle(&partition).await;
+        {
+            let inner = partition.inner.lock().await;
+            assert_eq!(inner.journal.generation(), 1);
+            assert!(inner.anchor.as_ref().unwrap().retained_packages().iter().any(|selected| selected.id == package.id));
+            assert_eq!(inner.state.operations.recent_count(), 0);
+            assert!(inner.state.records.has_sealed_base());
+        }
+        partition.finish_service_shutdown().await.unwrap();
+        drop(partition);
+        let reopened = RecordPartition::open(&root, settings.max_journal_bytes).await.unwrap();
+        assert_eq!(reopened.write(expected).await.unwrap(), original);
+        assert_eq!(query(&reopened, SearchMode::Lexical).await.count_total, 6);
+        wait_maintenance_idle(&reopened).await;
+        reopened.finish_service_shutdown().await.unwrap();
+    }
+
     #[cfg(all(unix, feature = "fault-injection"))]
     #[tokio::test]
     async fn hard_kill_before_and_after_manifest_authority_unchanged() {
