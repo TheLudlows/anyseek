@@ -536,7 +536,10 @@ mod tests {
                 let receipt=p.write(request.clone()).await.unwrap();
                 last=Some((request,receipt));
                 rotate(&p).await;
-                if i%2==1 {p.start_cache_merge_job(Duration::from_secs(20)).unwrap().finish().await.unwrap();}
+                if i%2==1 {
+                    p.start_cache_merge_job(Duration::from_secs(20)).unwrap().finish().await.unwrap();
+                    crate::record::tests::wait_maintenance_idle(&p).await;
+                }
             }
             let (request,receipt)=last.unwrap();
             p.write(create("small")).await.unwrap();
@@ -616,6 +619,7 @@ mod tests {
                 let second=format!("cycle-{cycle}-second");
                 let got=p.write(create(&second)).await.unwrap();
                 assert_eq!(got.seq,cut+2);
+                crate::record::tests::wait_maintenance_idle(&p).await;
                 p.inner.lock().await.maintain_index_tail().await.unwrap();
             }
             let (post_request,post_receipt)=last_success.unwrap();

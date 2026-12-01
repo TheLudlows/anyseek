@@ -2046,7 +2046,10 @@ pub(crate) mod tests {
     async fn maintenance_idle_with_deadline(p:&RecordPartition,deadline:std::time::Duration)->Result<(),String> {
         let started=std::time::Instant::now();
         if tokio::time::timeout(deadline,async {
-            while p.inner.lock().await.maintenance_scheduled {tokio::time::sleep(std::time::Duration::from_millis(5)).await;}
+            while {
+                let inner = p.inner.lock().await;
+                inner.maintenance_scheduled || inner.index_manifest_active
+            } {tokio::time::sleep(std::time::Duration::from_millis(5)).await;}
         }).await.is_ok() {return Ok(());}
         // Diagnostics must not wait for the same locks that may have timed out.
         let writer=if p.writer.try_lock().is_ok(){"available"}else{"held"};
