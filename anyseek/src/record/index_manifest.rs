@@ -557,7 +557,7 @@ mod tests {
                 assert_eq!(lexical.hits.len(), 1);
                 assert_eq!(lexical.hits[0].record.record_id, id);
                 let vector = reopened.search(String::new(), Some(Embedding::F32(vec![0.0, 1.0])),
-                    SearchMode::Vector { similarity_threshold: Some(0.5), ann_mode: AnnMode::All }, filters, 10).await.unwrap();
+                    SearchMode::Vector { similarity_threshold: Some(0.75), ann_mode: AnnMode::All }, filters, 10).await.unwrap();
                 assert_eq!(vector.hits.len(), usize::from(ordinal == 5));
             }
             reopened.finish_service_shutdown().await.unwrap();
