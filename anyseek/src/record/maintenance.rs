@@ -711,20 +711,7 @@ impl SourceProof {
                 Entry::Applied(op) if share_creates && op.receipt.version==1
                     && op.request.document.is_some() && op.request.vector_patch.is_none()
                     && op.request.temporal.as_ref().is_none_or(|t| t.expire_at_ms.is_none()) => {
-                    let mut prepared=state_memory::Prepared::new(state,&op)?;
-                    // Replay each decoded value through the normal projector. The
-                    // captured state is only a source of owners after the exact
-                    // canonical comparison, never an authority or proof shortcut.
-                    if prepared.previous.is_none() {
-                        if let Some(value)=expected.records.load(&op.receipt.record_id)? {
-                            if value.same_value(&prepared.record)? {prepared.record=value;}
-                        }
-                        if let Some(&position)=expected.operation_lookup.get(&op.request.operation_id) {
-                            let value=expected.operations.load(position)?;
-                            if value.same_value(&prepared.operation)? {prepared.operation=value;}
-                        }
-                    }
-                    apply_prepared(state,&op,Some(prepared))?;
+                    apply_proven_create(state, expected, &op)?;
                 }
                 Entry::Applied(op)=>apply(state,&op)?,
                 Entry::GroupApplied(d)=>group_plan::apply(state,d,state_bytes)?,
@@ -735,6 +722,20 @@ impl SourceProof {
         }
         state_proof::verify(config,expected,&replayed.ok_or_else(||storage("empty captured source journal"))?)
     }
+}
+pub(super) fn apply_proven_create(state: &mut State, expected: &State, op: &Applied) -> Result<(), RecordError> {
+    let mut prepared = state_memory::Prepared::new(state, op)?;
+    // Replay and compare each value exactly before borrowing the immutable
+    // owner. The expected State is not a substitute for the WAL proof.
+    if prepared.previous.is_none() {
+        if let Some(value) = expected.records.load(&op.receipt.record_id)?
+            && value.same_value(&prepared.record)? { prepared.record = value; }
+        if let Some(&position) = expected.operation_lookup.get(&op.request.operation_id) {
+            let value = expected.operations.load(position)?;
+            if value.same_value(&prepared.operation)? { prepared.operation = value; }
+        }
+    }
+    apply_prepared(state, op, Some(prepared))
 }
 impl Inner {
     pub(super) fn request_checkpoint(&mut self,cause:&'static str)->RecordError {

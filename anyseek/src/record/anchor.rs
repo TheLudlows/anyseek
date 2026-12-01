@@ -480,7 +480,7 @@ impl Reference {
         let mut image_lease=None;
         let mut base_reason=if compact {"forced_full_base"} else if pool_compaction {"payload_pool_bound"}
             else {"missing_predecessor_or_journal"};
-        if !compact && !pool_compaction && encoded.length() as u64 <= config.max_journal_bytes {
+        if !compact && !pool_compaction && checkpoint_codec::validate_size(encoded.checkpoint_length(config)?, 0, config.max_journal_bytes).is_ok() {
             if let Some(previous)=previous.filter(|_|journal.is_some() || captured.is_some()) {
                 base_reason="missing_captured_proof";
                 if previous.captured.get().is_some() {
@@ -557,6 +557,9 @@ impl Reference {
         if manifest.state.deltas.is_empty() {
             let files = files(&prepared, closure_limit(config.max_journal_bytes)?)?;
             let physical = validate_referenced_extent(&files, &manifest, config.max_journal_bytes)?;
+            if manifest.state.base.uses_stored_limit() {
+                checkpoint_codec::validate_size(physical, mutation::reserve_bytes(state), config.max_journal_bytes).map_err(storage)?;
+            }
             let payloads = payload_extent(&manifest.payloads)?;
             log::info!("record_maintenance event=checkpoint_extent seq={} expanded_bytes={} payload_bytes={payloads} state_metadata_bytes={} stored_bytes={physical} limit={} referenced={}",
                 state.seq, encoded.length(), physical as u64 - payloads, config.max_journal_bytes, manifest.state.base.uses_stored_limit());
@@ -656,7 +659,10 @@ impl Reference {
             return Err(storage("selected recovery proof identity mismatch"));
         }
         for package in self.segments.iter().chain(pending) {package.verify(root,closure_limit(config.max_journal_bytes)?)?;}
-        if state_proof::length(live)? as u64>config.max_journal_bytes {return Err(storage("live State proof exceeds authority budget"));}
+        let live_bytes = checkpoint_codec::length(config, live)?;
+        checkpoint_codec::validate_referenced_size(live_bytes, checkpoint_codec::storage_bound(live, live_bytes)?, 0, config.max_journal_bytes)
+            .map_err(|_| storage("live State proof exceeds authority budget"))?;
+        let share_creates = index_manifest::pure_creates(live) && index_manifest::pure_creates(captured);
         let mut replayed=captured.try_clone()?;
         let expected=checkpoint_codec::json_digest(self)?;
         let mut first=true;
@@ -678,6 +684,7 @@ impl Reference {
                 let entry=proof_decode::mutation(bytes)?;
                 let state_bytes = replayed.admit_replay_frame(checkpoint_codec::json_length(&entry)?)?;
                 match entry {
+                    Entry::Applied(op) if share_creates => maintenance::apply_proven_create(&mut replayed, live, &op),
                     Entry::Applied(op)=>apply(&mut replayed,&op),
                     Entry::GroupApplied(d)=>group_plan::apply(&mut replayed,d,state_bytes),
                     Entry::Expired(event)=>temporal::apply(&mut replayed,&event),

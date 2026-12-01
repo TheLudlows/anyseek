@@ -122,6 +122,10 @@ query/get/page/statistics 的 observe_time 仅修改 transient evaluation_time�
 
 持久性、部分失败和取消语义不变：先 WAL/远端权威，后内存/派生发布；未知结果不当作拒绝，失败保持封锁，已接受任务由独立 owner 完成。普通写不再复制 full base 或 full shadow；恢复和维护的完整状态克隆/校验保持原有边界。
 
+### 本地 checkpoint 的引用化预算
+
+本地无归档路径先认证完整 checkpoint 的文件清单和 PayloadPool，再以已选 State 文件的实际字节和未封存部分的保守上界准入。正文可被记录和操作回执共同引用，命中摘要和长度后仍须核对完整正文。超出旧展开上限时，新格式只在实际选中 State 元数据和 PayloadPool 合计仍符合 `max_journal_bytes` 时发布。逐帧展开、单正文和内存租约各有独立校验，WAL 帧、回收切点和旧格式读取照常验证。
+
 ### WAL 前的派生工作区预留
 
 普通写在持久化前还通过 `RetrievalView::reserve_component` 预留向量/元数据输入、保留值与身份额度；全文根据适用大小选择可查增量或原生发布，并预留分析、身份、manifest/快照和 writer 工作区。缺失的空原生基底也在 WAL 前建立。可恢复的现有占用压力返回 Busy，配置超限、损坏和真实 I/O 错误仍按各自错误处理，不能一律降级为重试。

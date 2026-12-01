@@ -336,7 +336,7 @@ impl Descriptor {
     ) -> Result<Self, RecordError> {
         let state = encoded.state();
         validate_config(config)?;
-        let referenced = encoded.length() as u64 > config.max_journal_bytes;
+        let referenced = checkpoint_codec::validate_size(encoded.checkpoint_length(config)?, 0, config.max_journal_bytes).is_err();
         if referenced && (state.checkpoint_base_bytes.is_none() || encoded.length() as u64 > expanded_limit(config.max_journal_bytes)) {
             return Err(invalid("complete state byte budget exceeded"));
         }

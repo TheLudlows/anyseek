@@ -115,6 +115,10 @@ Repeated updates to one ID use the same ordered successful-prefix view. Each suc
 
 Durability, partial failure, and cancellation retain existing semantics. Commit to WAL or remote authority before in-memory and derived publication. An unknown outcome is not a rejection. Failure keeps fencing, and independently owned work completes after acceptance. Ordinary writes no longer clone the full base or shadow. Full-state clones and checks in recovery and maintenance retain their boundaries.
 
+### Referenced local checkpoint sizing
+
+For local, unarchived writes, an authenticated complete checkpoint provides the stored-byte basis for State admission. Unsealed changes are charged conservatively. Records and receipts may share a PayloadPool body after an exact byte comparison. When the old expanded-size limit is crossed, the referenced format can be selected only if the actual State metadata and PayloadPool fit `max_journal_bytes` together. Frame expansion, individual bodies, and memory leases have independent checks. WAL frames, recovery cuts, and legacy checkpoint reads retain their existing validation.
+
 ### Reserve derived workspaces before WAL
 
 Before persistence, ordinary writes also reserve vector/metadata input, retained values, and identity capacity through `RetrievalView::reserve_component`. Full text selects queryable delta or native publication by applicable size and reserves analysis, identity, manifest/snapshot, and writer workspace. Missing empty native bases are created before WAL. Recoverable pressure returns Busy. Configuration overflow, corruption, and real I/O failures retain their specific errors and cannot all become retryable.

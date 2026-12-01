@@ -73,6 +73,7 @@ impl Writer {
     }
     /// Deduplicate only byte-identical input after a full comparison; a digest
     /// collision never aliases different requests. Does not retain body copies.
+    #[cfg(test)]
     pub fn intern(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.intern_prehashed(bytes, hash(bytes))
     }
