@@ -64,6 +64,18 @@ impl<'a> StateEncoding<'a> {
         }
         crate::resources::file_transaction(|| Self::new(state)).await.map_err(|_| RecordError::Busy)?
     }
+    pub(super) async fn capture_background(state: &'a State) -> Result<Self, RecordError> {
+        if let Some(scope) = crate::resources::Scope::current()
+            && !scope.has_file_io_loan()
+            && state.records.has_sealed_base()
+        {
+            let io = scope.journal_io().await.map_err(|_| RecordError::Busy)?;
+            // Keep the same file permit and borrowed State while freeing
+            // the index runtime to poll foreground work.
+            return io.run_blocking(|| Self::new(state));
+        }
+        Self::new(state)
+    }
     pub(super) fn state(&self) -> &'a State { self.state }
     pub(super) fn length(&self) -> usize { self.length }
     pub(super) fn digest(&self) -> [u8; 32] { self.digest }

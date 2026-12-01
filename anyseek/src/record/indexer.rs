@@ -287,7 +287,7 @@ impl RecordPartition {
                 let source=if mode==JobMode::Compact {source}else{None};
                 let encoded = {
                     let _phase = maintenance::Phase::new("state_measure_and_digest", snapshot.seq);
-                    checkpoint_codec::StateEncoding::capture(&snapshot).await?
+                    checkpoint_codec::StateEncoding::capture_background(&snapshot).await?
                 };
                 let reference = match mode {
                     JobMode::Compact => {
