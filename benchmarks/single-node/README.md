@@ -146,6 +146,8 @@ is not a pass: the report preserves the confirmed count, final receipt,
 watermarks and the stop reason. If the confirmed data is still readable, the
 runner also verifies the most recent confirmed Record and its receipt after
 SIGKILL without claiming the requested scale was reached.
+If teardown also fails, the workload error remains primary and
+`processes.<phase>.teardown_error` records the additional failure.
 
 The complete-scale gate requires confirmed receipts for every Record, index
 catch-up and the expected active count. It runs the hot-only, writer-only

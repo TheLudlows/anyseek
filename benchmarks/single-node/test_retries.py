@@ -1,9 +1,10 @@
 """Verify HTTP evidence and retry boundaries specific to single-node acceptance."""
 import io
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from measure import Evidence, load_batch, oid, path_for, verify_capacity_workload
+from measure import Evidence, api, load_batch, oid, path_for, service, verify_capacity_workload
 from recovery import service_control
 
 
@@ -47,6 +48,28 @@ class RetryTests(unittest.TestCase):
         self.assertFalse(row["success"])
         self.assertEqual(len(server.bodies), 3)
         self.assertTrue(all(request is body for request in server.bodies))
+
+
+class ServiceEvidenceTests(unittest.TestCase):
+    def test_shutdown_timeout_does_not_replace_workload_error(self):
+        for status, expected in ((503, "verify_hot_point rejected: 503"), (200, "shutdown timed out")):
+            with self.subTest(status=status):
+                server = Server([(status, {"code": "recovery_required"} if status == 503 else {})])
+                server.close = Mock(side_effect=RuntimeError("shutdown timed out"))
+                root = Path("unused")
+                evidence = Evidence(root, io.StringIO())
+                report = {}
+                with patch("measure.Server", return_value=server), patch("measure.collect_resources"):
+                    with self.assertRaisesRegex(RuntimeError, expected) as failure:
+                        with service(
+                            None, root / "data", root, "same_version_reopen", [], evidence, report,
+                        ) as (active, _):
+                            api(evidence, active, "capacity_reopen", "verify_hot_point", "GET", "/doc/known")
+                self.assertEqual(report["processes"]["same_version_reopen"]["teardown_error"],
+                                 "RuntimeError: shutdown timed out")
+                if status == 503:
+                    self.assertIn("recovery_required", str(failure.exception))
+                    self.assertIn("Service teardown: RuntimeError: shutdown timed out", failure.exception.__notes__)
 
 
 class CapacityEvidenceTests(unittest.TestCase):

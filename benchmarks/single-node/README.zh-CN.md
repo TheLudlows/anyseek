@@ -143,6 +143,8 @@ python3 benchmarks/single-node/measure.py --binary "$CANDIDATE_BINARY" \
 保留实际确认数、最后回执、水位和停止原因。已确认数据仍可读时，脚本
 还会在 SIGKILL 重开后校验最后确认的 Record 及回执，不把它当成目标
 规模验收。
+若清理服务进程时也出错，报告保留原负载错误，并通过
+`processes.<阶段>.teardown_error` 单独记录清理异常。
 
 完整规模要求逐条确认、索引追平且实际活跃条数正确。脚本在中止进程
 前分别跑热集合查询、纯写入和混合负载。重开校验抽样正文、最后回执、

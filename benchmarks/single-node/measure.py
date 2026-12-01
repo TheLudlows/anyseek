@@ -214,34 +214,45 @@ def collect_resources(server, roots, evidence, phase, done):
 def service(binary, data, out, name, cpus, evidence, summary, *, kill=False):
     started = time.perf_counter()
     server = Server(binary, data, out / f"{name}.log", cpus)
-    summary.setdefault("processes", {})[name] = {
+    process = {
         "launch_to_live_ms": (time.perf_counter() - started) * 1000,
         "data_root": str(data),
     }
+    summary.setdefault("processes", {})[name] = process
     phase = [name, []]
     done = threading.Event()
     temporary = data.parent / "tmp"
     thread = threading.Thread(target=collect_resources, args=(
         server, (data, temporary), evidence, phase, done))
     thread.start()
+    primary_error = None
     try:
         yield server, phase
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        done.set()
-        thread.join()
-        summary["processes"][name]["samples"] = len(phase[1])
-        if phase[1]:
-            summary["processes"][name].update(
-                peak_vm_hwm_kib=max(p["hwm_kib"] for p in phase[1]),
-                peak_data_allocated_bytes_sampled=max(p["allocated_bytes"][0] for p in phase[1]),
-                peak_tmp_allocated_bytes_sampled=max(p["allocated_bytes"][1] for p in phase[1]),
-            )
-        if kill and server.p.poll() is None:
-            server.p.kill()
-            if server.p.wait(timeout=20) != -signal.SIGKILL:
-                raise RuntimeError("unexpected SIGKILL exit")
-            summary["processes"][name]["exit"] = "SIGKILL"
-        server.close()
+        try:
+            done.set()
+            thread.join()
+            process["samples"] = len(phase[1])
+            if phase[1]:
+                process.update(
+                    peak_vm_hwm_kib=max(p["hwm_kib"] for p in phase[1]),
+                    peak_data_allocated_bytes_sampled=max(p["allocated_bytes"][0] for p in phase[1]),
+                    peak_tmp_allocated_bytes_sampled=max(p["allocated_bytes"][1] for p in phase[1]),
+                )
+            if kill and server.p.poll() is None:
+                server.p.kill()
+                if server.p.wait(timeout=20) != -signal.SIGKILL:
+                    raise RuntimeError("unexpected SIGKILL exit")
+                process["exit"] = "SIGKILL"
+            server.close()
+        except Exception as error:
+            process["teardown_error"] = f"{type(error).__name__}: {error}"
+            if primary_error is None:
+                raise
+            primary_error.add_note(f'Service teardown: {process["teardown_error"]}')
 
 
 def vector(i):
