@@ -29,6 +29,7 @@ TOP_K = 16
 INGEST_BATCH = 64
 BODY_BYTES = (128, 128, 256, 512)
 SUCCESS = (200,)
+READ_OPERATIONS = {"point", "lexical", "vector", "hybrid_filtered"}
 OBSERVED = (200, 400, 404, 409, 413, 429, 500, 503, 507)
 MIN_FREE_BYTES = 512 * 1024**2
 LOAD_BUSY_DEADLINE_S = 30
@@ -154,9 +155,13 @@ class Evidence:
         self.event(**row)
         return response, row
 
-    def summary(self):
+    def summary(self, *, path_prefix=None):
         result = {}
         for (phase, name), rows in sorted(self.samples.items()):
+            if path_prefix is not None:
+                rows = [row for row in rows if row["path"].startswith(path_prefix)]
+                if not rows:
+                    continue
             durations = [r["http_ms"] for r in rows if r["success"]]
             wall = max(r.get("end_s", r["start_s"]) for r in rows) - min(r["start_s"] for r in rows)
             result.setdefault(phase, {})[name] = {
@@ -168,6 +173,12 @@ class Evidence:
                 "wall_s": wall, "successful_requests_per_s": len(durations) / wall if wall else None,
                 "latency_ms": quantiles(durations) if durations else None,
             }
+            if name in READ_OPERATIONS:
+                within = sum(duration <= 100 for duration in durations)
+                result[phase][name].update(
+                    all_attempt_latency_ms=quantiles(row["http_ms"] for row in rows),
+                    ok_within_100ms=within, ok_within_100ms_fraction=within / len(rows),
+                )
         return result
 
 
@@ -203,34 +214,48 @@ def collect_resources(server, roots, evidence, phase, done):
 def service(binary, data, out, name, cpus, evidence, summary, *, kill=False):
     started = time.perf_counter()
     server = Server(binary, data, out / f"{name}.log", cpus)
-    summary.setdefault("processes", {})[name] = {
+    process = {
         "launch_to_live_ms": (time.perf_counter() - started) * 1000,
         "data_root": str(data),
     }
+    summary.setdefault("processes", {})[name] = process
     phase = [name, []]
     done = threading.Event()
     temporary = data.parent / "tmp"
     thread = threading.Thread(target=collect_resources, args=(
         server, (data, temporary), evidence, phase, done))
     thread.start()
+    primary_error = None
     try:
         yield server, phase
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        done.set()
-        thread.join()
-        summary["processes"][name]["samples"] = len(phase[1])
-        if phase[1]:
-            summary["processes"][name].update(
-                peak_vm_hwm_kib=max(p["hwm_kib"] for p in phase[1]),
-                peak_data_allocated_bytes_sampled=max(p["allocated_bytes"][0] for p in phase[1]),
-                peak_tmp_allocated_bytes_sampled=max(p["allocated_bytes"][1] for p in phase[1]),
-            )
-        if kill and server.p.poll() is None:
-            server.p.kill()
-            if server.p.wait(timeout=20) != -signal.SIGKILL:
-                raise RuntimeError("unexpected SIGKILL exit")
-            summary["processes"][name]["exit"] = "SIGKILL"
-        server.close()
+        try:
+            done.set()
+            thread.join()
+            process["samples"] = len(phase[1])
+            if phase[1]:
+                process.update(
+                    peak_vm_hwm_kib=max(p["hwm_kib"] for p in phase[1]),
+                    peak_data_allocated_bytes_sampled=max(p["allocated_bytes"][0] for p in phase[1]),
+                    peak_tmp_allocated_bytes_sampled=max(p["allocated_bytes"][1] for p in phase[1]),
+                )
+            previous_exit = server.p.poll() if kill else None
+            if kill and previous_exit is None:
+                server.p.kill()
+                if server.p.wait(timeout=20) != -signal.SIGKILL:
+                    raise RuntimeError("unexpected SIGKILL exit")
+                process["exit"] = "SIGKILL"
+            server.close()
+            if previous_exit is not None:
+                raise RuntimeError(f"server exited with {previous_exit} before requested SIGKILL")
+        except Exception as error:
+            process["teardown_error"] = f"{type(error).__name__}: {error}"
+            if primary_error is None:
+                raise
+            primary_error.add_note(f'Service teardown: {process["teardown_error"]}')
 
 
 def vector(i):
@@ -331,7 +356,8 @@ def load(evidence, server, collection, count, epoch, run, *, retry_busy=False, b
         response, attempt, confirmed = load_batch(evidence, server, collection, records, retry_busy, deadline)
         progress["confirmed"] += len(confirmed)
         if confirmed:
-            cutoff = confirmed[-1]["seq"]
+            progress["last_receipt"] = confirmed[-1]
+            cutoff = progress["last_receipt"]["seq"]
             matched = {row["record_id"] for row in confirmed}
             corpus.update((digest([r["document"] for r in records if r["record_id"] in matched]) + "\n").encode())
         if len(confirmed) != len(records) or not attempt["success"]:
@@ -468,6 +494,53 @@ def mixed_workload(evidence, server, counts, iterations, epoch, *, writer=True, 
             future.result()
 
 
+def verify_capacity_workload(evidence):
+    for phase in ("hot_only", "mixed", "capacity_reopen"):
+        for operation in sorted(READ_OPERATIONS):
+            rows = evidence.samples.get((phase, operation), [])
+            # Peer success cannot hide a hot collection that never responds.
+            hot = [row for row in rows if row["path"].startswith(path_for("hot") + "/")]
+            if not any(row["success"] for row in hot) or any(not (row["success"] or row["busy"]) for row in rows):
+                raise RuntimeError(f"missing hot success or unexpected HTTP outcome in {phase}/{operation}")
+    for operation in ("group_replace", "async_write", "record_delete"):
+        rows = evidence.samples.get(("mixed", operation), [])
+        if not any(row["success"] for row in rows) or any(not (row["success"] or row["busy"]) for row in rows):
+            raise RuntimeError(f"missing write success or unexpected HTTP outcome in mixed/{operation}")
+    reads = (row for operation in READ_OPERATIONS for row in evidence.samples[("mixed", operation)]
+             if row["success"] and row["path"].startswith(path_for("hot") + "/"))
+    writes = [row for row in evidence.samples[("mixed", "async_write")] if row["success"]]
+    overlap = sum(any(max(read["start_s"], write["start_s"]) < min(read["end_s"], write["end_s"])
+                      for write in writes) for read in reads)
+    if not overlap:
+        raise RuntimeError("no successful hot query overlapped an acknowledged ordinary write")
+    return overlap
+
+
+def capacity_state(evidence, server, phase, receipt, epoch, ids):
+    path = path_for("hot")
+    # Read a real Record first; launch-to-live only measures the listener.
+    points = []
+    for i in ids:
+        record_id = f"r{i:09d}"
+        value = api(evidence, server, phase, "verify_hot_point", "GET", f"{path}/doc/{record_id}")
+        if (value["record_id"], value["version"], value["document"]) != (record_id, 1, document(i)):
+            raise RuntimeError(f"{phase} point differs for {record_id}")
+        points.append(record_id)
+    info = api(evidence, server, phase, "collection_info", "GET", path, detail=True)
+    operation = oid(epoch, f'load-{int(receipt["record_id"][1:])}')
+    result = api(evidence, server, phase, "verify_operation", "GET",
+                 f'{path}/operation/{operation["epoch"]}/{operation["nonce"]}', detail=True)
+    if result.get("receipt") != receipt:
+        raise RuntimeError(f"{phase} load receipt changed")
+    state = api(evidence, server, phase, "index_progress", "GET", path + "/ingest", detail=True)
+    committed = state["committed_seq"]
+    if (committed is None or committed < receipt["seq"] or state["index_error"] or state["recovery_required"]):
+        raise RuntimeError(f"{phase} committed cut missing or failed: {state}")
+    indexed = wait_cut(evidence, server, phase, "hot", committed)
+    return {"statistics": info["statistics"], "limits": info["limits"], "points": points,
+            "operation_receipt": receipt, "cut": indexed}
+
+
 def measure(args, cpu_ids, backup_root, evidence, report, epoch):
     binary, out = args.binary, evidence.out
     loaded = report["load"]
@@ -475,25 +548,76 @@ def measure(args, cpu_ids, backup_root, evidence, report, epoch):
     target = args.scale or args.comparison_count or 512
     retry_busy = args.mode == "shared-host"
     counts = {"hot": target, "peer": min(4096, target), "cold": 64}
+    boundary = None
     with service(binary, out / "live", out, "load_and_measure", cpu_ids, evidence, report, kill=True) as (server, phase):
         phase[0] = "load"
-        load(evidence, server, "hot", counts["hot"], epoch, loaded, retry_busy=retry_busy,
-             budget_s=args.load_budget_seconds)
-        phase[0] = "hot_only"
-        read(evidence, server, "warmup", "hot", target, 0, 4)
-        read(evidence, server, "hot_only", "hot", target, 0, iterations)
-        phase[0] = "load"
-        for name in ("peer", "cold"):
-            load(evidence, server, name, counts[name], epoch, loaded, retry_busy=retry_busy)
-        phase[0] = "write_only"
-        activity(evidence, server, epoch, iterations, "write_only")
-        phase[0] = "mixed"
-        mixed_workload(evidence, server, counts, iterations, epoch)
-        phase[0] = "backup"
-        from recovery import make_backup
-        cut = make_backup(evidence, server, backup_root, epoch, report)
-    from recovery import recover
-    recover(args, evidence, report, cpu_ids, out / "live", backup_root, epoch, cut)
+        try:
+            load(evidence, server, "hot", counts["hot"], epoch, loaded, retry_busy=retry_busy,
+                 budget_s=args.load_budget_seconds)
+        except LoadBoundary as error:
+            if not args.capacity_gate or not loaded["hot"].get("last_receipt"):
+                raise
+            boundary = error
+        if boundary is None:
+            phase[0] = "hot_only"
+            read(evidence, server, "warmup", "hot", target, 0, 4)
+            read(evidence, server, "hot_only", "hot", target, 0, iterations)
+            phase[0] = "load"
+            for name in (("peer",) if args.capacity_gate else ("peer", "cold")):
+                load(evidence, server, name, counts[name], epoch, loaded, retry_busy=retry_busy)
+            phase[0] = "write_only"
+            activity(evidence, server, epoch, iterations, "write_only")
+            phase[0] = "mixed"
+            mixed_workload(evidence, server, counts, iterations, epoch, maintenance=not args.capacity_gate)
+        if not args.capacity_gate:
+            phase[0] = "backup"
+            from recovery import make_backup
+            cut = make_backup(evidence, server, backup_root, epoch, report)
+        else:
+            receipt = loaded["hot"]["last_receipt"]
+            newest = int(receipt["record_id"][1:])
+            ids = sorted({0, target // 2, newest}) if boundary is None else [newest]
+            phase[0] = "capacity_before_kill"
+            try:
+                before = capacity_state(evidence, server, phase[0], receipt, epoch, ids)
+                report["capacity_gate"]["before_kill"] = before
+            except Exception as error:
+                if boundary is None:
+                    raise
+                report["same_version_reopen"] = {"status": "not_run", "pre_kill_error": str(error)}
+                raise boundary from error
+    if not args.capacity_gate:
+        from recovery import recover
+        recover(args, evidence, report, cpu_ids, out / "live", backup_root, epoch, cut)
+        return
+
+    started = time.perf_counter()
+    try:
+        with service(binary, out / "live", out, "same_version_reopen", cpu_ids, evidence, report) as (server, phase):
+            phase[0] = "capacity_reopen"
+            after = capacity_state(evidence, server, phase[0], receipt, epoch, ids)
+            if (after["statistics"]["active_records"], after["cut"]["cut"]) != (
+                before["statistics"]["active_records"], before["cut"]["cut"]
+            ):
+                raise RuntimeError("active record count or committed cut changed across SIGKILL")
+            if boundary is None:
+                read(evidence, server, phase[0], "hot", target, 0, 1)
+            report["same_version_reopen"] = {
+                "status": "verified", "evidence": after,
+                "launch_to_first_point_ms": (
+                    evidence.samples[(phase[0], "verify_hot_point")][0]["end_s"] + evidence.origin - started
+                ) * 1000,
+                "launch_to_verified_ms": (time.perf_counter() - started) * 1000,
+                "page_cache_policy": "process cold; existing OS cache left intact",
+            }
+    except Exception as error:
+        report["same_version_reopen"] = {"status": "failed", "error": str(error)}
+        if boundary is None:
+            raise
+        raise boundary from error
+    if boundary is not None:
+        raise boundary
+    report["capacity_gate"]["overlapping_successful_hot_queries"] = verify_capacity_workload(evidence)
 
 
 def maintenance_evidence(out, evidence):
@@ -522,7 +646,7 @@ def maintenance_evidence(out, evidence):
                 row["start_s"] < checkpoint.get("end_s", checkpoint["start_s"])
                 and checkpoint["start_s"] < row.get("end_s", row["start_s"])
                 for (phase, operation), rows in evidence.samples.items()
-                if phase == "mixed" and operation in {"point", "lexical", "vector", "hybrid_filtered"}
+                if phase == "mixed" and operation in READ_OPERATIONS
                 for row in rows
             ) for checkpoint in check_rows
         },
@@ -541,6 +665,8 @@ def main():
     size.add_argument("--scale", type=int, choices=SCALES)
     size.add_argument("--comparison-count", type=int, help="fixed-size shared-host workload below the target scales")
     parser.add_argument("--load-budget-seconds", type=int, help="shared-host target scale wall-time budget")
+    parser.add_argument("--capacity-gate", action="store_true",
+                        help="shared-host load, concurrent I/O and process-cold reopen without backup controls")
     parser.add_argument("--cpus", default=",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))
     parser.add_argument("--exclusive-nvme", action="store_true", help="attest that test devices and CPU are reserved")
     parser.add_argument("--point-fence-probe", action="store_true", help="run the four small-store point-read controls")
@@ -550,9 +676,11 @@ def main():
         parser.error("--revision must be a full lowercase commit SHA")
     if args.mode == "dedicated" and not (args.scale and args.exclusive_nvme and args.backup_root):
         parser.error("dedicated mode requires --scale, --exclusive-nvme and --backup-root")
-    if args.mode == "shared-host" and (not (args.scale or args.comparison_count) or not args.backup_root
-                                       or args.exclusive_nvme):
-        parser.error("shared-host mode requires a scale or comparison count and a backup root")
+    if args.capacity_gate and (args.mode != "shared-host" or args.backup_root):
+        parser.error("capacity gate requires shared-host mode and no backup root")
+    if args.mode == "shared-host" and (not (args.scale or args.comparison_count)
+                                       or not (args.backup_root or args.capacity_gate) or args.exclusive_nvme):
+        parser.error("shared-host mode requires a scale or comparison count and a backup root or capacity gate")
     if args.comparison_count is not None and (args.mode != "shared-host" or not 0 < args.comparison_count < min(SCALES)):
         parser.error("comparison count must be positive and below the smallest shared-host scale")
     if args.load_budget_seconds is not None and (args.mode != "shared-host" or not args.scale
@@ -563,21 +691,21 @@ def main():
     if args.point_fence_probe and (args.mode != "smoke" or args.backup_root or args.probe_rounds < 1):
         parser.error("the point-fence probe needs smoke mode, no --backup-root, and positive --probe-rounds")
     args.binary, out = args.binary.resolve(strict=True), args.out.resolve()
-    backup = args.backup_root.resolve() if args.backup_root else out / "backup-media"
-    if args.mode == "shared-host" and (backup.is_relative_to(out) or out.is_relative_to(backup)):
+    backup = None if args.capacity_gate else (args.backup_root.resolve() if args.backup_root else out / "backup-media")
+    if args.mode == "shared-host" and backup and (backup.is_relative_to(out) or out.is_relative_to(backup)):
         parser.error("data and backup roots must be separate directories")
     cpus = [int(cpu_id) for cpu_id in args.cpus.split(",")]
     if len(set(cpus)) != 2 or not set(cpus) <= os.sched_getaffinity(0):
         parser.error("--cpus must name two distinct CPUs available to the runner")
     media = mount(out.parent)
-    backup_media = mount(backup.parent) if args.backup_root else media
-    independent = bool(media["backing_devices"] and backup_media["backing_devices"] and
+    backup_media = mount(backup.parent) if args.backup_root else (media if backup is not None else None)
+    independent = bool(backup_media and media["backing_devices"] and backup_media["backing_devices"] and
                        set(media["backing_devices"]).isdisjoint(backup_media["backing_devices"]) and
                        media["device_id"] != backup_media["device_id"])
     if args.mode == "dedicated" and (not media["backing_nvme"] or not independent):
         parser.error("dedicated acceptance requires a local NVMe data device and independent backup media")
     out.mkdir(exist_ok=False)
-    if not args.point_fence_probe:
+    if backup is not None and not args.point_fence_probe:
         backup.mkdir(exist_ok=False)
     # The subset below describes the fixed default-budget experiment. An operator's
     # AnySeek overrides, credentials, proxies and allocators must not affect it.
@@ -613,13 +741,18 @@ def main():
                      "top_k": TOP_K, "ingest_batch": INGEST_BATCH, "load_catchup_every_batches": 8,
                      "load_explicit_busy_retry_deadline_s": LOAD_BUSY_DEADLINE_S if args.mode == "shared-host" else None,
                      "mixed_read_lanes": {"hot": 6, "peer": 2},
-                     "mixed_writers": 1, "mixed_checkpoint_clients": 1},
+                     "mixed_writers": 1, "mixed_checkpoint_clients": int(not args.capacity_gate)},
         "load": {},
         "same_version_reopen": {"status": "not_run"},
         "independent_backup_restore": {"status": "not_run"},
         "pitr": {"status": "not_run"},
 
     }
+    if args.capacity_gate:
+        report["capacity_gate"] = {
+            "profile": "shared-host functional capacity and process-cold reopen; not an SLO or NVMe acceptance",
+        }
+        report["recovery_failure_domain"] = "process"
     with gzip.open(out / "requests.jsonl.gz", "wt", encoding="utf-8") as raw:
         evidence = Evidence(out, raw)
         try:
@@ -630,12 +763,17 @@ def main():
             report["error"] = str(error)
             if error.kind != "load_time_budget":
                 raise
+            return int(args.capacity_gate)
         except BaseException as error:
             report["status"] = "failed"
             report["error"] = f"{type(error).__name__}: {error}"
             raise
         finally:
             report["operations"] = evidence.summary()
+            if args.capacity_gate:
+                report["capacity_gate"]["mixed_hot_operations"] = evidence.summary(
+                    path_prefix=path_for("hot") + "/"
+                ).get("mixed", {})
             report["maintenance"] = maintenance_evidence(out, evidence)
             output_json(out / "report.json", report)
 

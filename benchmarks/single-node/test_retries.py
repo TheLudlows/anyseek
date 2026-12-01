@@ -1,9 +1,11 @@
-"""Verify HTTP retry boundaries specific to single-node acceptance."""
+"""Verify HTTP evidence and retry boundaries specific to single-node acceptance."""
 import io
+import signal
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
-from measure import Evidence, load_batch, oid
+from measure import Evidence, api, load_batch, oid, path_for, service, verify_capacity_workload
 from recovery import service_control
 
 
@@ -47,6 +49,86 @@ class RetryTests(unittest.TestCase):
         self.assertFalse(row["success"])
         self.assertEqual(len(server.bodies), 3)
         self.assertTrue(all(request is body for request in server.bodies))
+
+
+class ServiceEvidenceTests(unittest.TestCase):
+    def test_reopen_requires_requested_sigkill(self):
+        for prior_exit in (0, None):
+            with self.subTest(prior_exit=prior_exit):
+                server = Mock()
+                server.p.poll.return_value = prior_exit
+                server.p.wait.return_value = -signal.SIGKILL
+                root = Path("unused")
+                evidence = Evidence(root, io.StringIO())
+                report = {}
+                with patch("measure.Server", return_value=server), patch("measure.collect_resources"):
+                    run = service(None, root / "data", root, "load_and_measure", [], evidence, report, kill=True)
+                    if prior_exit is None:
+                        with run:
+                            pass
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "before requested SIGKILL"):
+                            with run:
+                                pass
+                server.close.assert_called_once()
+                if prior_exit is None:
+                    server.p.kill.assert_called_once()
+                    self.assertEqual(report["processes"]["load_and_measure"]["exit"], "SIGKILL")
+                else:
+                    server.p.kill.assert_not_called()
+                    self.assertNotIn("exit", report["processes"]["load_and_measure"])
+
+    def test_shutdown_timeout_does_not_replace_workload_error(self):
+        for status, expected in ((503, "verify_hot_point rejected: 503"), (200, "shutdown timed out")):
+            with self.subTest(status=status):
+                server = Server([(status, {"code": "recovery_required"} if status == 503 else {})])
+                server.close = Mock(side_effect=RuntimeError("shutdown timed out"))
+                root = Path("unused")
+                evidence = Evidence(root, io.StringIO())
+                report = {}
+                with patch("measure.Server", return_value=server), patch("measure.collect_resources"):
+                    with self.assertRaisesRegex(RuntimeError, expected) as failure:
+                        with service(
+                            None, root / "data", root, "same_version_reopen", [], evidence, report,
+                        ) as (active, _):
+                            api(evidence, active, "capacity_reopen", "verify_hot_point", "GET", "/doc/known")
+                self.assertEqual(report["processes"]["same_version_reopen"]["teardown_error"],
+                                 "RuntimeError: shutdown timed out")
+                if status == 503:
+                    self.assertIn("recovery_required", str(failure.exception))
+                    self.assertIn("Service teardown: RuntimeError: shutdown timed out", failure.exception.__notes__)
+
+
+class CapacityEvidenceTests(unittest.TestCase):
+    def test_failed_and_slow_reads_stay_in_ontime_fraction(self):
+        evidence = Evidence(None, io.StringIO())
+        path = path_for("hot") + "/doc/known"
+        for status, duration in ((200, 100), (429, 1), (200, 101), (503, 150)):
+            evidence.event(phase="mixed", operation="point", path=path, start_s=0, end_s=1,
+                           http_ms=duration, success=status == 200, busy=status == 429)
+        row = evidence.summary(path_prefix=path_for("hot") + "/")["mixed"]["point"]
+        self.assertEqual((row["successful"], row["ok_within_100ms"], row["ok_within_100ms_fraction"]), (2, 1, .25))
+        self.assertEqual(row["latency_ms"]["p99_ms"], 101)
+        self.assertEqual(row["all_attempt_latency_ms"]["p99_ms"], 150)
+
+    def test_hot_queries_must_succeed_and_actually_overlap_writes(self):
+        evidence = Evidence(None, io.StringIO())
+        for phase in ("hot_only", "mixed", "capacity_reopen"):
+            for name in ("point", "lexical", "vector", "hybrid_filtered"):
+                evidence.event(phase=phase, operation=name, path=path_for("hot") + "/doc/known",
+                               start_s=2, end_s=3, success=True, busy=False)
+        for name in ("group_replace", "async_write", "record_delete"):
+            evidence.event(phase="mixed", operation=name, path=path_for("hot") + "/batch",
+                           start_s=1, end_s=2, success=True, busy=False)
+        with self.assertRaisesRegex(RuntimeError, "overlapped"):
+            verify_capacity_workload(evidence)
+        write = evidence.samples[("mixed", "async_write")][0]
+        write["end_s"] = 2.1
+        self.assertEqual(verify_capacity_workload(evidence), 4)
+        point = evidence.samples[("mixed", "point")][0]
+        point["path"] = path_for("peer") + "/doc/known"
+        with self.assertRaisesRegex(RuntimeError, "mixed/point"):
+            verify_capacity_workload(evidence)
 
 
 if __name__ == "__main__":

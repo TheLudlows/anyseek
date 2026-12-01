@@ -125,6 +125,44 @@ jq -s 'group_by([.collection, .operation]) | map(
               else $latency[(($latency | length) * 0.99 | ceil) - 1] end)})'
 ```
 
+## Shared-host HTTP capacity gate
+
+Use this functional gate before attempting a larger scale. It uses the same
+deterministic Record batches and default HTTP limits, but performs no archive
+backup, restore or explicit checkpoint. It retains the automatic maintenance
+behavior. This is not the dedicated-media #229 acceptance.
+
+```bash
+python3 benchmarks/single-node/measure.py --binary "$CANDIDATE_BINARY" \
+  --revision "$CANDIDATE_REVISION" --mode shared-host --capacity-gate \
+  --scale 100000 --load-budget-seconds 1800 --out "$DATA_ROOT/capacity-100k"
+```
+
+Use a fresh directory on the test filesystem, a dedicated time slot, and the
+same affinity for comparisons. Start with `--comparison-count 512` instead of
+`--scale` and omit the load budget for an entry-point smoke test. At scale,
+the budget can be omitted for an uninterrupted load. A deadline or rejection
+is not a pass: the report preserves the confirmed count, final receipt,
+watermarks and the stop reason. If the confirmed data is still readable, the
+runner also verifies the most recent confirmed Record and its receipt after
+SIGKILL without claiming the requested scale was reached.
+If teardown also fails, the workload error remains primary and
+`processes.<phase>.teardown_error` records the additional failure.
+
+The complete-scale gate requires confirmed receipts for every Record, index
+catch-up and the expected active count. It runs the hot-only, writer-only
+and mixed loads before killing the process. It compares sampled documents,
+the last load receipt, the active count and the committed cut after reopening,
+then exercises all four read operations (point, lexical, vector and filtered
+hybrid). A full run requires successful hot queries and writes overlapping
+during mixed load, not merely successful peer queries. Report
+`launch_to_first_point_ms` separately from listener and full verification
+times. The operating-system page cache is unchanged. Read
+`all_attempt_latency_ms` includes Busy and failures alongside the successful
+request quantiles. `ok_within_100ms_fraction` divides on-time successes by
+all attempts. The gate checks execution and consistency, not a latency or
+success-rate SLO.
+
 ## Fixed-rate mixed load with index rebuild
 
 On Linux, use the #229 restored service root containing tenant `bench229` and
