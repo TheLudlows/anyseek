@@ -59,13 +59,15 @@ mod tests {
             let (proof,expected)={let mut inner=p.inner.lock().await;
                 assert_eq!(inner.anchor.is_some(),anchored);
                 (SourceProof::capture(&mut inner).unwrap(),inner.state.try_clone().unwrap())};
-            // Independent full serialization is the oracle for metadata. The
-            // allowance pays every newly replayed value, current metadata, one
-            // worst-case frame's 3x growth, and temporary decode/planning owners.
+            // Independent full serialization is the oracle for metadata. In
+            // the empty bootstrap case only current metadata, one worst-case
+            // frame and temporary decode/planning owners may fit. Anchored
+            // replay keeps its existing bound for newly replayed values.
             let exact=checkpoint_codec::json_length(&expected).unwrap();
             let metadata=expected.container_bytes(exact).unwrap();
             let frame=proof.frames.iter().map(Vec::len).max().unwrap();
-            let allowance=((expected.value_bytes().unwrap()-shared_prefix+metadata+3*frame) as u64)*32+4*1024*1024;
+            let suffix_values=if anchored {expected.value_bytes().unwrap()-shared_prefix}else{0};
+            let allowance=((suffix_values+metadata+3*frame) as u64)*32+4*1024*1024;
             let pressure=fill_memory_except_for_test(allowance);
             let before=used_memory_for_test();
             let result=proof.verify(&path,&settings,&expected);
@@ -80,6 +82,84 @@ mod tests {
             drop(proof);drop(expected);drop(p);
         }
         assert!(outcomes.iter().all(|(_,r)|r.is_ok()),"{outcomes:?}");
+    }
+    #[tokio::test]
+    async fn empty_bootstrap_proof_rejects_same_size_wal_value_and_handles_updates() {
+        use super::super::tests::{config,write};
+        let root=tempfile::tempdir().unwrap();
+        let path=root.path().join("records");
+        let settings=config();
+        let p=RecordPartition::create(&path,settings.clone()).await.unwrap();
+        let a=p.write(write("a","a","alpha",ExpectedVersion::Absent)).await.unwrap();
+        p.write(write("b","b","bravo",ExpectedVersion::Absent)).await.unwrap();
+        {
+            let (mut proof,expected)={
+                let mut inner=p.inner.lock().await;
+                (SourceProof::capture(&mut inner).unwrap(),inner.state.try_clone().unwrap())
+            };
+            proof.verify(&path,&settings,&expected).unwrap();
+            let original=proof.frames.last().unwrap().clone();
+            for change_record in [true,false] {
+                let Entry::Applied(mut decision)=proof_decode::mutation(&original).unwrap() else {panic!("ordinary write frame")};
+                if change_record {
+                    decision.request.document.as_mut().unwrap().insert("body".into(),serde_json::json!("zebra"));
+                } else {
+                    decision.request.operation_id.nonce="c".into();
+                }
+                let changed=encode_entry(&Entry::Applied(decision)).unwrap();
+                assert_eq!(changed.len(),original.len(),"length cannot distinguish these values");
+                *proof.frames.last_mut().unwrap()=changed;
+                assert_eq!(proof.verify(&path,&settings,&expected),Err(storage("replayed State differs from live State")));
+            }
+        }
+        let update=write("update","a","delta",ExpectedVersion::Match(a.version));
+        let latest=p.write(update.clone()).await.unwrap();
+        {
+            let (proof,expected)={
+                let mut inner=p.inner.lock().await;
+                (SourceProof::capture(&mut inner).unwrap(),inner.state.try_clone().unwrap())
+            };
+            // The intermediate version must be replayed from its own WAL
+            // bytes, never borrowed from the final record with the same id.
+            assert_eq!(expected.records.len(),2);
+            assert_eq!(expected.operations.len(),3);
+            proof.verify(&path,&settings,&expected).unwrap();
+        }
+        assert_eq!(p.compact_journal().await.unwrap(),latest.seq);
+        p.finish_service_shutdown().await.unwrap();
+        drop(p);
+        let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
+        assert_eq!(p.write(update).await.unwrap(),latest);
+        assert_eq!(p.get("a").await.unwrap().unwrap().document.unwrap()["body"],"delta");
+        p.finish_service_shutdown().await.unwrap();
+
+        // An actual owned Automatic job must not select a successor when a
+        // same-size live value disagrees with the still-valid committed WAL.
+        let path=root.path().join("mismatch");
+        let p=RecordPartition::create(&path,settings.clone()).await.unwrap();
+        p.write(write("b","b","bravo",ExpectedVersion::Absent)).await.unwrap();
+        let before={
+            let mut inner=p.inner.lock().await;
+            let length=state_proof::length(&inner.state).unwrap();
+            inner.state.records.edit("b",0,|r| {
+                r.document.as_mut().unwrap().insert("body".into(),serde_json::json!("zebra"));
+                Ok(())
+            }).unwrap();
+            assert_eq!(state_proof::length(&inner.state).unwrap(),length);
+            (inner.journal.generation(),inner.journal.physical_bytes())
+        };
+        let job=p.start_index_job(std::time::Duration::from_secs(15),true).unwrap();
+        assert_eq!(job.finish().await,Err(storage("replayed State differs from live State")));
+        {
+            let inner=p.inner.lock().await;
+            assert!(inner.anchor.is_none());
+            assert_eq!((inner.journal.generation(),inner.journal.physical_bytes()),before);
+        }
+        p.finish_service_shutdown().await.unwrap();
+        drop(p);
+        let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
+        assert_eq!(p.get("b").await.unwrap().unwrap().document.unwrap()["body"],"bravo");
+        p.finish_service_shutdown().await.unwrap();
     }
     // One fault at every real synchronous admission site catches errors lost
     // inside serde and journal visitors, not just the first scratch reservation.
@@ -509,6 +589,7 @@ use super::*;
 /// journal is never read by the background worker through a second cursor.
 pub(super) struct SourceProof {
     anchor:Option<anchor::Reference>,
+    local_unarchived:bool,
     pending:Vec<segment::Package>,
     frames:Vec<Vec<u8>>,
     _memory:crate::storage::build_budget::MemoryLease,
@@ -522,7 +603,8 @@ impl SourceCapture {
         let cut=inner.journal.capture_cut().map_err(storage)?;
         let memory=crate::storage::build_budget::reserve_memory((inner.index.pending_seals.len() as u64)
             .checked_mul((2*std::mem::size_of::<segment::Package>()) as u64).ok_or_else(||storage("source package inventory overflow"))?).map_err(memory_error)?;
-        Ok(Self{cut,proof:SourceProof{anchor:inner.anchor.clone(),pending:inner.index.pending_seals.clone(),frames:Vec::new(),_memory:memory}})
+        Ok(Self{cut,proof:SourceProof{anchor:inner.anchor.clone(),local_unarchived:inner.remote.is_none() && inner.archive.is_none(),
+            pending:inner.index.pending_seals.clone(),frames:Vec::new(),_memory:memory}})
     }
     pub(super) async fn collect(mut self,owner:&Arc<Mutex<Inner>>,id:u128,deadline:std::time::Instant)->Result<SourceProof,RecordError> {
         let _memory=crate::storage::build_budget::reserve_memory(crate::storage::journal::READ_CHUNK as u64).map_err(memory_error)?;
@@ -585,7 +667,8 @@ impl SourceProof {
             frames.push(bytes.to_vec());Ok(())
         }).map_err(memory_error)?;
         memory.grow((inner.index.pending_seals.len() as u64).checked_mul((2*std::mem::size_of::<segment::Package>()) as u64).ok_or_else(||storage("source package inventory overflow"))?).map_err(memory_error)?;
-        Ok(Self{anchor:inner.anchor.clone(),pending:inner.index.pending_seals.clone(),frames,_memory:memory})
+        Ok(Self{anchor:inner.anchor.clone(),local_unarchived:inner.remote.is_none() && inner.archive.is_none(),
+            pending:inner.index.pending_seals.clone(),frames,_memory:memory})
     }
     pub(super) async fn verify_remote(&self,remote:&remote_checkpoint::RemoteBuild,root:&Path,config:&RecordConfig)->Result<(),RecordError> {
         remote.verify_source(root,self.anchor.as_ref(),&self.frames,config.max_journal_bytes).await
@@ -604,6 +687,7 @@ impl SourceProof {
         let _phase=Phase::new("background_source_proof",expected.seq);
         if let Some(anchor)=&self.anchor {return anchor.verify_captured_suffix(root,config,expected,&self.frames,&self.pending);}
         let mut replayed=None;
+        let mut share_creates=false;
         for frame in &self.frames {
             let _decode=crate::storage::build_budget::reserve_memory((frame.len() as u64).checked_mul(32).ok_or_else(||storage("source proof decode overflow"))?).map_err(memory_error)?;
             if replayed.is_none() {
@@ -612,12 +696,36 @@ impl SourceProof {
                 state.admit_bytes(checkpoint_codec::json_length(&state)?)?;
                 restore_operation_lookup(&mut state)?;
                 state.admit_bytes(checkpoint_codec::json_length(&state)?)?;
+                share_creates=self.local_unarchived && state.seq==0 && state.records.len()==0
+                    && state.operations.is_empty() && state.groups.is_none()
+                    && expected.groups.is_none() && expected.expirations.is_empty()
+                    && expected.records.live_ttl_count()==0
+                    && expected.records.len()==expected.operations.len()
+                    && usize::try_from(expected.seq).ok()==Some(expected.records.len());
                 replayed=Some(state);continue;
             }
             let entry=proof_decode::mutation(frame)?;
             let state=replayed.as_mut().unwrap();
             let state_bytes = state.admit_replay_frame(checkpoint_codec::json_length(&entry)?)?;
             match entry {
+                Entry::Applied(op) if share_creates && op.receipt.version==1
+                    && op.request.document.is_some() && op.request.vector_patch.is_none()
+                    && op.request.temporal.as_ref().is_none_or(|t| t.expire_at_ms.is_none()) => {
+                    let mut prepared=state_memory::Prepared::new(state,&op)?;
+                    // Replay each decoded value through the normal projector. The
+                    // captured state is only a source of owners after the exact
+                    // canonical comparison, never an authority or proof shortcut.
+                    if prepared.previous.is_none() {
+                        if let Some(value)=expected.records.load(&op.receipt.record_id)? {
+                            if value.same_value(&prepared.record)? {prepared.record=value;}
+                        }
+                        if let Some(&position)=expected.operation_lookup.get(&op.request.operation_id) {
+                            let value=expected.operations.load(position)?;
+                            if value.same_value(&prepared.operation)? {prepared.operation=value;}
+                        }
+                    }
+                    apply_prepared(state,&op,Some(prepared))?;
+                }
                 Entry::Applied(op)=>apply(state,&op)?,
                 Entry::GroupApplied(d)=>group_plan::apply(state,d,state_bytes)?,
                 Entry::Expired(event)=>temporal::apply(state,&event)?,
