@@ -1187,6 +1187,50 @@ impl VectorSegment {
         )
     }
 
+    /// Join two frozen, single-block components without recomputing embeddings
+    /// or clusters. Their headers describe disjoint runs of unchanged vectors.
+    pub(crate) fn copy_frozen_vectors(&mut self, sources: [&Self; 2], ordinals: &[Vec<u16>; 2]) -> Result<(), RecordError> {
+        if !self.is_vector_indexing { return Ok(()); }
+        let (precision, stride) = self.vector_layout();
+        let mut levels = Vec::new();
+        for source in sources {
+            if source.vector_levels != 1 || !source.block_vector_buffer.is_empty()
+                || source.vector_layout() != (precision, stride)
+                || source.min_vector_value != self.min_vector_value || source.max_vector_value != self.max_vector_value {
+                return Err(RecordError::Busy);
+            }
+            let mut reader = VectorBlock::new(&source.vector_file)?;
+            let level = reader.read_level(&source.vector_file, 0, stride, source.indexed_vector_count, None)?;
+            if level.rows as usize != source.indexed_vector_count || level.clusters.len() != source.indexed_cluster_count {
+                return Err(vector_io(invalid_vector("frozen vector counters mismatch")));
+            }
+            levels.push((reader, level));
+        }
+        let clusters = levels.iter().flat_map(|(_, level)| &level.clusters).filter(|cluster| cluster.child_count != 0);
+        let cluster_count = clusters.clone().count();
+        let cluster_count_header = u32::try_from(cluster_count).map_err(|_| RecordError::Busy)?;
+        self.vector_file.write_all(&cluster_count_header.to_le_bytes()).map_err(vector_io)?;
+        for cluster in clusters {
+            self.vector_file.write_all(&cluster.child_count.to_le_bytes()).map_err(vector_io)?;
+        }
+        for (source, (reader, level)) in levels.iter_mut().enumerate() {
+            for row in 0..level.rows {
+                let offset = level.rows_start + u64::from(row) * stride as u64;
+                let bytes = reader.read(&sources[source].vector_file, offset, stride).map_err(vector_io)?;
+                let mut header = *read_record(bytes, self.vector_dimensions, precision).header;
+                let ordinal = usize::from(header.doc_id);
+                header.doc_id = *ordinals[source].get(ordinal)
+                    .ok_or_else(|| vector_io(invalid_vector("unmapped source vector row")))?;
+                self.vector_file.write_all(bytes_of(&header)).map_err(vector_io)?;
+                self.vector_file.write_all(&bytes[size_of::<VectorHeader>()..]).map_err(vector_io)?;
+            }
+        }
+        self.indexed_vector_count = levels.iter().map(|(_, level)| level.rows as usize).sum();
+        self.indexed_cluster_count = cluster_count;
+        self.vector_file.sync_all().map_err(vector_io)?;
+        Ok(())
+    }
+
     pub(crate) fn validate_vectors(&self) -> Result<(), RecordError> {
         if !self.is_vector_indexing {
             return Ok(());

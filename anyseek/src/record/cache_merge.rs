@@ -20,6 +20,93 @@ pub(super) const MAX_ROWS:usize=2*capacity::PACKAGE_RECORDS;
 const MAX_INPUT_BYTES:u64=32*1024*1024;
 const MAX_BUILD_BYTES:u64=256*1024*1024;
 
+struct FrozenPlan {
+    components: Vec<crate::component::RetrievalSegment>,
+    authority: Vec<segment::Package>,
+    head: Option<index_manifest::Manifest>,
+    sequence: u64,
+}
+
+impl FrozenPlan {
+    async fn build(self, root: &Path, config: &RecordConfig, limit: u64)
+        -> Result<(view::MergeSources, VectorIndexArc), RecordError> {
+        let sources = {
+            let _phase = maintenance::Phase::new("native_merge_capture_unlocked", self.sequence);
+            view::RetrievalView::capture_frozen_merge(&self.components, MAX_ROWS).await?.ok_or(RecordError::Busy)?
+        };
+        let [left, right] = sources.segments.as_slice() else { return Err(RecordError::Busy); };
+        let input_bytes = {
+            let _phase = maintenance::Phase::new("native_merge_source_proof_unlocked", self.sequence);
+            let io = crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_| RecordError::Busy)?;
+            io.run_blocking(|| {
+                let mut input_bytes = 0u64;
+                for source in [left, right] {
+                    let path = source.lexical.package_path();
+                    let known = self.authority.iter().find(|package| package.path(root).is_ok_and(|selected| selected.file_name() == path.file_name()));
+                    let files = if let Some(package) = known {
+                        verify_selected_packages(root, std::slice::from_ref(package), limit)?;
+                        package.files.clone()
+                    } else {
+                        let actual = segment::files(path, MAX_INPUT_BYTES)?;
+                        if let Some(selected) = self.head.as_ref().map(|head| head.merge_inventory(root, path, config)).transpose()?.flatten()
+                            && selected.as_slice() != actual.as_slice() {
+                            return Err(storage("derived native merge source changed"));
+                        }
+                        actual
+                    };
+                    input_bytes = files.iter().try_fold(input_bytes, |total, file| {
+                        total.checked_add(file.bytes).filter(|bytes| *bytes <= MAX_INPUT_BYTES).ok_or(RecordError::Busy)
+                    })?;
+                }
+                Ok::<_, RecordError>(input_bytes)
+            })?
+        };
+        // Account for the codec's temporary merge working set separately from
+        // bounded file writes and from component/manifest residency.
+        let build_limit = candidate_build_limit(root);
+        let estimate = input_bytes.checked_mul(16).and_then(|n| n.checked_add(8 * 1024 * 1024 + sources.keys.len() as u64 * 512))
+            .ok_or(RecordError::Busy)?;
+        if estimate > build_limit {
+            log::info!("record_index_view event=native_merge_refused seq={} input_rows={} input_bytes={input_bytes} estimated_bytes={estimate} limit_bytes={build_limit}",
+                self.sequence, sources.keys.len());
+            return Err(RecordError::Busy);
+        }
+        let _scratch = build_budget::admit_retained_memory(estimate)?;
+        let path = root.join(format!("cache-{:032x}", rand::random::<u128>()));
+        let (index, vector) = crate::component::create_index_components(&path, config.index.clone(), &retrieval_schema(config)).await?;
+        let (lexical, rows) = {
+            let _phase = maintenance::Phase::new("native_merge_postings_unlocked", self.sequence);
+            lexical::runtime::Runtime::merge_frozen(&path.join("native"), config,
+                &[left.lexical.clone(), right.lexical.clone()], build_limit).await?
+        };
+        if rows.len() != sources.keys.len() { return Err(RecordError::Busy); }
+        {
+            let _phase = maintenance::Phase::new("native_merge_columns_unlocked", self.sequence);
+            let mut target = vector.write().await;
+            let left = left.vector.read().await;
+            let right = right.vector.read().await;
+            let io = crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_| RecordError::Busy)?;
+            io.run_blocking(|| {
+                target.copy_frozen_rows([&left, &right], &rows)?;
+                lexical.validate_merge_statistics(target.active.as_ref().ok_or_else(|| storage("copied native merge statistics missing"))?)?;
+                segment::sync_tree(&path)
+            })?;
+        }
+        log::info!("record_index_view event=native_merge_built seq={} input_rows={} input_bytes={input_bytes} admitted_bytes={estimate}", self.sequence, rows.len());
+        // This package can be selected by a disposable view, but it never
+        // becomes a package of a recovery checkpoint written by this version.
+        Ok((sources, crate::component::attach_lexical(index, vector, lexical).await))
+    }
+}
+
+fn candidate_build_limit(_root: &Path) -> u64 {
+    #[cfg(test)]
+    if let Some(value) = std::fs::read_to_string(_root.join(".test-cache-merge-build-budget")).ok().and_then(|value| value.parse().ok()) {
+        return value;
+    }
+    MAX_BUILD_BYTES
+}
+
 pub(super) struct Snapshot {
     seq:u64,
     records:Vec<state_memory::Shared<Record>>,
@@ -44,10 +131,7 @@ impl Snapshot {
 
 pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Snapshot,
     retain_package:bool)->Result<(VectorIndexArc,Option<segment::Package>),RecordError> {
-    let build_limit=MAX_BUILD_BYTES;
-    #[cfg(test)]
-    let build_limit=std::fs::read_to_string(root.join(".test-cache-merge-build-budget")).ok()
-        .and_then(|value|value.parse::<u64>().ok()).unwrap_or(build_limit);
+    let build_limit=candidate_build_limit(root);
     let mut estimate=0u64;
     for (position,record) in snapshot.records.iter().enumerate() {
         estimate=estimate.checked_add(build_budget::document_estimate(record.document.as_ref().unwrap(),&config.schema)?)
@@ -229,68 +313,84 @@ impl RecordPartition {
             let _worker=worker;let _admission=admission;
             let started=Instant::now();
             let outcome=std::panic::AssertUnwindSafe(async {
-                let (root,config,snapshot,sources,base,selected,retain_package,_disk,_resources)={
-                    let _writer=writer.lock().await;
-                    let mut inner=owner.lock().await;
-                    let _phase=maintenance::Phase::new("cache_merge_capture_locked",inner.state.seq);
-                    if !inner.healthy {return Err(RecordError::RecoveryRequired);}
-                    if inner.background.is_some() || inner.index_manifest_active {return Err(RecordError::Busy);}
-                    let early = inner.maintenance_requested == Some(EARLY_CAUSE);
+                let (root, config, cut, generation, base, plan, legacy, authority) = {
+                    let _writer = writer.lock().await;
+                    let mut inner = owner.lock().await;
+                    let _phase = maintenance::Phase::new("cache_merge_capture_locked", inner.state.seq);
+                    if !inner.healthy { return Err(RecordError::RecoveryRequired); }
+                    if inner.background.is_some() || inner.index_manifest_active { return Err(RecordError::Busy); }
+                    let cause = inner.maintenance_requested;
+                    let early = cause == Some(EARLY_CAUSE);
+                    let local_creates = inner.supports_queryable_tail() && index_manifest::pure_creates(&inner.state);
                     if early {
-                        // This is an optimization request. It never fences
-                        // writes or upgrades a declined pair to a checkpoint.
                         inner.maintenance_requested = None;
-                        if !inner.supports_queryable_tail() || !index_manifest::pure_creates(&inner.state) {
-                            return Err(RecordError::Busy);
-                        }
+                        if !local_creates { return Err(RecordError::Busy); }
                     }
-                    let Some(sources)=inner.index.capture_merge(MAX_ROWS).await? else {
-                        if !early {inner.maintenance_requested=Some("cache_merge_unavailable");}
-                        return Err(RecordError::Busy);
+                    let root = inner.journal.root().to_path_buf();
+                    let config = inner.config.clone();
+                    let cut = inner.state.seq;
+                    let generation = inner.journal.generation();
+                    let base = inner.anchor.as_ref().map(|anchor| anchor.identity().to_owned());
+                    let authority = inner.anchor.as_ref().map_or_else(Vec::new, |anchor| anchor.retained_packages().to_vec());
+                    let native = local_creates && matches!(cause, Some(EARLY_CAUSE | CAUSE));
+                    let (plan, legacy) = if native {
+                        (Some(FrozenPlan {
+                            components: inner.index.frozen_components().await,
+                            authority: authority.clone(),
+                            head: inner.index.index_manifest.clone(),
+                            sequence: cut,
+                        }), None)
+                    } else {
+                        let Some(sources) = inner.index.capture_merge(MAX_ROWS).await? else {
+                            inner.maintenance_requested = Some("cache_merge_unavailable");
+                            return Err(RecordError::Busy);
+                        };
+                        let resources = crate::resources::io_scope(crate::resources::Lane::Background)
+                            .bytes(sources.keys.len() as u64 * 128).map_err(|_| RecordError::Busy)?;
+                        let snapshot = Snapshot::capture(&inner.state, &inner.config, &sources)?;
+                        let retain_package = anchor::PressureReuse::eligible_state(&inner);
+                        (None, Some((sources, snapshot, retain_package, resources)))
                     };
-                    let root=inner.journal.root().to_path_buf();
-                    let limit=inner.config.max_journal_bytes.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024))
-                        .ok_or_else(||storage("cache merge disk budget overflow"))?;
-                    let disk=crate::storage::build_budget::DiskScope::begin_concurrent(&root,limit).map_err(storage)?;
-                    let resources=crate::resources::io_scope(crate::resources::Lane::Background)
-                        .bytes((sources.keys.len() as u64).checked_mul(128).ok_or(RecordError::Busy)?).map_err(|_|RecordError::Busy)?;
-                    let snapshot=Snapshot::capture(&inner.state,&inner.config,&sources)?;
-                    let config=inner.config.clone();
-                    let base=serde_json::to_vec(&inner.anchor).map_err(storage)?;
-                    let selected=if let Some(anchor)=&inner.anchor {
-                        let canonical=root.canonicalize().map_err(storage)?;
-                        anchor.retained_packages().iter()
-                            .filter(|package|sources.segments.iter().any(|segment|package.path(&canonical).is_ok_and(|path|path==segment.lexical.package_path())))
-                            .cloned().collect::<Vec<_>>()
-                    } else {Vec::new()};
-                    // A cache build uses the existing owner/GC barrier without
-                    // copying a WAL suffix. Live updates propagate retirement
-                    // through source tokens and are reconciled during install.
-                    inner.background=Some(indexer::Tail{id,entries:Vec::new(),bytes:0,max_bytes:0,overflowed:true,revision:0});
-                    if inner.maintenance_requested==Some(CAUSE){inner.maintenance_requested=None;}
-                    let retain_package=anchor::PressureReuse::eligible_state(&inner);
-                    (root,config,snapshot,sources,base,selected,retain_package,disk,resources)
+                    // Source handles and the background owner prevent rotation
+                    // and retirement while the independent build runs.
+                    inner.background = Some(indexer::Tail { id, entries: Vec::new(), bytes: 0, max_bytes: 0, overflowed: true, revision: 0 });
+                    if cause == Some(CAUSE) { inner.maintenance_requested = None; }
+                    (root, config, cut, generation, base, plan, legacy, authority)
                 };
                 #[cfg(test)]
-                pause(&root,timeout).await;
-                if started.elapsed()>=timeout{return Err(RecordError::Busy);}
-                // Verify participating authority packages outside the guard.
-                // Untouched packages/WAL remain authenticated by checkpoint
-                // and cold recovery; cache compaction cannot certify over them.
-                let limit=config.max_journal_bytes.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024)).ok_or(RecordError::Busy)?;
-                verify_selected_packages(&root,&selected,limit)?;
-                let (candidate,mut package)={let _phase=maintenance::Phase::new("cache_merge_build_unlocked",snapshot.seq);
-                    build_candidate(&root,&config,&snapshot,retain_package).await?};
+                pause(&root, timeout).await;
+                if started.elapsed() >= timeout { return Err(RecordError::Busy); }
+                let limit = anchor::closure_limit(config.max_journal_bytes)?;
+                let _disk = {
+                    let _phase = maintenance::Phase::new("cache_merge_disk_scope_unlocked", cut);
+                    let io = crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_| RecordError::Busy)?;
+                    io.run_blocking(|| crate::storage::build_budget::DiskScope::begin_concurrent(&root, limit)).map_err(storage)?
+                };
+                let native = plan.is_some();
+                let (sources, candidate, mut package, _resources) = if let Some(plan) = plan {
+                    let (sources, candidate) = plan.build(&root, &config, limit).await?;
+                    (sources, candidate, None, None)
+                } else {
+                    let (sources, snapshot, retain_package, resources) = legacy.ok_or(RecordError::Busy)?;
+                    let selected = authority.into_iter().filter(|package| sources.segments.iter().any(|segment| {
+                        package.path(&root).is_ok_and(|path| path.file_name() == segment.lexical.package_path().file_name())
+                    })).collect::<Vec<_>>();
+                    verify_selected_packages(&root, &selected, limit)?;
+                    let _phase = maintenance::Phase::new("cache_merge_build_unlocked", cut);
+                    let (candidate, package) = build_candidate(&root, &config, &snapshot, retain_package).await?;
+                    (sources, candidate, package, Some(resources))
+                };
                 #[cfg(test)]
                 if root.join(".test-cache-merge-fail-before-install").exists(){return Err(storage("injected private cache candidate failure"));}
-                let cut=snapshot.seq;
                 {
                     let _writer=writer.lock().await;
                     let mut inner=owner.lock().await;
                     let _phase=maintenance::Phase::new("cache_merge_install_locked",inner.state.seq);
                     if !inner.healthy {return Err(RecordError::RecoveryRequired);}
                     if started.elapsed()>=timeout || inner.background.as_ref().is_none_or(|tail|tail.id!=id)
-                        || serde_json::to_vec(&inner.anchor).map_err(storage)?!=base {return Err(RecordError::Busy);}
+                        || inner.journal.generation() != generation
+                        || inner.anchor.as_ref().map(anchor::Reference::identity) != base.as_deref()
+                        || (native && !index_manifest::pure_creates(&inner.state)) { return Err(RecordError::Busy); }
                     if package.is_some() && inner.index.merge_packages.try_reserve(1).is_err() {
                         package=None;
                     }

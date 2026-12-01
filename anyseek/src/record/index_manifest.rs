@@ -112,6 +112,16 @@ pub(super) fn pure_creates(state: &State) -> bool {
 }
 
 impl Manifest {
+    pub(super) fn merge_inventory(&self, root: &Path, package: &Path, config: &RecordConfig)
+        -> Result<Option<segment::Inventory>, RecordError> {
+        let Some(part) = self.parts.iter().find(|part| package.file_name().is_some_and(|name| name == part.package.as_str()))
+            else { return Ok(None); };
+        let (value, _memory): (PackageMetadata, _) = read_metadata(root, &part.metadata, metadata_limit(config))?;
+        if checkpoint_codec::json_digest(&value)? != part.checksum || value.active.keys.len() != part.rows {
+            return Err(storage("independent index package metadata mismatch"));
+        }
+        Ok(Some(value.files))
+    }
     fn name(&self) -> String {
         format!("{HEAD}{:016x}-{:016x}-{:016x}", self.generation, self.cut, self.revision)
     }
@@ -500,13 +510,19 @@ mod tests {
         for refuse in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().join("records");
-            let partition = RecordPartition::create(&root, config()).await.unwrap();
+            let mut settings = config();
+            settings.schema.push(SchemaField::new("label".into(), false, false, false, crate::index::FieldType::String, true, 1.0));
+            let partition = RecordPartition::create(&root, settings.clone()).await.unwrap();
             if refuse {
                 std::fs::write(root.join(".test-cache-merge-build-budget"), b"1").unwrap();
             }
             for ordinal in 0..6 {
                 let id = format!("id-{ordinal}");
-                partition.write(write(&id, &id, "alpha", ExpectedVersion::Absent)).await.unwrap();
+                let mut request = write(&id, &id, &format!("alpha term{ordinal}"), ExpectedVersion::Absent);
+                let document = request.document.as_mut().unwrap();
+                document.insert("label".into(), serde_json::json!(id));
+                if ordinal == 5 { document.insert("vector".into(), serde_json::json!([0.0, 3.0])); }
+                partition.write(request).await.unwrap();
                 rotate(&partition).await;
             }
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -530,6 +546,21 @@ mod tests {
             let last = partition.write(write("next", "next", "alpha", ExpectedVersion::Absent)).await.unwrap();
             assert_eq!(last.seq, 7);
             assert_eq!(query(&partition, SearchMode::Lexical).await.count_total, 7);
+            partition.finish_service_shutdown().await.unwrap();
+            drop(partition);
+            let reopened = RecordPartition::open(&root, settings.max_journal_bytes).await.unwrap();
+            assert_eq!(reopened.inner.lock().await.index.index_manifest.as_ref().unwrap().cut(), 6);
+            for ordinal in [4, 5] {
+                let id = format!("id-{ordinal}");
+                let filters = vec![FacetFilter::String { field: "label".into(), filter: vec![id.clone()] }];
+                let lexical = reopened.search(format!("term{ordinal}"), None, SearchMode::Lexical, filters.clone(), 10).await.unwrap();
+                assert_eq!(lexical.hits.len(), 1);
+                assert_eq!(lexical.hits[0].record.record_id, id);
+                let vector = reopened.search(String::new(), Some(Embedding::F32(vec![0.0, 1.0])),
+                    SearchMode::Vector { similarity_threshold: Some(0.5), ann_mode: AnnMode::All }, filters, 10).await.unwrap();
+                assert_eq!(vector.hits.len(), usize::from(ordinal == 5));
+            }
+            reopened.finish_service_shutdown().await.unwrap();
         }
     }
 
