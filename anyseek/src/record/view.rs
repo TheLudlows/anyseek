@@ -17,6 +17,9 @@ pub(super) struct RetrievalView {
     // Ordered like query components after the mutable tail, before certified packages.
     pub(super) pending_seals: Vec<segment::Package>,
     pub(super) detached_cache: bool,
+    // Local unanchored cache-merge outputs with an inventory captured at
+    // creation. Never independently visible to recovery.
+    pub(super) merge_packages: Vec<segment::Package>,
     merge_address_memory: Option<crate::storage::build_budget::MemoryLease>,
     merge_address_scope: Option<crate::resources::Lease>,
     // Committed execution buffers native inputs while Record/vector materialization owns
@@ -191,6 +194,7 @@ impl RetrievalView {
             physical_versions: ordinals.iter().filter(|key| !key.is_empty()).count(),
             pending_seals: Vec::new(),
             detached_cache: false,
+            merge_packages: Vec::new(),
             merge_address_memory: None,
             merge_address_scope: None,
             batch: false,
@@ -550,9 +554,12 @@ impl RetrievalView {
         }
         Ok(bytes)
     }
+    pub(super) async fn ordered_storage_paths(&self)->Vec<PathBuf>{
+        self.query.read().await.segments.iter()
+            .map(|segment| segment.lexical.package_path().to_owned()).collect()
+    }
     pub(super) async fn storage_paths(&self)->Vec<PathBuf>{
-        let mut paths = self.query.read().await.segments.iter()
-            .map(|segment| segment.lexical.package_path().to_owned()).collect::<Vec<_>>();
+        let mut paths = self.ordered_storage_paths().await;
         paths.push(PathBuf::from(&self.tail.read().await.index_path_string));
         paths.sort(); paths.dedup(); paths
     }

@@ -37,6 +37,7 @@ struct Plan {
     resources: crate::resources::Lease,
     source:Option<maintenance::SourceCapture>,
     native:Option<anchor::NativeReuse>,
+    pressure:Option<anchor::PressureReuse>,
     intent:maintenance::Intent,
     remote:Option<remote_checkpoint::RemoteBuild>,
     archive: Option<(local_archive::Policy, u64)>,
@@ -203,6 +204,7 @@ impl RecordPartition {
                         Some(anchor::NativeReuse::capture(&inner,admission).await?)
                     }else{None}
                 }else{None};
+                let pressure=if automatic {anchor::PressureReuse::capture(&inner).await?}else{None};
                 let archive = inner.archive.clone().map(|policy| (policy, inner.journal.generation()));
                 let source=if matches!(mode, JobMode::Automatic | JobMode::Compact) || archive.is_some() {Some(maintenance::SourceCapture::capture(&inner)?)}else{None};
                 // Complete fallible local capture before acquiring the remote pin.
@@ -224,13 +226,13 @@ impl RecordPartition {
                     inner.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
                     return Err(RecordError::RecoveryRequired);
                 }
-                let result = Plan {source,native,intent,root,config:inner.config.clone(),snapshot,prior:inner.payloads.clone(),
+                let result = Plan {source,native,pressure,intent,root,config:inner.config.clone(),snapshot,prior:inner.payloads.clone(),
                     base,disk,memory,resources,
                     remote,archive};
                 inner.background = Some(Tail{id,entries:Vec::new(),bytes:0,max_bytes:tail_bytes,overflowed:false,revision:0});
                 result
             };
-            let Plan{source,native,intent,root,config,mut snapshot,prior,base,disk,memory,resources:_resources,
+            let Plan{source,native,pressure,intent,root,config,mut snapshot,prior,base,disk,memory,resources:_resources,
                 remote,archive} = plan;
             let cut = snapshot.seq;
             #[cfg(any(test,feature="fault-injection"))]
@@ -295,10 +297,11 @@ impl RecordPartition {
                     }
                     JobMode::EventTime(limits) => anchor::Reference::prepare_event_time(&root,&config,&encoded,prior,limits).await?,
                     JobMode::Entity => anchor::Reference::prepare_entity(&root,&config,&encoded,prior).await?,
-                    _ => anchor::Reference::prepare_rebuild(&root,&config,&encoded,prior).await?,
+                    _ => anchor::Reference::prepare_rebuild(&root,&config,&encoded,prior,pressure.as_ref()).await?,
                 };
                 drop(source);
                 drop(native);
+                drop(pressure);
                 #[cfg(test)]
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-prepared").exists() {
                     return Err(storage("injected candidate rejection before certificate"));

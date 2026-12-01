@@ -17,7 +17,7 @@ async fn prepare(p: &RecordPartition) -> (MergeSources, VectorIndexArc) {
             inner.config.clone(), inner.journal.root().to_owned())
     };
     let snapshot = cache_merge::Snapshot::capture(&state, &settings, &sources).unwrap();
-    let candidate = cache_merge::build_candidate(&root, &settings, &snapshot).await.unwrap();
+    let (candidate, _) = cache_merge::build_candidate(&root, &settings, &snapshot, false).await.unwrap();
     (sources, candidate)
 }
 async fn install(p: &RecordPartition, sources: &MergeSources, candidate: VectorIndexArc) {

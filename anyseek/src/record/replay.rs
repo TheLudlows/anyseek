@@ -143,8 +143,8 @@ impl Context<'_> {
                 let snapshot=match cache_merge::Snapshot::capture(self.state,self.config,&sources) {
                     Ok(snapshot)=>snapshot,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
                 };
-                let merged=match cache_merge::build_candidate(self.root,self.config,&snapshot).await {
-                    Ok(merged)=>merged,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
+                let merged=match cache_merge::build_candidate(self.root,self.config,&snapshot,false).await {
+                    Ok((merged,_))=>merged,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
                 };
                 self.index.install_merge(&sources,merged,self.ordinals,self.locations,capacity::address_slots()?).await
             }.await?;

@@ -1492,6 +1492,10 @@ impl RecordPartition {
         }
         log::info!("record_recovery stage=decoded seq={} elapsed_ms={} measure_us={recovery_measure_us} apply_us={recovery_apply_us}",state.seq,recovery_started.elapsed().as_millis());
         validate_open_authority(&config, &state).await?;
+        // Bootstrap authority references no native packages. After validating
+        // its complete committed WAL, discard any pre-checkpoint merge winners
+        // left by a crash before reserving the recovery build's disk budget.
+        if selected.is_none() {anchor::Reference::reclaim_unselected_segments(path,None)?;}
         let mut snapshot_bytes = checkpoint_codec::length(&config, &state)?;
         log::info!("record_recovery stage=validated seq={} elapsed_ms={}",state.seq,recovery_started.elapsed().as_millis());
         let rebuild_in_packages = prepared.is_none() && state.records.len() > capacity::PACKAGE_RECORDS;
@@ -1516,7 +1520,7 @@ impl RecordPartition {
         };
         log::info!("record_recovery stage=index_built seq={} elapsed_ms={}",state.seq,recovery_started.elapsed().as_millis());
         if let Some(reference)=selected.as_ref(){
-            reference.reclaim_unselected_segments(path)?;
+            anchor::Reference::reclaim_unselected_segments(path,Some(reference))?;
         }
         if selected.is_some() || rebuild_in_packages {
             let target=path.join(format!("segment-{:032x}",rand::random::<u128>()));

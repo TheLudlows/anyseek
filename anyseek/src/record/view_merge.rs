@@ -180,8 +180,10 @@ impl RetrievalView {
         // actually removed from the topology are dropped; original readers keep
         // their native package pins, and authority-selected packages remain roots.
         let removed = sources.segments.iter().map(|segment| segment.lexical.package_path()).collect::<Vec<_>>();
-        self.pending_seals.retain(|package| !removed.iter().any(|path|
-            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == format!("segment-{}", package.id))));
+        let keep = |package: &segment::Package| !removed.iter().any(|path|
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == format!("segment-{}", package.id)));
+        self.pending_seals.retain(keep);
+        self.merge_packages.retain(keep);
         // Old handles may still score against this topology. After replacement
         // their masks follow shared live tokens through the general join.
         for source in &sources.segments {

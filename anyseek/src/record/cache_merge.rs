@@ -14,6 +14,7 @@ fn verify_selected_packages(root:&Path,selected:&[segment::Package],limit:u64)->
     Ok(())
 }
 pub(super) const CAUSE:&str="derived_cache_merge";
+pub(super) const CHECKPOINT_CAUSE:&str="cache_merge_retry_checkpoint";
 pub(super) const MAX_ROWS:usize=2*capacity::PACKAGE_RECORDS;
 const MAX_INPUT_BYTES:u64=32*1024*1024;
 const MAX_BUILD_BYTES:u64=256*1024*1024;
@@ -40,8 +41,8 @@ impl Snapshot {
     }
 }
 
-pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Snapshot)
-    ->Result<VectorIndexArc,RecordError> {
+pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Snapshot,
+    retain_package:bool)->Result<(VectorIndexArc,Option<segment::Package>),RecordError> {
     let build_limit=MAX_BUILD_BYTES;
     #[cfg(test)]
     let build_limit=std::fs::read_to_string(root.join(".test-cache-merge-build-budget")).ok()
@@ -51,11 +52,33 @@ pub(super) async fn build_candidate(root:&Path,config:&RecordConfig,snapshot:&Sn
         estimate=estimate.checked_add(build_budget::document_estimate(record.document.as_ref().unwrap(),&config.schema)?)
             .filter(|n|*n<=build_limit).ok_or(RecordError::Busy)?;
     }
-    let path=root.join(format!("cache-{:032x}",rand::random::<u128>()));
+    let id=format!("{:032x}",rand::random::<u128>());
+    let path=root.join(format!("{}-{id}",if retain_package {"segment"} else {"cache"}));
     let (candidate,_)=build_records_at(root,&path,config,snapshot.seq,snapshot.records.iter().map(|record|&**record).collect()).await?;
     candidate.commit().await.map_err(storage)?;
     candidate.read().await.segments[0].lexical.seal().await?;
-    Ok(candidate)
+    // A local pressure checkpoint may reuse this exact output, never an
+    // unverified directory found on disk. Capture the inventory while the
+    // freshly built package is still private and hold its native file pin.
+    let package=if retain_package {
+        let limit=anchor::closure_limit(config.max_journal_bytes)?;
+        match crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await {
+            Ok(io)=>match io.run_blocking(||{
+                #[cfg(test)]
+                let _pressure=root.join(".test-optional-merge-inventory-pressure").exists()
+                    .then(crate::storage::build_budget::fill_memory_for_test);
+                segment::Package::seal(root,&path,id,limit)
+            }) {
+                Ok(package)=>Some(package),
+                // The proof is optional. The completely built immutable
+                // package can still serve as a disposable cache.
+                Err(RecordError::Busy)=>None,
+                Err(error)=>return Err(error),
+            },
+            Err(_)=>None,
+        }
+    } else {None};
+    Ok((candidate,package))
 }
 
 /// Recovery cannot make an optional compaction heuristic an admission rule for
@@ -191,7 +214,7 @@ impl RecordPartition {
             let _worker=worker;let _admission=admission;
             let started=Instant::now();
             let outcome=std::panic::AssertUnwindSafe(async {
-                let (root,config,snapshot,sources,base,selected,_disk,_resources)={
+                let (root,config,snapshot,sources,base,selected,retain_package,_disk,_resources)={
                     let _writer=writer.lock().await;
                     let mut inner=owner.lock().await;
                     let _phase=maintenance::Phase::new("cache_merge_capture_locked",inner.state.seq);
@@ -210,15 +233,19 @@ impl RecordPartition {
                     let snapshot=Snapshot::capture(&inner.state,&inner.config,&sources)?;
                     let config=inner.config.clone();
                     let base=serde_json::to_vec(&inner.anchor).map_err(storage)?;
-                    let selected=inner.anchor.as_ref().map(|anchor|anchor.retained_packages().iter()
-                        .filter(|package|sources.segments.iter().any(|segment|package.path(&root).is_ok_and(|path|path==segment.lexical.package_path())))
-                        .cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    let selected=if let Some(anchor)=&inner.anchor {
+                        let canonical=root.canonicalize().map_err(storage)?;
+                        anchor.retained_packages().iter()
+                            .filter(|package|sources.segments.iter().any(|segment|package.path(&canonical).is_ok_and(|path|path==segment.lexical.package_path())))
+                            .cloned().collect::<Vec<_>>()
+                    } else {Vec::new()};
                     // A cache build uses the existing owner/GC barrier without
                     // copying a WAL suffix. Live updates propagate retirement
                     // through source tokens and are reconciled during install.
                     inner.background=Some(indexer::Tail{id,entries:Vec::new(),bytes:0,max_bytes:0,overflowed:true,revision:0});
                     if inner.maintenance_requested==Some(CAUSE){inner.maintenance_requested=None;}
-                    (root,config,snapshot,sources,base,selected,disk,resources)
+                    let retain_package=anchor::PressureReuse::eligible_state(&inner);
+                    (root,config,snapshot,sources,base,selected,retain_package,disk,resources)
                 };
                 #[cfg(test)]
                 pause(&root,timeout).await;
@@ -228,8 +255,8 @@ impl RecordPartition {
                 // and cold recovery; cache compaction cannot certify over them.
                 let limit=config.max_journal_bytes.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024)).ok_or(RecordError::Busy)?;
                 verify_selected_packages(&root,&selected,limit)?;
-                let candidate={let _phase=maintenance::Phase::new("cache_merge_build_unlocked",snapshot.seq);
-                    build_candidate(&root,&config,&snapshot).await?};
+                let (candidate,mut package)={let _phase=maintenance::Phase::new("cache_merge_build_unlocked",snapshot.seq);
+                    build_candidate(&root,&config,&snapshot,retain_package).await?};
                 #[cfg(test)]
                 if root.join(".test-cache-merge-fail-before-install").exists(){return Err(storage("injected private cache candidate failure"));}
                 let cut=snapshot.seq;
@@ -240,9 +267,13 @@ impl RecordPartition {
                     if !inner.healthy {return Err(RecordError::RecoveryRequired);}
                     if started.elapsed()>=timeout || inner.background.as_ref().is_none_or(|tail|tail.id!=id)
                         || serde_json::to_vec(&inner.anchor).map_err(storage)?!=base {return Err(RecordError::Busy);}
+                    if package.is_some() && inner.index.merge_packages.try_reserve(1).is_err() {
+                        package=None;
+                    }
                     if !inner.install_cache_merge(&sources, candidate, capacity::address_slots()?).await? {
                         return Err(RecordError::Busy);
                     }
+                    if let Some(package)=package {inner.index.merge_packages.push(package);}
                     // Never advance consumers: mutable-tail work may still lag.
                 }
                 // Source handles and snapshot drop after the publication guard.
@@ -261,7 +292,7 @@ impl RecordPartition {
             }
             if result.is_err() && inner.maintenance_requested.is_none()
                 && inner.index.component_count().await>=capacity::package_target(inner.state.records.len())+1 {
-                inner.maintenance_requested=Some("cache_merge_retry_checkpoint");
+                inner.maintenance_requested=Some(CHECKPOINT_CAUSE);
             }
             if inner.healthy {
                 if let Err(error)=inner.reclaim_anchor_objects().await {log::warn!("cache merge retirement deferred: {error}");}
@@ -327,6 +358,7 @@ mod tests {
             let native={let inner=p.inner.lock().await;inner.index.test_index().read().await.segments[1].lexical.clone()};
             native.snapshot().await.unwrap()
         };
+        std::fs::write(root.join(".test-optional-merge-inventory-pressure"),b"optional").unwrap();
         std::fs::write(root.join(".test-cache-merge-pause"),b"pause").unwrap();
         let job=p.start_cache_merge_job(Duration::from_secs(20)).unwrap();started(&root).await;
         p.write(write("update","a","beta",ExpectedVersion::Match(1))).await.unwrap();
@@ -335,7 +367,8 @@ mod tests {
         p.write(write("d","d","alpha",ExpectedVersion::Absent)).await.unwrap();
         std::fs::remove_file(root.join(".test-cache-merge-pause")).unwrap();
         assert_eq!(job.finish().await.unwrap(),3);
-        {let inner=p.inner.lock().await;assert!(inner.anchor.is_none());assert_eq!(inner.state.seq,6);assert!(inner.index.detached_cache);assert_eq!(inner.index.component_count().await,2);}
+        {let inner=p.inner.lock().await;assert!(inner.anchor.is_none());assert_eq!(inner.state.seq,6);assert!(inner.index.detached_cache);assert_eq!(inner.index.component_count().await,2);
+            assert!(inner.index.merge_packages.is_empty(),"inventory pressure must not spoil a successful merge");}
         assert_eq!(held.identities.len(),1);
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,2);
         assert_eq!(p.get("a").await.unwrap().unwrap().version,2);
@@ -353,9 +386,16 @@ mod tests {
         assert_eq!(p.start_cache_merge_job(Duration::from_secs(20)).unwrap().finish().await,
             Err(storage("injected private cache candidate failure")));
         {let inner=p.inner.lock().await;assert!(inner.healthy);assert!(inner.background.is_none());assert!(inner.anchor.is_none());assert_eq!(inner.index.component_count().await,3);}
+        assert!(!std::fs::read_dir(&root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with("segment-")));
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,3);
         p.finish_service_shutdown().await.unwrap();drop(p);
+        // Simulate stopping after a private segment is durable but before
+        // installing it or selecting a checkpoint.
+        let orphan=root.join(format!("segment-{}","d".repeat(32)));
+        std::fs::create_dir(&orphan).unwrap();
+        std::fs::write(orphan.join("unselected"),b"not a recovery source").unwrap();
         let p=RecordPartition::open(&root,config().max_journal_bytes).await.unwrap();
+        assert!(!orphan.exists());
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,3);
     }
     #[tokio::test]
@@ -435,6 +475,160 @@ mod tests {
         drop(p);
         let p=RecordPartition::open(&root,settings.max_journal_bytes).await.unwrap();
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,3+padded);
+    }
+
+    #[tokio::test]
+    async fn scheduled_pressure_checkpoints_reuse_verified_packages_and_release_writes() {
+        let create=|id:&str| {
+            let mut request=write(id,id,"alpha",ExpectedVersion::Absent);
+            request.document.as_mut().unwrap().shift_remove("vector");
+            request
+        };
+        for corrupt in [false,true] {
+            let temporary=tempfile::tempdir_in(".").unwrap();
+            let directory_name=temporary.path().file_name().unwrap();
+            let root=Path::new(".").join(directory_name).join("records");
+            assert!(root.is_relative());
+            let mut settings=config();
+            settings.schema.push(SchemaField::new("bucket".into(),false,false,false,
+                crate::index::FieldType::Int,true,1.0));
+            let p=RecordPartition::create(&root,settings.clone()).await.unwrap();
+            let mut last=None;
+            for i in 0..14 {
+                let id=format!("r{i:02}");
+                let request=create(&id);
+                let receipt=p.write(request.clone()).await.unwrap();
+                last=Some((request,receipt));
+                rotate(&p).await;
+                if i%2==1 {p.start_cache_merge_job(Duration::from_secs(20)).unwrap().finish().await.unwrap();}
+            }
+            let (request,receipt)=last.unwrap();
+            p.write(create("small")).await.unwrap();
+            p.inner.lock().await.maintain_index_tail().await.unwrap();
+            let witnesses=p.inner.lock().await.index.merge_packages.clone();
+            assert_eq!(witnesses.len(),7);
+            // Force exactly the optional build-work gate that trips when
+            // the 128-row slot can no longer merge into a ~3,072-row package.
+            std::fs::write(root.join(".test-cache-merge-build-budget"),b"1").unwrap();
+            // After the first publication, repeat on an already anchored root.
+            // Tiny forced seals reduce the workload without altering the real
+            // package limit, merge failure, scheduler or publication path.
+            let mut affected=None;
+            let mut last_success=None;
+            for (cycle,wanted_reused_rows) in [10usize,13,15].into_iter().enumerate() {
+                let (generation,cut,old_rows,old_paths)={
+                    let inner=p.inner.lock().await;
+                    assert_eq!(inner.index.component_count().await,9);
+                    assert_eq!(inner.maintenance_requested,Some(CAUSE));
+                    let paths=inner.index.ordered_storage_paths().await;
+                    let stats=inner.index.local_statistics().await.unwrap();
+                    let rows=paths.iter().zip(stats).skip(1)
+                        .filter_map(|(path,active)|Some((path.file_name()?.to_str()?.strip_prefix("segment-")?.to_owned(),active.keys.len())))
+                        .collect::<BTreeMap<_,_>>();
+                    (inner.journal.generation(),inner.state.seq,rows,paths)
+                };
+                assert!(p.inner.lock().await.anchor.is_some()==(cycle>0));
+                if corrupt {
+                    // Only a provisional merge package is damaged here.
+                    // Automatic source authentication still protects its WAL.
+                    let package=witnesses.iter().min_by_key(|p| &p.id).unwrap();
+                    std::fs::write(package.path(&root).unwrap().join("schema.json"),b"[]").unwrap();
+                }
+                let first=create(&format!("cycle-{cycle}-first"));
+                assert_eq!(p.write(first.clone()).await,Err(RecordError::Busy));
+                crate::record::tests::wait_maintenance_idle(&p).await;
+                assert_eq!(p.inner.lock().await.maintenance_requested,Some(CHECKPOINT_CAUSE));
+                // Preserve prior reader pins during a subsequent checkpoint.
+                let pin=package_pins::Pin::acquire(&old_paths).unwrap();
+                assert_eq!(p.write(first.clone()).await,Err(RecordError::Busy));
+                crate::record::tests::wait_maintenance_idle(&p).await;
+                {
+                    let inner=p.inner.lock().await;
+                    assert!(inner.maintenance_requested.is_none());
+                    assert_eq!(inner.journal.generation(),generation+1);
+                    assert_eq!(inner.state.seq,cut);
+                    let packages=inner.anchor.as_ref().unwrap().retained_packages();
+                    let reused=packages.iter().filter_map(|p|old_rows.get(&p.id)).sum::<usize>();
+                    assert_eq!(reused,if corrupt {0}else{wanted_reused_rows});
+                    assert_eq!(inner.index.component_count().await,if corrupt {2}else{7});
+                    if let Some(package)=packages.iter().find(|p|old_rows.contains_key(&p.id)) {
+                        let package_path=package.path(&root.canonicalize().unwrap()).unwrap();
+                        let paths=inner.index.ordered_storage_paths().await;
+                        let slot=paths.iter().position(|path|path==&package_path).unwrap();
+                        affected=Some(inner.index.local_statistics().await.unwrap()[slot].keys.clone());
+                    }
+                    eprintln!("pressure cycle {cycle}: frozen {} -> {}, reused {reused}, rebuilt {}",old_paths.len()-1,packages.len(),cut as usize-reused);
+                    assert!(old_paths.iter().all(|path|path.exists()),"published cleanup must honor old readers");
+                }
+                drop(pin);
+                if cycle==1 {
+                    let inner=p.inner.lock().await;
+                    let selected=inner.index.ordered_storage_paths().await;
+                    let retired:Vec<_>=old_paths.iter().filter(|path|!selected.contains(path)).collect();
+                    assert!(!retired.is_empty());
+                    inner.reclaim_anchor_objects().await.unwrap();
+                    assert!(retired.iter().all(|path|!path.exists()),"unreferenced retired packages must be collectible");
+                }
+                // Consume the reclaimed slots using real committed writes and
+                // the ordinary rotation gate. Refused attempts above must
+                // not consume the idempotency receipt or advance the cut.
+                let got=p.write(first.clone()).await.unwrap();
+                assert_eq!(got.seq,cut+1);
+                last_success=Some((first,got));
+                if corrupt || cycle==2 {break;}
+                p.inner.lock().await.maintain_index_tail().await.unwrap();
+                let second=format!("cycle-{cycle}-second");
+                let got=p.write(create(&second)).await.unwrap();
+                assert_eq!(got.seq,cut+2);
+                p.inner.lock().await.maintain_index_tail().await.unwrap();
+            }
+            let (post_request,post_receipt)=last_success.unwrap();
+            let updates=if let Some(keys)=affected {
+                let mut patch=write("patch",&keys[0],"",ExpectedVersion::Match(1));
+                patch.document=None;
+                patch.vector_patch=Some(serde_json::from_value(serde_json::json!({"vector":[0.0,3.0]})).unwrap());
+                let patched=p.write(patch.clone()).await.unwrap();
+                assert_eq!(patched.version,1);
+                assert!(p.get(&patch.record_id).await.unwrap().unwrap().document.unwrap().contains_key("vector"));
+                assert!(!anchor::PressureReuse::eligible_state(&*p.inner.lock().await));
+                let mut update=write("update",&keys[0],"bravo",ExpectedVersion::Match(1));
+                update.document.as_mut().unwrap().insert("bucket".into(),serde_json::json!(9));
+                update.document.as_mut().unwrap().insert("vector".into(),serde_json::json!([0.0,2.0]));
+                let updated=p.write(update.clone()).await.unwrap();
+                let mut remove=write("remove",&keys[1],"",ExpectedVersion::Match(1));remove.document=None;
+                let removed=p.write(remove.clone()).await.unwrap();
+                Some((patch,patched,update,updated,remove,removed))
+            } else {None};
+            let mut p=p;
+            for reopen in [false,true] {
+                if reopen {
+                    p.finish_service_shutdown().await.unwrap();drop(p);
+                    p=RecordPartition::open(&root,settings.max_journal_bytes).await.unwrap();
+                }
+                assert_eq!(p.write(request.clone()).await.unwrap(),receipt);
+                assert_eq!(p.write(post_request.clone()).await.unwrap(),post_receipt);
+                assert_eq!(p.get(&post_request.record_id).await.unwrap().unwrap().version,1);
+                assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],20).await.unwrap().count_total,if corrupt {16}else{18});
+                if let Some((patch,patched,update,updated,remove,removed))=&updates {
+                    assert_eq!(p.write(patch.clone()).await.unwrap(),*patched);
+                    assert_eq!(p.write(update.clone()).await.unwrap(),*updated);
+                    assert_eq!(p.write(remove.clone()).await.unwrap(),*removed);
+                    assert_eq!(p.get(&update.record_id).await.unwrap().unwrap().version,2);
+                    assert!(p.get(&remove.record_id).await.unwrap().is_none());
+                    let filters=vec![FacetFilter::Int{field:"bucket".into(),filter:9..10}];
+                    let lexical=p.search("bravo".into(),None,SearchMode::Lexical,filters.clone(),20).await.unwrap();
+                    let vector=p.search("".into(),Some(Embedding::F32(vec![0.0,1.0])),
+                        SearchMode::Vector{similarity_threshold:Some(0.999),ann_mode:crate::vector_similarity::AnnMode::All},
+                        filters,20).await.unwrap();
+                    for result in [lexical,vector] {
+                        assert_eq!(result.count_total,1);
+                        assert_eq!(result.hits[0].record.record_id,update.record_id);
+                        assert_eq!(result.hits[0].record.version,2);
+                    }
+                }
+            }
+            p.finish_service_shutdown().await.unwrap();
+        }
     }
 }
 
