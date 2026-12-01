@@ -26,17 +26,6 @@ mod tests {
 
     #[test]
     fn local_prefix_matches_full_state_counts_replays_and_wire_budget() {
-        // Budget exhaustion is process-wide. Follow the existing ownership
-        // tests' exact-child pattern so parallel tests retain their own pool.
-        const FLAG: &str = "ANYSEEK_PLANNING_VIEW_CHILD";
-        const NAME: &str = "record::write::planning::tests::local_prefix_matches_full_state_counts_replays_and_wire_budget";
-        if std::env::var_os(FLAG).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([NAME, "--exact", "--nocapture"]).env(FLAG, "1").output().unwrap();
-            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed;"));
-            return;
-        }
         let mut config = config(); config.max_record_bytes = 16 * 1024;
         let mut basis = State::default();
         let mut seeds = Vec::new();
@@ -50,6 +39,13 @@ mod tests {
                 else { panic!("seed append") };
             apply(&mut basis, &applied).unwrap(); seeds.push(request);
         }
+        // Refuse exactly the planner's base reservation, not an earlier
+        // request/queue reservation. No global accounting or RSS is consumed.
+        let (refused, hit) = crate::storage::build_budget::refuse_shared_at_for_test(
+            0, || PlanningView::new(&basis),
+        );
+        assert!(hit);
+        assert!(matches!(refused, Err(RecordError::Busy)));
         let mut prefix = PlanningView::new(&basis).unwrap();
         let mut oracle = basis.try_clone().unwrap();
         let mut snapshot = checkpoint_codec::full_length(&config, &basis).unwrap();
@@ -86,13 +82,14 @@ mod tests {
                         let before = (prefix.seq, prefix.epoch_watermark, prefix.time_watermark_ms,
                             prefix.record_count, prefix.operation_count, prefix.ttl_count, prefix.value_bytes,
                             prefix.lookup_bytes, prefix.memory.bytes(), prefix.records.len(), prefix.operations.len());
-                        let held = crate::storage::build_budget::fill_memory_for_test();
-                        assert!(matches!(prefix.advance(&input, &applied, &prepared, snapshot_bytes),
-                            Err(RecordError::Storage(message)) if message.contains("resource budget exceeded")));
+                        let (refused, hit) = crate::storage::build_budget::refuse_shared_at_for_test(
+                            0, || prefix.advance(&input, &applied, &prepared, snapshot_bytes),
+                        );
+                        assert!(hit);
+                        assert_eq!(refused, Err(RecordError::Busy));
                         assert_eq!((prefix.seq, prefix.epoch_watermark, prefix.time_watermark_ms,
                             prefix.record_count, prefix.operation_count, prefix.ttl_count, prefix.value_bytes,
                             prefix.lookup_bytes, prefix.memory.bytes(), prefix.records.len(), prefix.operations.len()), before);
-                        drop(held);
                     }
                     let container = prefix.advance(&input, &applied, &prepared, snapshot_bytes).unwrap();
                     apply(&mut oracle, &applied).unwrap();
@@ -142,7 +139,7 @@ impl PlanningView {
             ttl_count: basis.records.live_ttl_count(),
             value_bytes: basis.value_bytes()?, lookup_bytes: basis.lookup_bytes,
             sealed_keys_bytes: basis.records.sealed_keys_bytes(),
-            memory: reserve_memory(512 * 32).map_err(storage)?,
+            memory: reserve_memory(512 * 32).map_err(memory_error)?,
         })
     }
 
@@ -207,7 +204,7 @@ impl PlanningView {
         let growth = record_key.checked_add(checkpoint_codec::json_length(&request.operation_id)?)
             .and_then(|n| n.checked_add(512)).and_then(|n| (n as u64).checked_mul(32))
             .ok_or_else(|| storage("planning map size overflow"))?;
-        self.memory.grow(growth).map_err(storage)?;
+        self.memory.grow(growth).map_err(memory_error)?;
         self.records.insert(request.record_id.clone(), prepared.record.clone());
         self.operations.insert(request.operation_id.clone(), prepared.operation.clone());
         self.seq = applied.receipt.seq;
