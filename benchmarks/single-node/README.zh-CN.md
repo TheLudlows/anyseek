@@ -125,6 +125,35 @@ jq -s 'group_by([.collection, .operation]) | map(
               else $latency[(($latency | length) * 0.99 | ceil) - 1] end)})'
 ```
 
+## 共享宿主机 HTTP 容量门槛
+
+先用这个功能门槛验证当前规模，再提高规模。它复用同一批次生成
+逻辑和默认 HTTP 额度，不执行归档、备份恢复或显式 checkpoint，保留
+正常自动维护行为。这不是 #229 的独立介质正式验收。
+
+```bash
+python3 benchmarks/single-node/measure.py --binary "$CANDIDATE_BINARY" \
+  --revision "$CANDIDATE_REVISION" --mode shared-host --capacity-gate \
+  --scale 100000 --load-budget-seconds 1800 --out "$DATA_ROOT/capacity-100k"
+```
+
+使用测试文件系统上的新目录，独占测量时段，并固定对照 CPU 亲和性。
+可先将 `--scale` 替换为 `--comparison-count 512`，省略装载时限，做入口
+冒烟。规模测试也可省略时限，持续装载。到期或被拒绝不算通过，报告
+保留实际确认数、最后回执、水位和停止原因。已确认数据仍可读时，脚本
+还会在 SIGKILL 重开后校验最后确认的 Record 及回执，不把它当成目标
+规模验收。
+
+完整规模要求逐条确认、索引追平且实际活跃条数正确。脚本在中止进程
+前分别跑热集合查询、纯写入和混合负载。重开校验抽样正文、最后回执、
+活跃条数和已提交切点，再验证点读、全文、向量和带过滤的混排均有
+成功。混合阶段要求热集合的成功查询与已确认写入实际重叠，不能由
+其他集合的成功掩盖失败。`launch_to_first_point_ms` 独立于健康监听
+及完整校验时间，系统页缓存不清空。读取类操作除了成功请求分位，
+也通过 `all_attempt_latency_ms` 报告包含 Busy 和失败的全部尝试分位；
+`ok_within_100ms_fraction` 则以全部尝试为分母。本门槛验证执行与一致性，
+不证明时延或成功率 SLO。
+
 ## 固定速率混合负载与索引重建
 
 在 Linux 上使用 #229 恢复出的服务根目录。目录应包含 `bench229` 租户及

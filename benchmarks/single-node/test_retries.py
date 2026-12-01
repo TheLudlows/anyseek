@@ -1,9 +1,9 @@
-"""Verify HTTP retry boundaries specific to single-node acceptance."""
+"""Verify HTTP evidence and retry boundaries specific to single-node acceptance."""
 import io
 import unittest
 from unittest.mock import patch
 
-from measure import Evidence, load_batch, oid
+from measure import Evidence, load_batch, oid, path_for, verify_capacity_workload
 from recovery import service_control
 
 
@@ -47,6 +47,38 @@ class RetryTests(unittest.TestCase):
         self.assertFalse(row["success"])
         self.assertEqual(len(server.bodies), 3)
         self.assertTrue(all(request is body for request in server.bodies))
+
+
+class CapacityEvidenceTests(unittest.TestCase):
+    def test_failed_and_slow_reads_stay_in_ontime_fraction(self):
+        evidence = Evidence(None, io.StringIO())
+        path = path_for("hot") + "/doc/known"
+        for status, duration in ((200, 100), (429, 1), (200, 101), (503, 150)):
+            evidence.event(phase="mixed", operation="point", path=path, start_s=0, end_s=1,
+                           http_ms=duration, success=status == 200, busy=status == 429)
+        row = evidence.summary(path_prefix=path_for("hot") + "/")["mixed"]["point"]
+        self.assertEqual((row["successful"], row["ok_within_100ms"], row["ok_within_100ms_fraction"]), (2, 1, .25))
+        self.assertEqual(row["latency_ms"]["p99_ms"], 101)
+        self.assertEqual(row["all_attempt_latency_ms"]["p99_ms"], 150)
+
+    def test_hot_queries_must_succeed_and_actually_overlap_writes(self):
+        evidence = Evidence(None, io.StringIO())
+        for phase in ("hot_only", "mixed", "capacity_reopen"):
+            for name in ("point", "lexical", "vector", "hybrid_filtered"):
+                evidence.event(phase=phase, operation=name, path=path_for("hot") + "/doc/known",
+                               start_s=2, end_s=3, success=True, busy=False)
+        for name in ("group_replace", "async_write", "record_delete"):
+            evidence.event(phase="mixed", operation=name, path=path_for("hot") + "/batch",
+                           start_s=1, end_s=2, success=True, busy=False)
+        with self.assertRaisesRegex(RuntimeError, "overlapped"):
+            verify_capacity_workload(evidence)
+        write = evidence.samples[("mixed", "async_write")][0]
+        write["end_s"] = 2.1
+        self.assertEqual(verify_capacity_workload(evidence), 4)
+        point = evidence.samples[("mixed", "point")][0]
+        point["path"] = path_for("peer") + "/doc/known"
+        with self.assertRaisesRegex(RuntimeError, "mixed/point"):
+            verify_capacity_workload(evidence)
 
 
 if __name__ == "__main__":
