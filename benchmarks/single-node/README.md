@@ -288,6 +288,30 @@ baseline binary, a new fixture directory, and the operation epoch. Use
 diagnostic binary. `summarize_readback.py` joins timings to the request IDs in
 the saved replay.
 
+### Checkpoint encoding attribution
+
+Run the uninstrumented comparison first; use a separate diagnostic executable
+to explain, not replace, that result. Build with `--features maintenance-diagnostics`
+and run `mixed_rebuild.py` with `--checkpoint-attribution --group-write-mode batch`.
+Use the same binary, stopped snapshot, operation epoch, rates and CPU IDs with
+and without `--no-rebuild`, serially. Match `foreground_plan_sha256` as well as
+the snapshot and binary hashes; only the PATCH differs. Keep the summary, raw
+requests and server log. With the attribution flag, a build that lacks query
+timings is an error rather than an empty diagnostic result.
+
+The summary joins the server request ID to queue time before the index runtime
+first polls the task, Record lock acquisition and capture while locked, scoring
+completion, and candidate resolution/readback.
+It joins the peer PATCH to the encoding span using its cut and measured time
+bounds. An excessive endpoint clock-anchor disagreement disables overlap
+classification. For the synchronous length/digest closure, Linux
+`CLOCK_THREAD_CPUTIME_ID` measures thread CPU, and the engine separately records queue wall
+time, elapsed seek/read calls and elapsed acquisition of the payload mutex.
+Wait and syscall durations are inclusive (they may include scheduling and CPU)
+and are not additive with thread CPU. Unexplained wall time is not an I/O
+measurement. Report the matched query count and the raw sample with any
+attribution; time overlap on its own does not prove causality.
+
 ## Recovery and faults
 
 ### Point reads during publication

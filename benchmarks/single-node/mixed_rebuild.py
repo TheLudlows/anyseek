@@ -27,6 +27,9 @@ MAINTENANCE = re.compile(r"record_maintenance phase=|worker_(started|finished)|I
 QUERY_READBACK = re.compile(r"record_query_readback request_id=(\S+) path=(\S+)(?: reason=(\S+))?")
 QUERY_BUSY = re.compile(r"record_query_busy request_id=(\S+) phase=(\S+)")
 RESOURCE_BUSY = re.compile(r"resource budget exhausted: class=(collection|global)\b")
+ATTRIBUTION = re.compile(r"\brecord_(checkpoint|maintenance|query(?:_dispatch)?)_attribution (.+)$")
+QUERY_TIMING_FIELDS = ("worker_queue_us", "capture_wait_us", "capture_hold_us", "score_join_us", "resolve_candidates_us")
+CLOCK_TOLERANCE_NS = 2_000_000
 
 
 @dataclass(frozen=True)
@@ -180,6 +183,87 @@ def distribution(rows):
             "scheduled_ok_within_100ms": sum(r["end_s"] - r["scheduled_s"] <= .1 for r in success)}
 
 
+def utc_anchor():
+    before = time.perf_counter_ns()
+    wall = time.time_ns()
+    after = time.perf_counter_ns()
+    return wall - (before + after) // 2, (after - before + 1) // 2
+
+
+def checkpoint_attribution(log, mixed, origin_s, before, after):
+    # The logger deliberately omits timestamps. Each worker records its own
+    # boundaries; do not use when the polling thread happened to see the line.
+    shifts = abs(after[0] - before[0]) + before[1] + after[1]
+    origin_unix_us = (round(origin_s * 1_000_000_000) + before[0]) / 1_000
+    checkpoints = []
+    maintenance = []
+    timings = {}
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not (match := ATTRIBUTION.search(line.rstrip())):
+                continue
+            pairs = dict(field.split("=", 1) for field in match[2].split())
+            if match[1] in ("query", "query_dispatch"):
+                query_id = pairs.pop("request_id")
+                timings.setdefault(query_id, {}).update((k, int(v)) for k, v in pairs.items())
+            else:
+                target = checkpoints if match[1] == "checkpoint" else maintenance
+                target.append({k: v if k == "phase" else int(v) if v != "unavailable" else None
+                               for k, v in pairs.items()})
+    # Identify the peer's full build using its actual PATCH interval and fixed
+    # cut. Automatic or startup work at another time must not be counted.
+    control = mixed.get("peer.checkpoint", [])
+    if shifts <= CLOCK_TOLERANCE_NS:
+        for event in checkpoints + maintenance:
+            begin_us = event["begin_unix_us"]
+            end_us = event["end_unix_us"]
+            event["interval_s"] = [(bound - origin_unix_us) / 1_000_000 for bound in (begin_us, end_us)]
+            start, end = event["interval_s"]
+            event["peer_patch_overlap"] = (event["seq"] == COUNTS["peer"] and start <= end
+                    and any(row["start_s"] <= start and end <= row["end_s"] for row in control))
+    peer_phases = [e["interval_s"] for e in checkpoints if e.get("peer_patch_overlap")]
+    peer_lock_phases = [(e["phase"], *e["interval_s"]) for e in maintenance
+                        if e.get("peer_patch_overlap") and e["phase"].endswith("_locked")]
+    def query_example(row, timing):
+        begin_us = timing.get("begin_unix_us") if timing else None
+        start = (begin_us - origin_unix_us) / 1_000_000 if (
+            begin_us is not None and shifts <= CLOCK_TOLERANCE_NS) else None
+        wait_us = timing.get("capture_wait_us") if timing else None
+        wait_end = start + wait_us / 1_000_000 if start is not None and wait_us is not None else None
+        watched_locks = peer_lock_phases if row["operation"].startswith("peer.") else []
+        return {
+            "request_id": row["request_id"], "response_request_id": row.get("response_request_id"),
+            "http_ms": row["http_ms"], "status": row["status"], "engine_start_s": start,
+            "engine_timing_us": {k: timing[k] for k in QUERY_TIMING_FIELDS if k in timing} if timing else None,
+            "peer_encoding_overlap": (any(row["start_s"] < end and begin < row["end_s"]
+                                          for begin, end in peer_phases) if peer_phases else None),
+            "capture_wait_overlapping_peer_locked_phases": (sorted({
+                phase for phase, begin, end in watched_locks if start < end and begin < wait_end
+            }) if watched_locks and wait_end is not None else None),
+        }
+
+    operations = {}
+    for name, rows in mixed.items():
+        if not name.endswith((".hybrid", ".lexical", ".vector")):
+            continue
+        ranked = sorted(rows, key=lambda r: r["http_ms"], reverse=True)
+        joined = [(r, timings.get(r.get("response_request_id"))) for r in ranked]
+        operations[name] = {
+            "total": len(rows),
+            "with_query_timing": sum(timing is not None for _, timing in joined),
+            "stage_p99_us": {field: p99(timing[field] for _, timing in joined if timing and field in timing)
+                             for field in QUERY_TIMING_FIELDS},
+            "slowest_examples": [query_example(r, timing) for r, timing in joined[:3]],
+        }
+    if not timings:
+        raise RuntimeError("--checkpoint-attribution found no engine query timing; build with maintenance-diagnostics")
+    if control and control[0]["success"] and shifts <= CLOCK_TOLERANCE_NS and not peer_phases:
+        raise RuntimeError("peer checkpoint succeeded but no measured peer encoding was found")
+    return {"utc_anchor_disagreement_us": shifts / 1_000,
+            "clock_aligned": shifts <= CLOCK_TOLERANCE_NS,
+            "encoding": checkpoints, "maintenance": maintenance, "operations": operations}
+
+
 def query_busy_phase(row, busy_by_id):
     phase = busy_by_id.get(row.get("response_request_id"))
     if phase is not None:
@@ -245,11 +329,14 @@ def run(label, commit, binary, round_number, args, sha, schedule, out):
               "writes_hz_per_operation": args.writes, "server_cpus": args.server_cpus,
               "operation_epoch": args.epoch, "query_busy_diagnostics": args.diagnostics,
               "group_write_mode": args.group_write_mode, "rebuild": not args.no_rebuild,
-              "plan_sha256": m.digest([request.__dict__ for request in schedule])}
+              "plan_sha256": m.digest([request.__dict__ for request in schedule]),
+              "foreground_plan_sha256": m.digest([request.__dict__ for request in schedule
+                                                   if request.group != "maintenance"])}
     log = out / "server.log"
     phases = []
     with (args.output / f"{stem}.jsonl").open("x", encoding="utf-8") as raw:
         evidence = Evidence(out, raw)
+        anchor_before = utc_anchor() if args.checkpoint_attribution else None
         with m.service(executable, data, out, "server", args.server_cpus, evidence, report) as (server, _):
             for collection, count in COUNTS.items():
                 value, _ = server.call("GET", m.path_for(collection))
@@ -307,6 +394,9 @@ def run(label, commit, binary, round_number, args, sha, schedule, out):
                                                 "log_poll_nominal_ms": 10, "operations": {n: distribution(r) for n, r in overlaps.items()}}
         report["maintenance_log_events"] = phases
     shutil.copyfile(log, args.output / f"{stem}-server.log")
+    if args.checkpoint_attribution:
+        report["checkpoint_attribution"] = checkpoint_attribution(
+            log, mixed, evidence.origin, anchor_before, utc_anchor())
     if args.diagnostics:
         busy_phase = {}
         readback_path = {}
@@ -356,7 +446,11 @@ def main():
     parser.add_argument("--no-rebuild", action="store_true")
     parser.add_argument("--group-write-mode", choices=("group", "batch"), default="group")
     parser.add_argument("--diagnostics", action="store_true")
+    parser.add_argument("--checkpoint-attribution", action="store_true",
+                        help="Join opt-in engine encoding and query timings; requires hybrid/lexical/vector requests")
     args = parser.parse_args()
+    if args.checkpoint_attribution and not (args.hot or args.peer):
+        parser.error("--checkpoint-attribution needs a mixed query workload")
     labels = [label for label, _, _ in args.engine]
     if len(set(labels)) != len(labels) or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", label) for label in labels):
         parser.error("engine labels must be unique alphanumeric labels with optional hyphens or underscores")
@@ -376,6 +470,8 @@ def main():
             del os.environ[name]
     if args.diagnostics:
         m.Server.log_filter += ",anyseek::record=info,anyseek::resources=warn,anyseek::record::maintenance=debug,anyseek::record::query=debug"
+    if args.checkpoint_attribution:
+        m.Server.log_filter += ",anyseek_maintenance_attribution=debug"
     sha = snapshot_hash(args.snapshot)
     schedule = workload(args.seconds, args.hot, args.peer, args.writes, args.epoch, not args.no_rebuild, args.group_write_mode)
     for round_number in range(1, args.rounds + 1):

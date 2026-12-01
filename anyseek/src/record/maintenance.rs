@@ -1,6 +1,8 @@
 //! Numeric, attempt-local maintenance diagnostics. Never log records, queries,
 //! operation IDs, object paths, credentials, or serialized State.
 use std::time::Instant;
+#[cfg(feature = "maintenance-diagnostics")]
+use crate::storage::maintenance_timing as timing;
 
 /// Exit timing includes errors/cancellation: it is not a success counter.
 /// Nested phases overlap and must not be summed into total elapsed time.
@@ -8,16 +10,28 @@ pub(super) struct Phase {
     name: &'static str,
     seq: u64,
     started: Instant,
+    #[cfg(feature = "maintenance-diagnostics")]
+    begin_unix_us: Option<u128>,
 }
 impl Phase {
     pub(super) fn new(name: &'static str, seq: u64) -> Self {
         #[cfg(test)] tests::trace_timings();
         log::debug!("record_maintenance phase={name} seq={seq} event=enter");
-        Self {name,seq,started:Instant::now()}
+        Self {
+            name, seq, started: Instant::now(),
+            #[cfg(feature = "maintenance-diagnostics")]
+            begin_unix_us: timing::enabled().then(timing::wall_us),
+        }
     }
 }
 impl Drop for Phase {
     fn drop(&mut self) {
+        #[cfg(feature = "maintenance-diagnostics")]
+        if let Some(begin) = self.begin_unix_us {
+            log::debug!(target: timing::TARGET,
+                "record_maintenance_attribution phase={} seq={} begin_unix_us={begin} end_unix_us={} elapsed_us={}",
+                self.name, self.seq, timing::wall_us(), self.started.elapsed().as_micros());
+        }
         log::info!("record_maintenance phase={} seq={} event=exit elapsed_us={}",
             self.name,self.seq,self.started.elapsed().as_micros());
     }

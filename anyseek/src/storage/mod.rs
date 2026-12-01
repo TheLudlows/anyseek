@@ -17,6 +17,9 @@ pub(crate) mod payload_pool;
 
 pub(crate) mod build_budget;
 
+#[cfg(feature = "maintenance-diagnostics")]
+pub(crate) mod maintenance_timing;
+
 pub(crate) mod object_keys;
 
 // Component of the local record checkpoint. Production integration is tracked in #224.

@@ -253,6 +253,22 @@ v9 的 117 次热点混排 429 中，有 104 次来自评分后的组发布检�
 中的 `snapshot_root` 用于上面的混合负载脚本。在临时 checkout 对 `577ef7c` 应用
 `readback-trace.patch` 即可构建诊断版。`summarize_readback.py` 按请求 ID 汇总保存的计时。
 
+### Checkpoint 状态编码归因
+
+先跑不带探针的对照作为性能结论，再用独立诊断二进制解释。编译时添加
+`--features maintenance-diagnostics`，运行 `mixed_rebuild.py` 时添加
+`--checkpoint-attribution --group-write-mode batch`。用相同二进制、已停止的快照、
+操作 epoch、请求速率和 CPU 分配，串行跑有无 `--no-rebuild` 的两组。
+核对快照、二进制以及 `foreground_plan_sha256`，两组只差一次 PATCH。
+保留汇总、逐请求轨迹和服务日志。开启归因后，未采到查询计时会明确报错。
+
+汇总通过服务端请求 ID 关联索引运行时排队耗时、Record 锁取得与持锁捕获、评分完成和候选解析／正文读回。
+用提交切点和实测时间窗关联邻居 PATCH 与编码阶段；首尾时钟锚点偏差过大时不判定重叠。
+同步计量与摘要阶段用 Linux `CLOCK_THREAD_CPUTIME_ID` 记录当前线程 CPU 执行时间，另记排队、文件
+seek/read 调用与 payload 互斥锁取得的墙钟时间。等待和系统调用计时可能包含调度与
+CPU 执行，不能与线程 CPU 相加；未归因的墙钟时间不能算作 I/O。解释结果时同时列出关联
+到的请求数和原始样本；时间重叠本身不证明因果。
+
 ## 恢复与故障矩阵
 
 ### 发布期间点读

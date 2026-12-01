@@ -333,7 +333,16 @@ impl File {
         #[cfg(windows)]
         let _cursor = self.lock_cursor()?;
         crate::search::QueryWork::charge_read(buf.len())?;
-        super::platform::read_exact_at(&self.inner, offset, buf)
+        #[cfg(not(feature = "maintenance-diagnostics"))]
+        {
+            super::platform::read_exact_at(&self.inner, offset, buf)
+        }
+        #[cfg(feature = "maintenance-diagnostics")]
+        {
+            super::maintenance_timing::file_read(|| {
+                super::platform::read_exact_at(&self.inner, offset, buf)
+            })
+        }
     }
 
     #[cfg(windows)]
@@ -389,7 +398,14 @@ impl Seek for &File {
     fn seek(&mut self, p: SeekFrom) -> io::Result<u64> {
         #[cfg(windows)]
         let _cursor = self.lock_cursor()?;
-        (&self.inner).seek(p)
+        #[cfg(not(feature = "maintenance-diagnostics"))]
+        {
+            (&self.inner).seek(p)
+        }
+        #[cfg(feature = "maintenance-diagnostics")]
+        {
+            super::maintenance_timing::file_read(|| (&self.inner).seek(p))
+        }
     }
 }
 #[cfg(unix)]
@@ -472,7 +488,14 @@ impl Read for &File {
         let _io = io_admission()?;
         #[cfg(windows)]
         let _cursor = self.lock_cursor()?;
-        (&self.inner).read(b)
+        #[cfg(not(feature = "maintenance-diagnostics"))]
+        {
+            (&self.inner).read(b)
+        }
+        #[cfg(feature = "maintenance-diagnostics")]
+        {
+            super::maintenance_timing::file_read(|| (&self.inner).read(b))
+        }
     }
 }
 

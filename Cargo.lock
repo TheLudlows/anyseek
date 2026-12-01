@@ -121,6 +121,7 @@ dependencies = [
  "regex-syntax",
  "rpds",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json 1.0.154 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_json 1.0.154 (git+https://github.com/serde-rs/json.git?rev=0cdc1074e3572470ca0b294d1f8cdf083b6b8d81)",

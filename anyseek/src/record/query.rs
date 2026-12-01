@@ -305,9 +305,13 @@ impl RecordPartition {
         output_fields: Option<&[String]>,
         request_id: Option<&str>,
     ) -> Result<(RecordSearch, Option<output::ReadTimeFence>), RecordError> {
+        #[cfg(feature = "maintenance-diagnostics")]
+        let mut timing = crate::storage::maintenance_timing::Query::new(request_id);
         let time_filters;
         let (handle, evaluation, root, readback_revisions, mut fixed) = {
             let mut inner = self.inner.lock().await;
+            #[cfg(feature = "maintenance-diagnostics")]
+            timing.stop("capture_wait_us");
             // Retry deferred maintenance during capture so a validated result
             // can leave the query worker without queuing for Inner again.
             self.schedule_maintenance(&mut inner);
@@ -343,6 +347,8 @@ impl RecordPartition {
                 fixed,
             )
         };
+        #[cfg(feature = "maintenance-diagnostics")]
+        timing.stop("capture_hold_us");
         #[cfg(test)]
         pause(&root, ".test-query-scoring-pause").await?;
         query.filters.extend(time_filters);
@@ -413,6 +419,8 @@ impl RecordPartition {
                 }
             })
         }).await.map_err(storage)??;
+        #[cfg(feature = "maintenance-diagnostics")]
+        timing.stop("score_join_us");
         let mut result = result.map_err(|error| observe_busy(request_id, "scoring", error))?;
         let wal = fixed.as_ref().map(|view| &view.corpus).filter(|corpus| corpus.uses_wal_tail());
         let candidates = handle
@@ -455,6 +463,8 @@ impl RecordPartition {
                 (cut, records.map_err(|error| observe_busy(request_id, "readback", error))?, publication)
             }
         };
+        #[cfg(feature = "maintenance-diagnostics")]
+        timing.stop("resolve_candidates_us");
         let mut hits = Vec::with_capacity(records.len());
         for (PinnedCandidate { rank, candidate, source }, record) in records {
             if let Readback::Locked { inner, .. } = &publication

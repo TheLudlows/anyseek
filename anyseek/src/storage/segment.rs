@@ -151,7 +151,11 @@ impl Reader {
         let p=self.descriptor.payloads.get(position).ok_or_else(||invalid("payload identity outside segment"))?;
         let length = p.bounded_length(self.descriptor.bytes, max_body_bytes)?;
         let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(io::Error::other)?;bytes.resize(length,0);
-        let mut file=self.file.lock().map_err(|_|invalid("payload reader poisoned"))?;
+        #[cfg(not(feature = "maintenance-diagnostics"))]
+        let file = self.file.lock();
+        #[cfg(feature = "maintenance-diagnostics")]
+        let file = super::maintenance_timing::payload_lock(|| self.file.lock());
+        let mut file = file.map_err(|_| invalid("payload reader poisoned"))?;
         file.seek(SeekFrom::Start(p.offset))?;file.read_exact(&mut bytes)?;
         p.verify(&bytes)?;
         Ok(bytes)

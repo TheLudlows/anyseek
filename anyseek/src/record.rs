@@ -1666,11 +1666,21 @@ impl RecordPartition {
             query::observe_busy(request_id, "partition_admission", RecordError::Busy)
         })?;
         let request_id = request_id
-            .filter(|_| log::log_enabled!(target: "anyseek::record::query", log::Level::Debug))
+            .filter(|_| {
+                let trace = log::log_enabled!(target: "anyseek::record::query", log::Level::Debug);
+                #[cfg(feature = "maintenance-diagnostics")]
+                let trace = trace || crate::storage::maintenance_timing::enabled();
+                trace
+            })
             .map(str::to_owned);
+        #[cfg(feature = "maintenance-diagnostics")]
+        let queued = (request_id.is_some() && crate::storage::maintenance_timing::enabled())
+            .then(std::time::Instant::now);
         let partition=self.clone();
         crate::resources::spawn(async move {
             let _permit=permit;
+            #[cfg(feature = "maintenance-diagnostics")]
+            crate::storage::maintenance_timing::query_dispatch(request_id.as_deref(), queued);
             partition.query_independent(query, fields.as_deref(), request_id.as_deref()).await
         }).await.map_err(storage)?
     }

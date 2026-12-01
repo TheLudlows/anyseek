@@ -59,10 +59,17 @@ impl<'a> StateEncoding<'a> {
         Ok(Self { state, length, digest })
     }
     pub(super) async fn capture(state: &'a State) -> Result<Self, RecordError> {
+        #[cfg(feature = "maintenance-diagnostics")]
+        let timing = crate::storage::maintenance_timing::Checkpoint::new(state.seq);
+        let encode = || {
+            #[cfg(feature = "maintenance-diagnostics")]
+            let _work = timing.start();
+            Self::new(state)
+        };
         if !state.records.has_sealed_base() {
-            return Self::new(state);
+            return encode();
         }
-        crate::resources::file_transaction(|| Self::new(state)).await.map_err(|_| RecordError::Busy)?
+        crate::resources::file_transaction(encode).await.map_err(|_| RecordError::Busy)?
     }
     pub(super) fn state(&self) -> &'a State { self.state }
     pub(super) fn length(&self) -> usize { self.length }
