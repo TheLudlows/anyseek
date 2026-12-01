@@ -300,7 +300,7 @@ gzip -dc benchmarks/single-node/results/point-fence-diagnostic.patch.gz | git -C
 | --- | --- |
 | 同版本重开 | 写入、确认并核对 C 后 SIGKILL 本次服务。用同一二进制、同一根重开，核对点读版本、组 tombstone、原 B/C 回执及原 B 重试不会复活。冷集合做首次点读。 |
 | 独立备份 | 在 A 阶段调用完整服务备份并复制已发布归档，逐文件验证 SHA-256。只把归档交给新控制根，使用原生 `service-restores` 恢复，并启动返回的新根。核对 A 及原 A 回执，B/C 均缺失。在另一份复制件翻动一个 payload 字节，恢复必须失败且保留原备份。 |
-| PITR | 运行下方自动归档切点探针。它在 A 登记基础备份，在两 Record 原子轮次 B 和撤回 C 后分别发布并校验认证 WAL 段，然后重放至 B。核对 B 双成员、原回执、C 撤回已排除、Origence 配套 `directory_sha256` 以及恢复后的轮次列表、回读和撤回。全服务备份测量另外验证其自身备份两侧的普通 Operation 见证。 |
+| PITR | 运行下方自动归档切点探针。它在 A 登记基础备份，在两 Record 原子轮次 B 和 C 后分别发布并校验认证 WAL 段，然后重放至 B。核对 B 双成员、原回执、C 轮次已排除、Origence 配套 `directory_sha256` 以及恢复后的轮次顺序、回读、检索和隔离。全服务备份测量另外验证其自身备份两侧的普通 Operation 见证。 |
 | 精确进程故障 | 复用下列真实 HTTP 故障、Release panic 探针以及已存在的组 WAL、checkpoint 选择、回收和损坏用例。整个矩阵只操作新库。 |
 
 完整服务快照的 1 GiB preflight 为 Catalog 的序列化字节数，加保留的集合及备份 `checkpoint_bytes`，每项另加 4096 字节。估算发生在创建 staging 之前。测量分别保存预估、限额、HTTP 结果、归档实际字节和查询容量。固定基线未输出 preflight 精确字节，报告留空。支持诊断输出的构建通过 `service snapshot preflight payload_bytes=… limit_bytes=…` 记录实际估算。归档落盘大小是独立值。 [基线实现](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/catalog/service_snapshot.rs#L339-L385)
@@ -326,20 +326,32 @@ done
 
 ## Origence 配套验证
 
-使用隔离的 Origence `d34804c52560936e0c654ef40a0440fba3a23ca8` checkout 和 AnySeek 候选二进制。两者均运行独立 loopback HTTP。自动归档探针配置两个 WAL 段，分别验证缺段和起点晚于 A 均会在发布新分区前失败。原配套探针单独验证私有归档并尝试用合成向量发布普通资产。 [Origence 配套恢复说明](https://github.com/TheLudlows/Origence/blob/d34804c52560936e0c654ef40a0440fba3a23ca8/docs/OPERATIONS.md#私有问答归档与配套恢复)
+使用干净的 Origence `8c04bb274facac69480621ec30461a4b27353cd5` 和 AnySeek `a7d317e9af432c983e45a5a1ef4756ba17c9575e` checkout。AnySeek 服务和本地归档工具一起构建。Origence 启用 `host`，用预编译的仓库测试程序创建测试工作区，并验证停机配套备份的 `directory_sha256`。两个服务仅监听 loopback。[Origence 当前恢复契约](https://github.com/TheLudlows/Origence/blob/8c04bb274facac69480621ec30461a4b27353cd5/docs/OPERATIONS.md#私有问答归档与配套恢复)
 
 ```bash
 (cd "$ORIGENCE_CHECKOUT" && cargo +1.98.0 build --locked --no-default-features \
-  --features local-storage --bin origence)
-(cd "$CANDIDATE_CHECKOUT" && cargo +1.98.0 build --locked --release -p anyseek --example local_archive_cut)
-python3 scripts/origence_archive_cut_smoke.py --automatic --origence-repo "$ORIGENCE_CHECKOUT" \
-  --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" --anyseek-binary "$CANDIDATE_BINARY" \
-  --archive-tool "$CANDIDATE_CHECKOUT/target/release/examples/local_archive_cut"
+  --features host --bin origence --example native_fixture)
+(cd "$CANDIDATE_CHECKOUT" && cargo +1.98.0 build --locked --release -p anyseek \
+  --bin anyseek_server --example local_archive_cut)
 
-python3 benchmarks/single-node/origence_pair.py --origence-repo "$ORIGENCE_CHECKOUT" \
-  --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" \
-  --anyseek-binary "$baseline" --out /tmp/anyseek-229-origence
+for variant in archived-c unarchived-c; do
+  extra=()
+  if [ "$variant" = unarchived-c ]; then extra=(--unarchived-c); fi
+  python3 scripts/origence_archive_cut_smoke.py --automatic "${extra[@]}" \
+    --origence-repo "$ORIGENCE_CHECKOUT" --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" \
+    --origence-fixture "$ORIGENCE_CHECKOUT/target/debug/examples/native_fixture" \
+    --anyseek-binary "$CANDIDATE_CHECKOUT/target/release/anyseek_server" \
+    --archive-tool "$CANDIDATE_CHECKOUT/target/release/examples/local_archive_cut" \
+    --source-parent "$DATA_ROOT" --backup-parent "$BACKUP_ROOT" --restore-parent "$RESTORE_ROOT" \
+    --require-independent-media --out "$META_DIR/origence-$variant"
+done
 ```
+
+三个上级目录须已存在且可写。备份和恢复均不能与源盘共用底层磁盘。恢复优先用第三块盘；也可以用备份盘上的新目录。指定 `--require-independent-media` 时无法确认底层设备即拒绝执行。同盘冒烟省略四个介质参数，并把 `--out` 指向本地暂存目录下尚未使用的路径。两种模式都只创建新的测试目录，仅重命名停止服务后的临时源目录，不卸载磁盘，也不触碰已有数据。
+
+探针在 A 暂存基础备份，在 B 停机保存 Origence 权威数据和 AnySeek Catalog，不复制在线分区。C 追加可单独识别的第三轮。显式 checkpoint 时归档需覆盖 C，不做 checkpoint 时需只覆盖 B。恢复只用暂存的 A、B 配套目录和经过认证的 WAL，发布到新目录。验证缺段拒绝、两段模式的错误起点拒绝、原回执和正文、私有轮次顺序、关键词和向量搜索及工作区隔离。现版 Origence 保留原始轮次，删除 B 的来源事件应返回 403，B 仍可读。
+
+查看两次运行的 `report.json`。只有 `status: "verified"` 表示逻辑演练通过，只有 `independent_media_verified` 为真表示底层介质独立。配套 RPO 记录 B 之后已确认的测试轮次数及 B、C 回执的时间差；单独报告 AnySeek 自身的未归档差距。RTO 从复制暂存输入开始，包含校验回放和启动，直至最后一项 HTTP 断言。仅让源**路径**不可用不等于物理掉盘、卸载、断电或独占 NVMe 正式验收。物理故障验证仍需在隔离主机单独卸载原盘。[Origence `d34804c` 历史复跑步骤](https://github.com/TheLudlows/anyseek/blob/a7d317e9af432c983e45a5a1ef4756ba17c9575e/benchmarks/single-node/README.zh-CN.md#origence-配套验证)使用旧的原始轮次撤回契约，不要把该版本用于现版探针。
 
 ## 共享宿主机验收结果
 

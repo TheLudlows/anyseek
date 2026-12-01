@@ -335,7 +335,7 @@ gzip -dc benchmarks/single-node/results/point-fence-diagnostic.patch.gz | git -C
 | --- | --- |
 | Same-version reopen | Confirm and verify C, then SIGKILL the owned process. Reopen the same root with the same binary. Check point versions, the group tombstone, original B/C receipts and that replaying B does not resurrect C's deletion. Read the untouched collection after reopening. |
 | Independent backup | Take a native full-service backup at A and verify a copied archive file by file with SHA-256. Give only that archive to a fresh control root, call native `service-restores`, then boot the returned root. Check A's records and receipt and absence of B/C. Flip a byte in a second copy and require rejection while preserving the original archive. |
-| PITR | Run the automatic archive cut probe below. It enrolls a base backup at A, publishes and verifies two authenticated WAL segments around an atomic two-Record turn B and its retraction C, then replays to B. Check both B members and the original receipt, verify that C's retraction has been excluded, and match Origence's paired `directory_sha256` and restored turn list, readback and withdrawal. The full-service benchmark separately verifies its ordinary operation witness on either side of its own backup. |
+| PITR | Run the automatic archive cut probe below. It enrolls a base backup at A, publishes and verifies two authenticated WAL segments around atomic two-Record turns B and C, then replays to B. Check both B members and the original receipt, verify that turn C is excluded, and match Origence's paired `directory_sha256`, ordered turn readback, search, and isolation. The full-service benchmark separately verifies its ordinary operation witness on either side of its own backup. |
 | Targeted process faults | Use the existing actual HTTP fault suite, the Release panic probe and the group WAL, checkpoint selection, reclamation and damaged-file regressions below. Each case uses fresh disposable data. |
 
 The full-service snapshot checks a 1 GiB preflight before staging. Its estimate is serialized Catalog bytes plus each retained collection or backup's `checkpoint_bytes` and 4096 bytes per item. Record this estimate, the limit, HTTP outcome, physical archive bytes and query capacity separately. The stock baseline does not emit the estimated number of bytes, so that field is null for the pinned executable. Builds with diagnostics emit `service snapshot preflight payload_bytes=… limit_bytes=…`. [Baseline source](https://github.com/TheLudlows/anyseek/blob/74d48d92db27d4fa155ce38004ac079f3bf92835/anyseek/src/catalog/service_snapshot.rs#L339-L385)
@@ -360,20 +360,32 @@ done
 
 ## Origence paired recovery
 
-Use an isolated Origence checkout at `d34804c52560936e0c654ef40a0440fba3a23ca8` and the candidate binaries. Origence and AnySeek run as separate loopback HTTP processes. The automatic archive probe uses a two-segment window and verifies that a missing segment and a chain starting after A both fail before a new partition is published. The legacy pair probe separately checks private archival and attempts ordinary asset publication with synthetic vectors. [Origence paired recovery procedure](https://github.com/TheLudlows/Origence/blob/d34804c52560936e0c654ef40a0440fba3a23ca8/docs/OPERATIONS.en.md#private-turn-archive-and-paired-recovery)
+Use clean checkouts of Origence `8c04bb274facac69480621ec30461a4b27353cd5` and AnySeek `a7d317e9af432c983e45a5a1ef4756ba17c9575e`. Build the local archive tool together with the AnySeek service. Origence uses the `host` feature and a prebuilt repository fixture for workspace seeding and the stopped-pair `directory_sha256` proof. Both services bind loopback. [Current Origence recovery contract](https://github.com/TheLudlows/Origence/blob/8c04bb274facac69480621ec30461a4b27353cd5/docs/OPERATIONS.en.md#private-archive-and-paired-recovery)
 
 ```bash
 (cd "$ORIGENCE_CHECKOUT" && cargo +1.98.0 build --locked --no-default-features \
-  --features local-storage --bin origence)
-(cd "$CANDIDATE_CHECKOUT" && cargo +1.98.0 build --locked --release -p anyseek --example local_archive_cut)
-python3 scripts/origence_archive_cut_smoke.py --automatic --origence-repo "$ORIGENCE_CHECKOUT" \
-  --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" --anyseek-binary "$CANDIDATE_BINARY" \
-  --archive-tool "$CANDIDATE_CHECKOUT/target/release/examples/local_archive_cut"
+  --features host --bin origence --example native_fixture)
+(cd "$CANDIDATE_CHECKOUT" && cargo +1.98.0 build --locked --release -p anyseek \
+  --bin anyseek_server --example local_archive_cut)
 
-python3 benchmarks/single-node/origence_pair.py --origence-repo "$ORIGENCE_CHECKOUT" \
-  --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" \
-  --anyseek-binary "$baseline" --out /tmp/anyseek-229-origence
+for variant in archived-c unarchived-c; do
+  extra=()
+  if [ "$variant" = unarchived-c ]; then extra=(--unarchived-c); fi
+  python3 scripts/origence_archive_cut_smoke.py --automatic "${extra[@]}" \
+    --origence-repo "$ORIGENCE_CHECKOUT" --origence-binary "$ORIGENCE_CHECKOUT/target/debug/origence" \
+    --origence-fixture "$ORIGENCE_CHECKOUT/target/debug/examples/native_fixture" \
+    --anyseek-binary "$CANDIDATE_CHECKOUT/target/release/anyseek_server" \
+    --archive-tool "$CANDIDATE_CHECKOUT/target/release/examples/local_archive_cut" \
+    --source-parent "$DATA_ROOT" --backup-parent "$BACKUP_ROOT" --restore-parent "$RESTORE_ROOT" \
+    --require-independent-media --out "$META_DIR/origence-$variant"
+done
 ```
+
+The existing parents must be writable. Backup and restore must not share a backing disk with the source. Prefer a third disk for restore; a fresh restore directory on the backup disk is allowed. The runner refuses unverified backing media when `--require-independent-media` is set. For a same-filesystem smoke, omit the four media options and use an unused `--out` under an existing local scratch directory. In both cases the script creates its own fresh roots and renames only its stopped, disposable source root; it never unmounts media or touches the caller's existing data.
+
+At A the probe stages the base backup, at B it stages the stopped Origence authority and AnySeek Catalog without the live partition, and at C it appends a distinguishable third turn. The archive chain must extend to C with an explicit checkpoint and stop at B without one. The retained base, B authority/Catalog, and authenticated WAL files alone must recover B in a fresh root. It verifies missing-segment rejection (and a wrong base with two windows), exact original receipt and bodies, ordered private turns, keyword and vector search, and workspace isolation. Current Origence retains original turns; deleting B's source event must return 403 and leave B readable.
+
+Read `report.json` for both runs. Count the logical rehearsal as verified only with `status: "verified"`; count backing-media separation only when `independent_media_verified` is true. The paired RPO counts acknowledged fixture turns after B and the observed interval between the B and C receipts. The AnySeek-only archive gap is reported separately. RTO includes copying the staged inputs, verified replay, and service startup through the last HTTP assertion. Taking the source **path** offline is not physical loss, unmount, hard-power loss, or official exclusive NVMe acceptance. A physical-failure run requires an isolated host and separately unmounting the original device. The [historical Origence `d34804c` procedure](https://github.com/TheLudlows/anyseek/blob/a7d317e9af432c983e45a5a1ef4756ba17c9575e/benchmarks/single-node/README.md#origence-paired-recovery) used the old original-turn withdrawal contract; do not pass that checkout to the current probe.
 
 ## Shared-host acceptance results
 
