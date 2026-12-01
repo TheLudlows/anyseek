@@ -242,12 +242,15 @@ def service(binary, data, out, name, cpus, evidence, summary, *, kill=False):
                     peak_data_allocated_bytes_sampled=max(p["allocated_bytes"][0] for p in phase[1]),
                     peak_tmp_allocated_bytes_sampled=max(p["allocated_bytes"][1] for p in phase[1]),
                 )
-            if kill and server.p.poll() is None:
+            previous_exit = server.p.poll() if kill else None
+            if kill and previous_exit is None:
                 server.p.kill()
                 if server.p.wait(timeout=20) != -signal.SIGKILL:
                     raise RuntimeError("unexpected SIGKILL exit")
                 process["exit"] = "SIGKILL"
             server.close()
+            if previous_exit is not None:
+                raise RuntimeError(f"server exited with {previous_exit} before requested SIGKILL")
         except Exception as error:
             process["teardown_error"] = f"{type(error).__name__}: {error}"
             if primary_error is None:

@@ -1,5 +1,6 @@
 """Verify HTTP evidence and retry boundaries specific to single-node acceptance."""
 import io
+import signal
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -51,6 +52,32 @@ class RetryTests(unittest.TestCase):
 
 
 class ServiceEvidenceTests(unittest.TestCase):
+    def test_reopen_requires_requested_sigkill(self):
+        for prior_exit in (0, None):
+            with self.subTest(prior_exit=prior_exit):
+                server = Mock()
+                server.p.poll.return_value = prior_exit
+                server.p.wait.return_value = -signal.SIGKILL
+                root = Path("unused")
+                evidence = Evidence(root, io.StringIO())
+                report = {}
+                with patch("measure.Server", return_value=server), patch("measure.collect_resources"):
+                    run = service(None, root / "data", root, "load_and_measure", [], evidence, report, kill=True)
+                    if prior_exit is None:
+                        with run:
+                            pass
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "before requested SIGKILL"):
+                            with run:
+                                pass
+                server.close.assert_called_once()
+                if prior_exit is None:
+                    server.p.kill.assert_called_once()
+                    self.assertEqual(report["processes"]["load_and_measure"]["exit"], "SIGKILL")
+                else:
+                    server.p.kill.assert_not_called()
+                    self.assertNotIn("exit", report["processes"]["load_and_measure"])
+
     def test_shutdown_timeout_does_not_replace_workload_error(self):
         for status, expected in ((503, "verify_hot_point rejected: 503"), (200, "shutdown timed out")):
             with self.subTest(status=status):
