@@ -19,6 +19,32 @@ class RecallBenchmarkTests(unittest.TestCase):
         self.assertAlmostEqual(result["ndcg@2"], 1 / math.log2(3) / (7 + 1 / math.log2(3)))
         self.assertTrue(all(value == 0 for value in measure.metrics(qrels, [], 2).values()))
 
+    def test_unjudged_inputs_can_pool_but_cannot_score(self):
+        fixture = json.loads((measure.ROOT / "fixture.json").read_text(encoding="utf-8"))
+        records, queries = measure.expand(fixture)
+        query = queries[0]
+        qrels = query.pop("qrels")
+        self.assertEqual(measure.validate_dataset(records, queries, require_qrels=False),
+                         measure.DIMENSIONS)
+        with self.assertRaisesRegex(AssertionError, "positive qrel required"):
+            measure.validate_dataset(records, queries)
+        query["qrels"] = qrels
+        self.assertEqual(measure.validate_dataset(records, queries), measure.DIMENSIONS)
+
+    def test_review_pool_deduplicates_without_revealing_routes_or_ranks(self):
+        queries = [{"qid": "q", "intent": "Find the maintenance action", "qrels": {"b": 3}}]
+        docs = {"a": {"body": "one"}, "b": {"body": "two"}, "c": {"body": "three"}}
+        rows = [
+            {"qid": "q", "mode": "four", "ids": ["b", "a"], "elapsed_ms": 3},
+            {"qid": "q", "mode": "time", "ids": ["c", "b"], "elapsed_ms": 2},
+        ]
+        pool = measure.review_pool(rows, queries, docs, "frozen")
+        reversed_rows = [dict(row, ids=list(reversed(row["ids"]))) for row in reversed(rows)]
+        self.assertEqual(pool, measure.review_pool(reversed_rows, queries, docs, "frozen"))
+        self.assertEqual(set(pool[0]), {"qid", "intent", "candidates"})
+        self.assertCountEqual(pool[0]["candidates"],
+                              [{"record_id": rid, "body": doc["body"]} for rid, doc in docs.items()])
+
     def test_quality_relation_qualifies_seed_declarations_and_members(self):
         def entry(rid):
             return {"record_id": rid}
