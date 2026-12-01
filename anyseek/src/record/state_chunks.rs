@@ -498,14 +498,8 @@ impl Descriptor {
     pub(super) fn verify_encoded(&self, root: &Path, pool: &PoolReader, authority: u64,
         encoded: &checkpoint_codec::StateEncoding<'_>,
     ) -> Result<(), RecordError> {
+        self.verify_base_identity(authority, encoded)?;
         let state = encoded.state();
-        if matches!(self.format, 11 | 13) != state.groups.is_some() { return Err(invalid("group state format mismatch")); }
-        if !self.is_disk_base() { return Err(invalid("unsupported complete state format")); }
-        // Recoverability is checked per bounded frame/value, with the complete
-        // residency charged to the shared pool by its actual owners.
-        if encoded.digest() != self.digest || encoded.length() as u64 > self.logical_limit(authority) {
-            return Err(invalid("expected state closure mismatch"));
-        }
         validate_restored_state(&self.config,state)?;
         if state.operation_lookup.len()!=state.operations.len() || state.operations.iter().enumerate().any(|(i,op)|state.operation_lookup.get(&op.request.operation_id)!=Some(&i)) {
             return Err(invalid("expected state identity mismatch"));
@@ -516,6 +510,18 @@ impl Descriptor {
         if actual.finish()!=expected.finish() { return Err(invalid("state piece order or content mismatch")); }
         self.record_rows()?.open(root, &state.lineage, state.seq, &self.config, pool, None, None)?
             .verify_records(&state.records)
+    }
+    pub(super) fn verify_base_identity(&self, authority: u64, encoded: &checkpoint_codec::StateEncoding<'_>)
+        -> Result<(), RecordError>
+    {
+        if !self.is_disk_base() { return Err(invalid("unsupported complete state format")); }
+        if matches!(self.format, 11 | 13) != encoded.state().groups.is_some() {
+            return Err(invalid("group state format mismatch"));
+        }
+        if encoded.digest() != self.digest || encoded.length() as u64 > self.logical_limit(authority) {
+            return Err(invalid("expected state closure mismatch"));
+        }
+        Ok(())
     }
     pub(super) fn record_rows(&self) -> Result<&state_rows::Descriptor, RecordError> {
         self.records.as_ref().ok_or_else(|| invalid("missing authenticated disk records"))

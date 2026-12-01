@@ -300,11 +300,18 @@ pub(super) struct Loaded {
     pub config:RecordConfig,pub state:State,pub index:VectorIndexArc,
     pub ordinals:Vec<String>,pub locations:BTreeMap<String,usize>,pub payloads:Closure,
 }
-pub(super) struct VerifiedView { index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure, rebased: Option<State> }
+pub(super) struct VerifiedView {
+    index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure,
+    rebased: Option<State>, capture_covers_root: bool,
+}
 impl VerifiedView {
-    pub(super) fn into_loaded(self, config: RecordConfig, state: State) -> Loaded {
-        Loaded { config, state: self.rebased.unwrap_or(state), index: self.index,
-            ordinals: self.ordinals, locations: self.locations, payloads: self.payloads }
+    pub(super) fn into_loaded(self, config: RecordConfig, capture: State) -> (Loaded, Option<State>) {
+        let (state, proof) = match self.rebased {
+            Some(state) => (state, self.capture_covers_root.then_some(capture)),
+            None => (capture, None),
+        };
+        (Loaded { config, state, index: self.index,
+            ordinals: self.ordinals, locations: self.locations, payloads: self.payloads }, proof)
     }
 }
 fn valid(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -856,7 +863,7 @@ impl Reference {
     async fn load_captured(&self, root: &Path, config: RecordConfig, state: State, local: bool) -> Result<Loaded, RecordError> {
         let encoded = checkpoint_codec::StateEncoding::capture(&state).await?;
         let view = self.load_verified_encoded(root, &config, &encoded, local).await?;
-        Ok(view.into_loaded(config, state))
+        Ok(view.into_loaded(config, state).0)
     }
     pub(super) async fn load_verified_encoded(&self,root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,local:bool)->Result<VerifiedView,RecordError>{
         let view=self.load_verified_view(root,config,encoded,local).await?;
@@ -873,12 +880,15 @@ impl Reference {
         #[cfg(test)]
         pause_file_io_for_test(root,"load").await?;
         let manifest_io=crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_|RecordError::Busy)?;
-        let (path,payloads,rebased)=manifest_io.run_blocking(|| {
+        let (path,payloads,rebased,capture_covers_root)=manifest_io.run_blocking(|| {
         let (path,manifest,pool,_manifest_lease)=self.authenticated_manifest(root,config.max_journal_bytes)?;
         if manifest.seq!=state.seq || serde_json::to_vec(manifest.state.config()).map_err(storage)?!=serde_json::to_vec(config).map_err(storage)? {
             return Err(storage("expected anchor identity mismatch"));
         }
-        if manifest.state.deltas.is_empty() {
+        let rooted_proof = local && manifest.state.deltas.is_empty() && manifest.state.base.uses_stored_limit();
+        if rooted_proof {
+            manifest.state.base.verify_base_identity(config.max_journal_bytes, encoded)?;
+        } else if manifest.state.deltas.is_empty() {
             manifest.state.base.verify_encoded(&path,&pool,config.max_journal_bytes,encoded)?;
         } else if let Some(captured)=self.captured.get() {
             state_proof::verify(config,state,captured)?;
@@ -900,11 +910,20 @@ impl Reference {
             }
             Some(rooted)
         } else { None };
-        Ok::<_,RecordError>((path,manifest.payloads,rebased))
+        Ok::<_,RecordError>((path,manifest.payloads,rebased,rooted_proof))
         })?;
+        if let Some(rooted) = rebased.as_ref().filter(|_| capture_covers_root) {
+            let _phase = maintenance::Phase::new("candidate_root_comparison", state.seq);
+            let io = crate::resources::io_scope(crate::resources::Lane::Background)
+                .journal_io().await.map_err(|_| RecordError::Busy)?;
+            // Compare the actual readers that will be installed, including
+            // each authenticated body, after releasing the staging metadata.
+            io.run_blocking(|| state_proof::verify(config, state, rooted))?;
+        }
         // Native reader admission below has its own I/O permit.
         let mut view=self.load_components(root,&path,config.max_journal_bytes,config,rebased.as_ref().unwrap_or(state),payloads).await?;
         view.rebased = rebased;
+        view.capture_covers_root = capture_covers_root;
         Ok(view)
     }
     async fn load_components(&self,root:&Path,path:&Path,authority_budget:u64,config:&RecordConfig,state:&State,payloads:Closure)->Result<VerifiedView,RecordError>{
@@ -921,7 +940,7 @@ impl Reference {
         if statistics.len()!=segments.len(){return Err(storage("segment statistics closure mismatch"));}
         let parts=segments.iter().map(|segment|Ok((segment.path(root)?,&segment.files))).collect::<Result<Vec<_>,RecordError>>()?;
         let (index,ordinals,locations)=Self::load_index_parts(config,state,parts,statistics).await?;
-        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None})
+        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None,capture_covers_root:false})
     }
     pub(super) async fn load_index_parts(config:&RecordConfig,state:&State,
         parts:Vec<(PathBuf,&Inventory)>,statistics:Vec<crate::active::ActiveStatistics>)

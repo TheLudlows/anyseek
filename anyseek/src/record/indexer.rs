@@ -307,7 +307,7 @@ impl RecordPartition {
                 }
                 // Preparation and authentication use the same immutable cut.
                 // The borrow keeps its encoding valid through both phases.
-                let loaded = reference.load_verified_encoded(&root, &config, &encoded, remote.is_none()).await?
+                let (loaded, mut verified_capture) = reference.load_verified_encoded(&root, &config, &encoded, remote.is_none()).await?
                     .into_loaded(config.clone(), snapshot);
                 #[cfg(test)]
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-loaded").exists() {
@@ -367,6 +367,9 @@ impl RecordPartition {
                             snapshot_bytes:&mut candidate.snapshot_bytes,
                             #[cfg(test)] fail_publication_stage:0};
                         let replayed=!raw.is_empty();
+                        if replayed {
+                            verified_capture = None;
+                        }
                         for bytes in raw {context.replay_private(serde_json::from_slice(&bytes).map_err(storage)?).await?;}
                         if replayed {context.index.flush_replayed_native().await?;}
                         intent.apply(&mut expected,&config)?;
@@ -379,7 +382,10 @@ impl RecordPartition {
                         let proof_io = scope.journal_io().await.map_err(|_| RecordError::Busy)?;
                         if started.elapsed() >= timeout { return Err(RecordError::Busy); }
                         proof_io.run_blocking(|| {
-                            state_proof::verify(&config, &expected, &candidate.state)
+                            // An unchanged private candidate already compared equal
+                            // to this capture. Compare the latest live State with
+                            // that same capture, including same-sequence metadata.
+                            state_proof::verify(&config, &expected, verified_capture.as_ref().unwrap_or(&candidate.state))
                         })?;
                     }
                     history::validate_state(&candidate.state)?;
@@ -395,6 +401,7 @@ impl RecordPartition {
                     if tail.revision!=revision || tail.entries.len()!=entry_count || tail.bytes!=entry_bytes {continue;}
                     break (writer_guard,inner);
                 };
+                drop(verified_capture);
                 let _install_phase=maintenance::Phase::new("candidate_install_locked",inner.state.seq);
                 if archive_generation.is_some_and(|generation| generation != inner.journal.generation()) {
                     return Err(RecordError::Busy);
