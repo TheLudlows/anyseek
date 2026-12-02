@@ -731,6 +731,112 @@ mod tests {
         assert!(RecordPartition::open(&root, settings.max_journal_bytes).await.is_err());
     }
 
+    #[tokio::test]
+    async fn shrinking_a_referenced_checkpoint_uses_an_ordinary_full_base() {
+        use crate::record::tests::wait_maintenance_idle;
+
+        for grouped in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().join("records");
+            let mut settings = config();
+            settings.max_records = 100;
+            settings.max_operations = 120;
+            settings.max_record_bytes = 8192;
+            settings.max_journal_bytes = 512 * 1024;
+            let partition = RecordPartition::create(&root, settings.clone()).await.unwrap();
+            let create = |ordinal: usize| {
+                let key = format!("row-{ordinal:03}");
+                write(&key, &key, &format!("alpha {key} {}", "padding ".repeat(450)), ExpectedVersion::Absent)
+            };
+            let read_manifest = |anchor: &anchor::Reference| -> serde_json::Value {
+                let path = root.join(format!("anchor-{}", anchor.identity())).join("manifest");
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+            };
+            for i in 0..64 {
+                partition.write(create(i)).await.unwrap();
+            }
+            partition.compact_journal().await.unwrap();
+            for i in 64..72 {
+                partition.write(create(i)).await.unwrap();
+            }
+            let group = if grouped {
+                let request = GroupReplace {
+                    operation_id: OperationId::new("group".into()),
+                    group_id: "g".into(),
+                    expected_group_version: 0,
+                    records: vec![group_plan::GroupRecord {
+                        record_id: "member".into(),
+                        document: write("unused", "member", "alpha", ExpectedVersion::Absent).document.unwrap(),
+                        temporal: None,
+                    }],
+                };
+                let receipt = partition.replace_group(request.clone()).await.unwrap();
+                Some((request, receipt))
+            } else {
+                None
+            };
+            let referenced_cut = partition.compact_journal().await.unwrap();
+            let generation = {
+                let inner = partition.inner.lock().await;
+                assert_eq!(read_manifest(inner.anchor.as_ref().unwrap())["state"]["base"]["format"],
+                    12 + u32::from(grouped));
+                assert!(inner.snapshot_bytes as u64 > settings.max_journal_bytes);
+                inner.journal.generation()
+            };
+
+            let update = write("shrink", "row-000", "short", ExpectedVersion::Match(1));
+            let updated = partition.write(update.clone()).await.unwrap();
+            let mut tombstones = Vec::new();
+            for i in 1..=24 {
+                let key = format!("row-{i:03}");
+                let mut delete = write(&format!("delete-{i}"), &key, "", ExpectedVersion::Match(1));
+                delete.document = None;
+                let receipt = partition.write(delete.clone()).await.unwrap();
+                tombstones.push((delete, receipt));
+                let inner = partition.inner.lock().await;
+                if checkpoint_codec::validate_size(inner.snapshot_bytes, 0, settings.max_journal_bytes).is_ok() {
+                    break;
+                }
+            }
+            let cut = {
+                let inner = partition.inner.lock().await;
+                assert_eq!(inner.journal.generation(), generation);
+                assert!(inner.state.seq > referenced_cut);
+                checkpoint_codec::validate_size(inner.snapshot_bytes, 0, settings.max_journal_bytes).unwrap();
+                inner.state.seq
+            };
+            assert_eq!(partition.compact_journal().await.unwrap(), cut);
+            {
+                let inner = partition.inner.lock().await;
+                assert_eq!(inner.journal.generation(), generation + 1);
+                let manifest = read_manifest(inner.anchor.as_ref().unwrap());
+                assert_eq!(manifest["state"]["base"]["format"], 10 + u32::from(grouped));
+                assert!(manifest["state"]["deltas"].as_array().unwrap().is_empty());
+            }
+            wait_maintenance_idle(&partition).await;
+            partition.finish_service_shutdown().await.unwrap();
+            drop(partition);
+
+            let reopened = RecordPartition::open(&root, settings.max_journal_bytes).await.unwrap();
+            let row = reopened.get("row-000").await.unwrap().unwrap();
+            assert_eq!(row.version, 2);
+            assert_eq!(row.document, update.document);
+            assert_eq!(reopened.write(update).await.unwrap(), updated);
+            for (request, receipt) in tombstones {
+                assert!(reopened.get(&request.record_id).await.unwrap().is_none());
+                assert_eq!(receipt.version, 2);
+                assert_eq!(reopened.write(request).await.unwrap(), receipt);
+            }
+            let recreated = reopened.write(write("recreate", "row-001", "new", ExpectedVersion::Absent)).await.unwrap();
+            assert_eq!(recreated.version, 3);
+            if let Some((request, receipt)) = group {
+                assert_eq!(reopened.replace_group(request).await.unwrap(), receipt);
+            }
+            wait_maintenance_idle(&reopened).await;
+            reopened.finish_service_shutdown().await.unwrap();
+        }
+    }
+
     #[cfg(all(unix, feature = "fault-injection"))]
     #[tokio::test]
     async fn hard_kill_before_and_after_manifest_authority_unchanged() {

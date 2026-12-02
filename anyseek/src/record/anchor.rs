@@ -490,8 +490,11 @@ impl Reference {
                 base_reason="missing_captured_proof";
                 if previous.captured.get().is_some() {
                     let (_,manifest,_,mut manifest_lease)=previous.authenticated_manifest(root,config.max_journal_bytes)?;
-                    base_reason="delta_count_bound";
-                    if manifest.state.deltas.len()<anchor_image::MAX_DELTAS {
+                    if manifest.state.base.uses_stored_limit() {
+                        // Referenced bases cannot carry deltas even when the new State fits
+                        // the ordinary budget. Use the full-base path below.
+                        base_reason="referenced_base";
+                    } else if manifest.state.deltas.len()<anchor_image::MAX_DELTAS {
                         base_reason="empty_journal_suffix";
                         let delta=if let Some(frames)=captured {
                             state_chunks::Delta::write_captured(&prepared,config,&mut pool,frames,previous,previous.id.clone())?
@@ -513,6 +516,8 @@ impl Reference {
                             base_reason="incremental";
                             image_lease=Some(manifest_lease);
                         }
+                    } else {
+                        base_reason="delta_count_bound";
                     }
                 }
             }
