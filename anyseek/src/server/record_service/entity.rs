@@ -46,14 +46,18 @@ impl Output {
             if let Some(_catalog) = self.catalog.try_pin()? {
                 return Ok(record.deliver(handoff)?);
             }
-            // No Record or Catalog lock is kept while waiting for the other.
             drop(record);
             if Instant::now() >= self.deadline {
                 return Err(RecordError::Busy.into());
             }
-            timeout_at(self.deadline, self.catalog.wait_active())
+            let _catalog = timeout_at(self.deadline, self.catalog.pin())
                 .await
                 .map_err(|_| RecordError::Busy)??;
+            // Catalog's queued pin stays valid through the synchronous handoff.
+            // A busy Record is awaited on the next iteration after dropping Catalog.
+            if let Some(record) = self.record.try_pin()? {
+                return Ok(record.deliver(handoff)?);
+            }
         }
     }
 }
