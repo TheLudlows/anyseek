@@ -159,11 +159,9 @@ struct PressurePackage {
 }
 impl PressureReuse {
     pub(super) fn eligible_state(inner:&Inner)->bool {
-        let rows=inner.state.records.len();
         inner.supports_queryable_tail()
-            && inner.state.seq==rows as u64 && inner.state.operations.len()==rows
-            && inner.locations.len()==rows && inner.state.groups.is_none()
-            && inner.state.records.live_ttl_count()==0
+            && index_manifest::pure_creates(&inner.state)
+            && inner.locations.len() == inner.state.records.len()
     }
 
     pub(super) async fn capture(inner:&Inner)->Result<Option<Self>,RecordError> {
