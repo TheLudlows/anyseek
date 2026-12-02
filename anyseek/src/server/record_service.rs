@@ -243,7 +243,15 @@ impl QueryOutput {
                 if let Some(value) = delivered {
                     return Ok(value);
                 }
-                self.catalog.wait_active().await?;
+                // Use the pin granted by the Catalog queue for this handoff.
+                // If Record is publishing, release Catalog before waiting on it.
+                let _catalog = self.catalog.pin().await?;
+                if let Some(value) = self.record.try_deliver_after_publication(|| {
+                    self.check_deadline()?;
+                    Ok(handoff.take().unwrap()())
+                })? {
+                    return value;
+                }
             }
         };
         tokio::time::timeout_at(self.deadline, delivery).await.unwrap_or_else(|_| Err(output_timeout()))
@@ -3581,6 +3589,96 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), service.shutdown().wait()).await.unwrap().unwrap();
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn queued_query_headers_deliver_after_catalog_unlock_and_release_slots() {
+        const WAITERS: usize = 4;
+        const COLLECTION_SLOTS: usize = 16;
+        let (service, path, _) = setup().await;
+        let app = router(service.clone());
+        let row = json!({"operation_id": OperationId::new("catalog-handoff".into()),
+            "record_id": "r", "expected": "Absent", "document": {"body": "alpha"}});
+        assert_eq!(namespace_api(&app, "POST", "/api/v1/index/c/batch", "tenant",
+            Some(json!({"writes": [row]}))).await.0, StatusCode::OK);
+
+        let (prepared, mut captured) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let gated = service_layers(Router::new()
+            .route("/api/v1/index/{id}/query", post(query))
+            .layer(axum::middleware::from_fn({
+                let prepared = prepared.clone();
+                let release = release.clone();
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let prepared = prepared.clone();
+                    let release = release.clone();
+                    async move {
+                        let response = next.run(request).await;
+                        assert_eq!(response.status(), StatusCode::OK);
+                        // Stop the real responses after query execution and before the header gate.
+                        prepared.send(()).unwrap();
+                        release.acquire().await.unwrap().forget();
+                        response
+                    }
+                }
+            })), service.clone());
+        let entry = service.catalog.collection_entry("tenant", "c").await.unwrap();
+        let catalog = service.catalog.frame_generation("tenant", "c", entry.generation).unwrap();
+        let subject = format!("collection:{}", entry.scope());
+        let admit = || service.resources.admit(subject.clone(), anyseek::resources::Lane::Foreground, 0);
+        let mut requests = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            let mut request = Box::pin(namespace_response(&gated, "POST", "/api/v1/index/c/query",
+                "tenant", Some(json!({"query": "alpha"}))));
+            tokio::select! {
+                captured = captured.recv() => assert!(captured.is_some()),
+                response = &mut request => panic!("query exited before the test gate with {}", response.status()),
+            }
+            requests.push(request);
+        }
+
+        let fillers: Vec<_> = (WAITERS..COLLECTION_SLOTS).map(|_| admit().unwrap()).collect();
+        let held = catalog.try_pin().unwrap().unwrap();
+        release.add_permits(WAITERS);
+        {
+            let mut headers = std::pin::pin!(futures::future::join_all(&mut requests));
+            assert!(futures::poll!(&mut headers).is_pending());
+        }
+        assert!(admit().is_err(), "the queued responses own the remaining foreground slots");
+
+        // Dropping a response still waiting for Catalog must release its slot.
+        drop(requests.pop().unwrap());
+        let spare = admit().expect("the cancelled header waiter returned its slot");
+        assert!(admit().is_err());
+        drop(spare);
+
+        drop(held);
+        let responses = {
+            let mut headers = std::pin::pin!(futures::future::join_all(&mut requests));
+            // Poll in a fixed order on one task. Each released Catalog permit goes
+            // to the next waiter. Releasing it before handoff can cycle indefinitely.
+            let mut completed = None;
+            for _ in 0..WAITERS {
+                if let Poll::Ready(responses) = futures::poll!(&mut headers) {
+                    completed = Some(responses);
+                    break;
+                }
+            }
+            completed.expect("queued headers must make progress once Catalog is unlocked")
+        };
+        for response in responses {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE).await.unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["count"], 1);
+        }
+        drop(fillers);
+        let slots: Vec<_> = (0..COLLECTION_SLOTS).map(|_| admit().unwrap()).collect();
+        assert!(admit().is_err());
+        drop((slots, requests));
+        drop((gated, app));
+        service.shutdown().wait().await.unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]

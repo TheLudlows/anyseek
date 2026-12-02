@@ -176,6 +176,18 @@ impl DataOutputPermit {
         }
         self.deliver(handoff)
     }
+    /// Attempt transport handoff while the caller holds a Catalog pin.
+    /// A busy publication returns without waiting or handing off.
+    pub(crate) fn try_deliver_after_publication<T>(&self, handoff: impl FnOnce() -> T) -> Result<Option<T>, RecordError> {
+        let mut guards = Vec::with_capacity(self.publications.len() + usize::from(self.single_publication.is_some()));
+        for owner in self.publications.iter().chain(&self.single_publication) {
+            let owner = owner.upgrade().ok_or(RecordError::RecoveryRequired)?;
+            let Ok(guard) = owner.try_lock_owned() else { return Ok(None); };
+            guards.push(guard);
+        }
+        self.deliver(handoff).map(Some)
+    }
+
     /// Check and hand off without an intervening await. The callback must not
     /// reenter the engine or acquire an earlier catalog/partition lock.
     pub fn deliver<T>(&self, handoff: impl FnOnce() -> T) -> Result<T, RecordError> {
