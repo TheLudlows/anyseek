@@ -19,12 +19,19 @@ impl RetrievalView {
     /// Capture at most two frozen components and a bounded set of live identities.
     /// Their native runtimes pin source files until the owned merge task ends.
     pub(in crate::record) async fn capture_merge(&self, max_rows: usize) -> Result<Option<MergeSources>, RecordError> {
-        let root = self.query.read().await;
-        if root.segments.len() < 3 { return Ok(None); }
-        let tail = self.tail.read().await.segments[0].clone();
-        if !Arc::ptr_eq(&root.segments[0].vector, &tail.vector) { return Err(storage("merge mutable tail topology mismatch")); }
+        let query = self.query.read().await;
+        let tail = self.tail.read().await;
+        if !Arc::ptr_eq(&query.segments[0].vector, &tail.segments[0].vector) {
+            return Err(storage("merge mutable tail topology mismatch"));
+        }
+        Self::capture_frozen_merge(&query.segments[1..], max_rows).await
+    }
+
+    pub(in crate::record) async fn capture_frozen_merge(
+        frozen: &[crate::component::RetrievalSegment], max_rows: usize,
+    ) -> Result<Option<MergeSources>, RecordError> {
         let mut choices = Vec::new();
-        for (slot, component) in root.segments.iter().enumerate().skip(1) {
+        for (slot, component) in frozen.iter().enumerate() {
             let shard = component.vector.read().await;
             if shard.failed { return Err(RecordError::RecoveryRequired); }
             let active = shard.active.as_ref().ok_or_else(|| storage("merge statistics missing"))?;
@@ -39,7 +46,7 @@ impl RetrievalView {
         let slots = [choices[0].1, choices[1].1];
         let mut bytes = 4096u64;
         for slot in slots {
-            let shard = root.segments[slot].vector.read().await;
+            let shard = frozen[slot].vector.read().await;
             for key in &shard.active.as_ref().unwrap().keys {
                 bytes = bytes.checked_add(key.len() as u64 * 8 + 512).ok_or(RecordError::Busy)?;
             }
@@ -48,7 +55,7 @@ impl RetrievalView {
         let mut keys = BTreeSet::new();
         let mut rows = BTreeMap::new();
         for slot in slots {
-            let component = &root.segments[slot];
+            let component = &frozen[slot];
             let shard = component.vector.read().await;
             let active = shard.active.as_ref().unwrap();
             for (local, key) in active.keys.iter().enumerate().filter(|(i, _)| active.is_live(*i)) {
@@ -62,7 +69,7 @@ impl RetrievalView {
             }
         }
         Ok(Some(MergeSources {
-            segments: slots.iter().map(|&slot| root.segments[slot].clone()).collect(),
+            segments: slots.iter().map(|&slot| frozen[slot].clone()).collect(),
             keys, rows, _memory: memory,
         }))
     }
@@ -180,8 +187,10 @@ impl RetrievalView {
         // actually removed from the topology are dropped; original readers keep
         // their native package pins, and authority-selected packages remain roots.
         let removed = sources.segments.iter().map(|segment| segment.lexical.package_path()).collect::<Vec<_>>();
-        self.pending_seals.retain(|package| !removed.iter().any(|path|
-            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == format!("segment-{}", package.id))));
+        let keep = |package: &segment::Package| !removed.iter().any(|path|
+            path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == format!("segment-{}", package.id)));
+        self.pending_seals.retain(keep);
+        self.merge_packages.retain(keep);
         // Old handles may still score against this topology. After replacement
         // their masks follow shared live tokens through the general join.
         for source in &sources.segments {
@@ -205,10 +214,16 @@ impl RetrievalView {
         &mut self, new_tail: VectorIndexArc, ordinals: &mut Vec<String>,
         locations: &mut BTreeMap<String, usize>, budget: RotationBudget, sequence: u64,
     ) -> Result<(), RecordError> {
-        self.drain_indexes().await?;
-        self.tail.commit().await.map_err(storage)?;
-        self.tail.read().await.segments[0].lexical.seal().await?;
-        self.rotate_tail(new_tail, ordinals, locations, budget, sequence).await?;
+        {
+            let _phase = maintenance::Phase::new("local_tail_native_freeze_locked", sequence);
+            self.drain_indexes().await?;
+            self.tail.commit().await.map_err(storage)?;
+            self.tail.read().await.segments[0].lexical.seal().await?;
+        }
+        {
+            let _phase = maintenance::Phase::new("local_tail_view_rotate_locked", sequence);
+            self.rotate_tail(new_tail, ordinals, locations, budget, sequence).await?;
+        }
         self.detached_cache = true;
         Ok(())
     }

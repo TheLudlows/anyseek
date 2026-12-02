@@ -59,6 +59,8 @@ pub(crate) struct Writer {
     max_payloads: usize,
     poisoned: bool,
     payloads: Vec<PayloadRef>,
+    by_digest: std::collections::BTreeSet<([u8; 32], u64, usize)>,
+    inventory_memory: super::build_budget::MemoryLease,
 }
 impl Writer {
     /// Call in a private build directory. Never overwrite any existing object.
@@ -66,15 +68,20 @@ impl Writer {
         if limit < HEADER { return Err(invalid("segment budget smaller than header")); }
         let mut file=OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
         file.write_all(MAGIC)?;
-        Ok(Self {file,limit,end:HEADER,max_payloads,poisoned:false,payloads:Vec::new()})
+        Ok(Self {file,limit,end:HEADER,max_payloads,poisoned:false,payloads:Vec::new(),
+            by_digest: Default::default(), inventory_memory: super::build_budget::reserve_memory(0)?})
     }
     /// Deduplicate only byte-identical input after a full comparison; a digest
     /// collision never aliases different requests. Does not retain body copies.
+    #[cfg(test)]
     pub fn intern(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.intern_prehashed(bytes, hash(bytes))
+    }
+    pub(super) fn intern_prehashed(&mut self, bytes: &[u8], digest: [u8; 32]) -> io::Result<usize> {
         if self.poisoned { return Err(invalid("segment writer requires discard")); }
-        let digest=hash(bytes);
-        for (position,old) in self.payloads.iter().enumerate() {
-            if old.length==bytes.len() as u64 && old.sha256==digest {
+        let length = bytes.len() as u64;
+        for &(_, _, position) in self.by_digest.range((digest, length, 0)..=(digest, length, usize::MAX)) {
+                let old = &self.payloads[position];
                 let comparison = (|| -> io::Result<bool> {
                     self.file.seek(SeekFrom::Start(old.offset))?;
                     let mut left=bytes;
@@ -89,19 +96,20 @@ impl Writer {
                 })();
                 let equal=match comparison {Ok(equal)=>equal,Err(error)=>{self.poisoned=true;return Err(error);}};
                 if equal {return Ok(position);}
-            }
         }
         if self.payloads.len() >= self.max_payloads {return Err(invalid("segment payload count exceeded"));}
         let end=self.end.checked_add(bytes.len() as u64).ok_or_else(||invalid("segment length overflow"))?;
         if end>self.limit {return Err(invalid("segment payload budget exceeded"));}
         // A failed append may have written a prefix. Never permit a later
         // append/finish to turn that uncertain partial object into a candidate.
+        self.inventory_memory.grow(160)?;
         self.poisoned=true;
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.write_all(bytes)?;
         self.poisoned=false;
         let position=self.payloads.len();
-        self.payloads.push(PayloadRef{offset:self.end,length:bytes.len() as u64,sha256:digest});
+        self.payloads.push(PayloadRef{offset:self.end,length,sha256:digest});
+        self.by_digest.insert((digest, length, position));
         self.end=end;
         Ok(position)
     }

@@ -21,6 +21,7 @@ pub(super) enum PreparedWrite {
 /// The complete read set for a single command. Counts describe the whole
 /// candidate, even when only this batch's changed rows are retained locally.
 pub(super) struct Input<'a> {
+    pub checkpoint_storage: Option<usize>,
     pub previous: Option<&'a Record>,
     pub operation: Option<&'a Applied>,
     pub seq: u64,
@@ -34,6 +35,7 @@ pub(super) struct Input<'a> {
 impl<'a> Input<'a> {
     fn from_state(state: &'a State, request: &RecordWrite, previous: Option<&'a Record>) -> Self {
         Self {
+            checkpoint_storage: None,
             previous,
             operation: state.operation_lookup.get(&request.operation_id).map(|&i| &state.operations[i]),
             seq: state.seq, epoch_watermark: state.epoch_watermark, time_watermark_ms: state.time_watermark_ms,
@@ -93,7 +95,12 @@ pub(super) fn prepare_input(input: &Input<'_>, config:&RecordConfig, current_sna
     let PlannedRecord { applied, record: next_record, reserve_bytes, _planning: _prior_plan } =
         prepare_record(input, config, request, epoch, evaluation_time_ms)?;
     let snapshot_bytes = snapshot_after_input(input, current_snapshot_bytes, &applied, &next_record)?;
-    if checkpoint_codec::validate_size(snapshot_bytes, reserve_bytes, config.max_journal_bytes)
+    let projected_storage = input.checkpoint_storage.map(|base| {
+        let row = checkpoint_codec::record_storage_bound(checkpoint_codec::json_length(&next_record)?, &next_record)?;
+        let op = checkpoint_codec::operation_storage_bound(checkpoint_codec::json_length(&applied)?, &applied.request)?;
+        base.checked_add(row).and_then(|n| n.checked_add(op)).ok_or_else(|| storage("planned checkpoint storage overflow"))
+    }).transpose()?;
+    if checkpoint_codec::validate_referenced_size(snapshot_bytes, projected_storage, reserve_bytes, config.max_journal_bytes)
         .is_err()
     {
         return Err(RecordError::Rejected(

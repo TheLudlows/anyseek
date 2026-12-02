@@ -60,13 +60,25 @@ impl RecordPartition {
         let decision=match group_plan::prepare(&inner.state,&inner.config,request,current_epoch(),inner.evaluation_time_ms)? {
             group_plan::Plan::Replay(r)=>return Ok(r),group_plan::Plan::Replace(d)=>d,
         };
-        if inner.maintenance_requested.is_some(){return Err(RecordError::Busy);}
+        if inner.maintenance_requested.is_some_and(|cause| cause != cache_merge::EARLY_CAUSE){return Err(RecordError::Busy);}
         let entry = Entry::GroupApplied(decision);
         let payload = encode_entry(&entry)?;
         let Entry::GroupApplied(decision) = entry else { unreachable!() };
         let prepared = group_plan::Prepared::new(&inner.state, decision, inner.snapshot_bytes)?;
         let seq = prepared.stored.receipt.seq;
-        checkpoint_codec::validate_size(prepared.snapshot_bytes, prepared.reserve_bytes, inner.config.max_journal_bytes)
+        let stored = if inner.supports_queryable_tail() {
+            checkpoint_codec::storage_bound(&inner.state, inner.snapshot_bytes)?.map(|base| {
+                // The durable group entry carries all projected bodies and
+                // member keys. Allow separate row/reference overhead.
+                let rows = prepared.records.iter().try_fold(0usize, |total, row| {
+                    total.checked_add(checkpoint_codec::record_storage_bound(row.wire_bytes(), row)?)
+                        .ok_or_else(|| storage("group checkpoint storage overflow"))
+                })?;
+                base.checked_add(rows).and_then(|n| n.checked_add(payload.len().saturating_mul(2)))
+                    .ok_or_else(|| storage("group checkpoint storage overflow"))
+            }).transpose()?
+        } else { None };
+        checkpoint_codec::validate_referenced_size(prepared.snapshot_bytes, stored, prepared.reserve_bytes, inner.config.max_journal_bytes)
             .map_err(|_| RecordError::Rejected("group checkpoint budget exceeded".into()))?;
         inner.ensure_journal_room(payload.len(), prepared.reserve_bytes).await?;
         let (growth, updates) = group_index_growth(&prepared, &inner.config)?;

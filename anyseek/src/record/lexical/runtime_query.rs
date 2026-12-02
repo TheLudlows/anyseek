@@ -251,6 +251,7 @@ impl PinnedCorpus {
         let reader: tantivy::IndexReader = index
             .reader_builder().reload_policy(ReloadPolicy::Manual).try_into().map_err(storage)?;
         let manifest = Manifest {
+            source_ordinals: None,
             format: FORMAT,
             engine: ENGINE.to_owned(),
             cut: self.cut,

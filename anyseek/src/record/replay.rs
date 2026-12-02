@@ -92,6 +92,30 @@ fn admit_replayed(config:&RecordConfig,state:&mut State,snapshot_bytes:usize,op:
     Ok(bytes)
 }
 
+pub(super) fn apply_manifest_prefix(
+    config: &RecordConfig, state: &mut State, frames: &[Vec<u8>],
+) -> Result<(), RecordError> {
+    let mut bytes = checkpoint_codec::length(config, state)?;
+    for frame in frames {
+        let (entry, _decode) = decode_cold_entry(frame)?;
+        let Entry::Applied(op) = entry else {
+            return Err(storage("non-create frame in index manifest prefix"));
+        };
+        if !matches!(op.request.expected, ExpectedVersion::Absent) || op.receipt.version != 1
+            || op.request.document.is_none() || op.request.vector_patch.is_some()
+            || op.request.temporal.is_some() {
+            return Err(storage("non-create entry in index manifest prefix"));
+        }
+        let prepared = state_memory::Prepared::new(state, &op)?;
+        if prepared.previous.is_some() {
+            return Err(storage("repeated identity in index manifest prefix"));
+        }
+        bytes = admit_replayed(config, state, bytes, &op, &prepared)?;
+        apply_prepared(state, &op, Some(prepared))?;
+    }
+    Ok(())
+}
+
 pub(super) async fn replay_bulk_creates(root:&Path,config:&RecordConfig,state:&mut State,snapshot_bytes:&mut usize,
     prefix:VectorIndexArc,pending:Vec<Vec<u8>>)->Result<(view::RetrievalView,Vec<String>,BTreeMap<String,usize>),RecordError> {
     let _phase=maintenance::Phase::new("cold_bulk_create_suffix",state.seq);
@@ -143,8 +167,8 @@ impl Context<'_> {
                 let snapshot=match cache_merge::Snapshot::capture(self.state,self.config,&sources) {
                     Ok(snapshot)=>snapshot,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
                 };
-                let merged=match cache_merge::build_candidate(self.root,self.config,&snapshot).await {
-                    Ok(merged)=>merged,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
+                let merged=match cache_merge::build_candidate(self.root,self.config,&snapshot,false).await {
+                    Ok((merged,_))=>merged,Err(RecordError::Busy)=>return Ok(false),Err(error)=>return Err(error),
                 };
                 self.index.install_merge(&sources,merged,self.ordinals,self.locations,capacity::address_slots()?).await
             }.await?;

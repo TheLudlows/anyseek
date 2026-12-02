@@ -711,20 +711,7 @@ impl SourceProof {
                 Entry::Applied(op) if share_creates && op.receipt.version==1
                     && op.request.document.is_some() && op.request.vector_patch.is_none()
                     && op.request.temporal.as_ref().is_none_or(|t| t.expire_at_ms.is_none()) => {
-                    let mut prepared=state_memory::Prepared::new(state,&op)?;
-                    // Replay each decoded value through the normal projector. The
-                    // captured state is only a source of owners after the exact
-                    // canonical comparison, never an authority or proof shortcut.
-                    if prepared.previous.is_none() {
-                        if let Some(value)=expected.records.load(&op.receipt.record_id)? {
-                            if value.same_value(&prepared.record)? {prepared.record=value;}
-                        }
-                        if let Some(&position)=expected.operation_lookup.get(&op.request.operation_id) {
-                            let value=expected.operations.load(position)?;
-                            if value.same_value(&prepared.operation)? {prepared.operation=value;}
-                        }
-                    }
-                    apply_prepared(state,&op,Some(prepared))?;
+                    apply_proven_create(state, expected, &op)?;
                 }
                 Entry::Applied(op)=>apply(state,&op)?,
                 Entry::GroupApplied(d)=>group_plan::apply(state,d,state_bytes)?,
@@ -736,13 +723,32 @@ impl SourceProof {
         state_proof::verify(config,expected,&replayed.ok_or_else(||storage("empty captured source journal"))?)
     }
 }
+pub(super) fn apply_proven_create(state: &mut State, expected: &State, op: &Applied) -> Result<(), RecordError> {
+    let mut prepared = state_memory::Prepared::new(state, op)?;
+    // Replay and compare each value exactly before borrowing the immutable
+    // owner. The expected State is not a substitute for the WAL proof.
+    if prepared.previous.is_none() {
+        if let Some(value) = expected.records.load(&op.receipt.record_id)?
+            && value.same_value(&prepared.record)? { prepared.record = value; }
+        if let Some(&position) = expected.operation_lookup.get(&op.request.operation_id) {
+            let value = expected.operations.load(position)?;
+            if value.same_value(&prepared.operation)? { prepared.operation = value; }
+        }
+    }
+    apply_prepared(state, op, Some(prepared))
+}
 impl Inner {
     pub(super) fn request_checkpoint(&mut self,cause:&'static str)->RecordError {
+        if self.maintenance_requested == Some(cache_merge::EARLY_CAUSE) {
+            self.maintenance_requested = None;
+        }
         self.maintenance_requested.get_or_insert(cause);
         log::info!("record_maintenance event=backpressure cause={} seq={}",cause,self.state.seq);
         RecordError::Busy
     }
 }
+pub(super) const STATE_RESIDENCY_CAUSE: &str = "state_residency";
+
 impl RecordPartition {
     /// A bounded service sweep may ask for expiry/history reclamation. Busy
     /// partitions are skipped; logical TTL exclusion does not depend on this.
@@ -754,6 +760,22 @@ impl RecordPartition {
             || history::committed_floor(&inner.state,evaluation,inner.config.history.retention_ms).is_some() {
             inner.maintenance_requested.get_or_insert("time_reclamation");
         }
+        if inner.maintenance_requested.is_none_or(|cause| cause == cache_merge::EARLY_CAUSE)
+            && inner.supports_queryable_tail() && index_manifest::pure_creates(&inner.state) {
+            // Retained canonical copies remain live until a recovery checkpoint
+            // seals their payloads. Leave room for proving and loading the next
+            // State while keeping the existing process and HTTP ceilings.
+            let rooted = inner.anchor.as_ref().map_or(Ok(0), anchor::Reference::rooted_value_bytes);
+            if let (Ok(whole), Ok(rooted), Ok((shared_used, shared_limit))) = (
+                inner.state.value_bytes(), rooted, crate::storage::build_budget::shared_memory_usage(),
+            ) {
+                let recent = (whole.saturating_sub(rooted) as u64).saturating_mul(32);
+                if recent >= shared_limit / 3 {
+                    log::info!("record_maintenance cause={STATE_RESIDENCY_CAUSE} seq={} recent_value_charge={recent} shared_used={shared_used} shared_limit={shared_limit}", inner.state.seq);
+                    inner.maintenance_requested = Some(STATE_RESIDENCY_CAUSE);
+                }
+            }
+        }
         self.schedule_maintenance(&mut inner);
     }
     pub(super) async fn kick_maintenance(&self) {
@@ -764,15 +786,19 @@ impl RecordPartition {
         crate::resources::lifecycle::automatic(|| self.schedule_maintenance_admitted(inner));
     }
     fn schedule_maintenance_admitted(&self,inner:&mut Inner) {
+        if inner.healthy {
+            self.schedule_index_manifest(inner);
+        }
         if !inner.healthy || inner.maintenance_requested.is_none()
-            || inner.background.is_some() || inner.maintenance_scheduled || inner.maintenance_pending {return;}
+            || inner.background.is_some() || inner.index_manifest_active
+            || inner.maintenance_scheduled || inner.maintenance_pending {return;}
         inner.maintenance_scheduled=true;
         #[cfg(test)]
         {
             tests::trace_timings();
             log::info!("record_maintenance event=scheduled seq={} cause={:?}",inner.state.seq,inner.maintenance_requested);
         }
-        let job=if inner.maintenance_requested==Some(cache_merge::CAUSE) {
+        let job=if matches!(inner.maintenance_requested, Some(cache_merge::CAUSE | cache_merge::EARLY_CAUSE)) {
             self.start_cache_merge_job(std::time::Duration::from_secs(300))
         } else {self.start_index_job(std::time::Duration::from_secs(300),true)};
         match job {

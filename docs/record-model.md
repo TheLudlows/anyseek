@@ -122,6 +122,10 @@ query/get/page/statistics 的 observe_time 仅修改 transient evaluation_time�
 
 持久性、部分失败和取消语义不变：先 WAL/远端权威，后内存/派生发布；未知结果不当作拒绝，失败保持封锁，已接受任务由独立 owner 完成。普通写不再复制 full base 或 full shadow；恢复和维护的完整状态克隆/校验保持原有边界。
 
+### 本地 checkpoint 的引用化预算
+
+写入在 WAL 前检查所需的完整 checkpoint 容量。记录与回执共享正文时，重试仍以完整语义请求为准。格式选择、兼容读取及字节准入见 [State 描述符与 checkpoint 预算](storage.md#state-描述符与-checkpoint-预算)。
+
 ### WAL 前的派生工作区预留
 
 普通写在持久化前还通过 `RetrievalView::reserve_component` 预留向量/元数据输入、保留值与身份额度；全文根据适用大小选择可查增量或原生发布，并预留分析、身份、manifest/快照和 writer 工作区。缺失的空原生基底也在 WAL 前建立。可恢复的现有占用压力返回 Busy，配置超限、损坏和真实 I/O 错误仍按各自错误处理，不能一律降级为重试。
@@ -136,14 +140,6 @@ query/get/page/statistics 的 observe_time 仅修改 transient evaluation_time�
 
 唯一 mutation planner 接收明确的 Input：目标记录、相同 operation ID 的完整保留决定，以及整个候选的 seq/epoch/time、记录/操作/TTL 数量。向量补丁、TTL 继承和正文投影复用原 helper；Replay 不推进前缀、不增加 operation 或预留当前大正文。完整 State 的恢复/测试调用使用相同局部 helper，未引入另一套业务决定规则。
 
-每个成功 Append 的全局字节更新为：
-
-```text
-values_next = values_before - prior_record_wire + next_record_wire + applied_wire
-lookup_next = lookup_before + operation_id_wire + epoch_index_allowance
-containers_next = snapshot_next - values_next + lookup_next
-```
-
-snapshot_next 继续使用原增量编码公式，包括全局空/非空的逗号、转义 key、序号/epoch/time 位数变化。每个成功前缀的 container 高水位都在持久化前为 canonical State 预留；不是只计算最终状态或小 map 大小。map 的 key/node 在插入前逐项取得独立内存租约，Shared 值保持原 Prepared 所有权。所有可失败检查、预算申请均在局部前缀修改之前完成。减少复制会改变可用资源余量，不能承诺低内存情况下与旧实现有相同的拒绝点。
+每个成功前缀都在持久化前预留规范 State 的容器高水位，计入记录、回执、查找索引和编码开销。规划 map 的键和节点分别取得租约，Shared 值保留 Prepared 所有权。所有可能失败的校验和预留都先于局部前缀修改。checkpoint 的持久化预算见[存储协议](storage.md#state-描述符与-checkpoint-预算)。
 
 收据 GC 的检查仍针对固定 canonical 前缀：本批新 operation 的 seq 大于固定 history.floor，不可能成为本轮 GC 对象。检查 epoch 取当前 UTC epoch 与成功候选 epoch watermark 的较大者，不能在午夜附近丢弃候选已观察的更高 epoch。普通和组回执分别按序号维护前缀最小 epoch，直接判断 history floor 内是否存在过期回执，由维护任务选择并裁剪实际回执。查找仍有树索引成本，持久化和异步索引也有各自成本。因此不宣称整个写入已成为 O(batch)，或尾延迟、RSS 必然改善。

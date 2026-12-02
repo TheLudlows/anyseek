@@ -5,6 +5,7 @@ use crate::record::{Document, RecordConfig};
 use tantivy::{IndexReader, IndexWriter};
 use tokio::sync::Mutex;
 mod live;
+mod merge;
 use crate::resources::MemoryReservation as Charge;
 use crate::record::build_budget::retained_memory;
 
@@ -473,6 +474,7 @@ impl Runtime {
                 .map(|f| f.field.clone())
                 .collect(),
             identities: data.identities.clone(),
+            source_ordinals: None,
         };
         let mut snapshot = capture(data.reader.searcher(), &manifest,snapshot_charge)?;
         snapshot._pin = Some(self.pin.clone());

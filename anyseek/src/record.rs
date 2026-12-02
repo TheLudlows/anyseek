@@ -38,6 +38,7 @@ mod write;
 mod committed;
 pub use committed::{CommittedBatch, CommittedItem, CommittedProgress, IndependentItem};
 mod index_consumers;
+mod index_manifest;
 mod publication;
 mod query;
 mod entity_view;
@@ -286,6 +287,8 @@ struct Applied {
 #[serde(deny_unknown_fields)]
 struct State {
     #[serde(skip)]
+    checkpoint_base_bytes: Option<usize>,
+    #[serde(skip)]
     residency: Option<Arc<state_memory::Charge>>,
     lineage: String,
     history: history::HistoryState,
@@ -326,6 +329,8 @@ enum Entry {
 }
 struct Inner {
     background: Option<indexer::Tail>,
+    index_manifest_active: bool,
+    index_manifest_dirty: bool,
     maintenance_requested:Option<&'static str>,
     maintenance_scheduled:bool,
     maintenance_pending:bool,
@@ -832,11 +837,13 @@ pub(crate) async fn query_test_gate() {
 
 // Only call while holding the exclusive journal lock, with no surviving index
 // tasks from the preceding owner. Unknown files and symlinks are never followed.
-fn clean_recovery_caches(path: &Path) -> Result<(), RecordError> {
+fn clean_recovery_caches(path: &Path, manifest: Option<&index_manifest::Manifest>) -> Result<(), RecordError> {
     for entry in std::fs::read_dir(path).map_err(storage)? {
         let entry = entry.map_err(storage)?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
+        index_manifest::Manifest::reclaim(path,name,manifest)?;
+        if manifest.is_some_and(|view| view.protects(name)) { continue; }
         let Some(suffix) = name.strip_prefix("cache-") else {
             continue;
         };
@@ -1374,6 +1381,7 @@ impl RecordPartition {
         let (index, ordinals) = build(path, &config, &state).await?;
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let inner = Inner {
+            index_manifest_active:false,index_manifest_dirty:false,
             background:None,maintenance_requested:None,maintenance_scheduled:false,maintenance_pending:false,maintenance_compacted_bytes:None,maintenance_trim:None,anchor:None,payloads:Default::default(),
             journal,
             config,
@@ -1436,14 +1444,13 @@ impl RecordPartition {
         if !local && archive.is_some() {
             return Err(RecordError::Rejected("an archive-enrolled Record root cannot be an S3 cache".into()));
         }
-        clean_recovery_caches(path)?;
         let mut entries = entries.into_iter();
         let first = entries
             .next()
             .ok_or_else(|| storage("missing initial checkpoint"))?;
         let mut pending=Vec::new();
         let first_decode = crate::storage::build_budget::reserve_memory((first.len() as u64).checked_mul(32).ok_or_else(||storage("initial frame estimate overflow"))?).map_err(storage)?;
-        let (config,mut state,prepared,selected,payloads)=match serde_json::from_slice(&first).map_err(storage)? {
+        let (config,mut state,mut prepared,selected,payloads)=match serde_json::from_slice(&first).map_err(storage)? {
             Entry::Checkpoint{config,state}=>(config,state,None,None,Default::default()),
             Entry::Anchor(reference)=>{
                 let loaded = if local {
@@ -1462,11 +1469,27 @@ impl RecordPartition {
         drop(first_decode);
         restore_operation_lookup(&mut state)?;
         state.admit_bytes(state_proof::length(&state)?)?;
+        let mut index_manifest = None;
+        let mut recovered_packages = Vec::new();
+        if local && archive.is_none() {
+            match index_manifest::recover_prefix(path, &config, journal.generation(), &state, entries.as_slice()).await {
+                Ok(Some(index_manifest::RecoveredPrefix { manifest, state: prefix, index, packages, consumed })) => {
+                    state = prefix;
+                    prepared = Some(index);
+                    index_manifest = Some(manifest);
+                    recovered_packages = packages;
+                    for _ in 0..consumed { entries.next(); }
+                }
+                Ok(None) => {}
+                Err(error) => log::warn!("record_index_view event=recovery_fallback error={error}"),
+            }
+        }
+        clean_recovery_caches(path, index_manifest.as_ref())?;
         let recovery_started=Instant::now();
         let mut recovery_measure_us=0u128;
         let mut recovery_apply_us=0u128;
         for bytes in entries {
-            if selected.is_some() {
+            if prepared.is_some() {
                 pending.push(bytes);
                 continue;
             }
@@ -1492,9 +1515,14 @@ impl RecordPartition {
         }
         log::info!("record_recovery stage=decoded seq={} elapsed_ms={} measure_us={recovery_measure_us} apply_us={recovery_apply_us}",state.seq,recovery_started.elapsed().as_millis());
         validate_open_authority(&config, &state).await?;
+        // Bootstrap authority references no native packages. After validating
+        // its complete committed WAL, discard any pre-checkpoint merge winners
+        // left by a crash before reserving the recovery build's disk budget.
+        if selected.is_none() {anchor::Reference::reclaim_unselected_segments(path,None,index_manifest.as_ref())?;}
         let mut snapshot_bytes = checkpoint_codec::length(&config, &state)?;
         log::info!("record_recovery stage=validated seq={} elapsed_ms={}",state.seq,recovery_started.elapsed().as_millis());
         let rebuild_in_packages = prepared.is_none() && state.records.len() > capacity::PACKAGE_RECORDS;
+        let rotate_recovery_tail = prepared.is_some() || rebuild_in_packages;
         let bulk_replay=local && archive.is_none();
         // Preserve the existing per-sequence and native-flush process faults
         // on their original entry path when an integration test requests one.
@@ -1516,9 +1544,9 @@ impl RecordPartition {
         };
         log::info!("record_recovery stage=index_built seq={} elapsed_ms={}",state.seq,recovery_started.elapsed().as_millis());
         if let Some(reference)=selected.as_ref(){
-            reference.reclaim_unselected_segments(path)?;
+            anchor::Reference::reclaim_unselected_segments(path,Some(reference),index_manifest.as_ref())?;
         }
-        if selected.is_some() || rebuild_in_packages {
+        if rotate_recovery_tail {
             let target=path.join(format!("segment-{:032x}",rand::random::<u128>()));
             let (tail,_)=build_at(path,&target,&config,&State::default()).await?;
             let budget=view::RotationBudget{
@@ -1527,8 +1555,11 @@ impl RecordPartition {
             };
             index.rotate_tail(tail,&mut ordinals,&mut locations,budget,state.seq).await?;
         }
+        index.index_manifest = index_manifest;
+        index.merge_packages = recovered_packages;
         let output = Arc::new(std::sync::RwLock::new(output::OutputState::default()));
         let mut inner=Inner {
+                index_manifest_active:false,index_manifest_dirty:false,
                 background:None,maintenance_requested:None,maintenance_scheduled:false,maintenance_pending:false,maintenance_compacted_bytes:None,maintenance_trim:None,anchor:selected,payloads,
                 journal,
                 config,
@@ -1573,6 +1604,11 @@ impl RecordPartition {
         query::pause(path, ".test-open-final-validation-pause").await?;
         validate_open_authority(&inner.config, &inner.state).await?;
         inner.reclaim_anchor_objects().await?;
+        if local && inner.supports_queryable_tail() && index_manifest::pure_creates(&inner.state) {
+            let components = inner.index.component_count().await;
+            let limit = capacity::package_target(inner.state.records.len()) + 1;
+            inner.request_early_index_compaction(components, limit);
+        }
         let indexes = index_consumers::Cursors::recovered(inner.state.seq);
         inner.publish_point_view(Some(false))?;
         Ok(Self {output,indexes,committed_queue:Arc::default(),writer:Arc::new(Mutex::new(())),inner:Arc::new(Mutex::new(inner)),admission:Arc::new(Semaphore::new(16))})
@@ -2015,7 +2051,10 @@ pub(crate) mod tests {
     async fn maintenance_idle_with_deadline(p:&RecordPartition,deadline:std::time::Duration)->Result<(),String> {
         let started=std::time::Instant::now();
         if tokio::time::timeout(deadline,async {
-            while p.inner.lock().await.maintenance_scheduled {tokio::time::sleep(std::time::Duration::from_millis(5)).await;}
+            while {
+                let inner = p.inner.lock().await;
+                inner.maintenance_scheduled || inner.index_manifest_active
+            } {tokio::time::sleep(std::time::Duration::from_millis(5)).await;}
         }).await.is_ok() {return Ok(());}
         // Diagnostics must not wait for the same locks that may have timed out.
         let writer=if p.writer.try_lock().is_ok(){"available"}else{"held"};

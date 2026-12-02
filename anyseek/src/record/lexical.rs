@@ -117,6 +117,10 @@ struct Manifest {
     cut: Cut,
     fields: Vec<String>,
     identities: Vec<Identity>,
+    // A native cross-package merge stacks immutable documents in source order;
+    // the preserved fast-field values are source-local and can repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ordinals: Option<Vec<u32>>,
 }
 
 impl Manifest {
@@ -331,6 +335,7 @@ impl Candidate {
                 cut,
                 fields: names,
                 identities: inputs.into_iter().map(|input| input.identity).collect(),
+                source_ordinals: None,
             },
         )?;
         sync_tree(&native)?;
@@ -469,6 +474,10 @@ impl Snapshot {
         let mut addresses = Vec::new();
         let mut lengths = vec![Vec::new(); manifest.identities.len()];
         let mut field_totals = vec![scoring::FieldLengths::default(); fields.len()];
+        if let Some(source) = &manifest.source_ordinals
+            && (searcher.segment_readers().len() != 1 || source.len() != manifest.identities.len()) {
+            return Err(storage("invalid native merge row mapping"));
+        }
         for segment in searcher.segment_readers() {
             if segment.num_docs() != segment.max_doc() {
                 return Err(storage("native physical deletion unsupported"));
@@ -481,10 +490,15 @@ impl Snapshot {
             let mut mapping = Vec::new();
             for doc in 0..segment.max_doc() {
                 let ids = column.values_for_doc(doc).collect::<Vec<_>>();
-                if ids.len() != 1 || ids[0] >= manifest.identities.len() as u64 || !seen.insert(ids[0]) {
+                let ordinal = match &manifest.source_ordinals {
+                    Some(source) if source.get(doc as usize).map(|n| u64::from(*n)) == ids.first().copied() => u64::from(doc),
+                    Some(_) => return Err(storage("native merged source ordinal mismatch")),
+                    None => ids.first().copied().ok_or_else(|| storage("native row ordinal missing"))?,
+                };
+                if ids.len() != 1 || ordinal >= manifest.identities.len() as u64 || !seen.insert(ordinal) {
                     return Err(storage("native runtime identity mismatch"));
                 }
-                let ordinal = ids[0] as usize;
+                let ordinal = ordinal as usize;
                 mapping.push(ordinal);
                 let mut row = Vec::new();
                 for column in &columns {

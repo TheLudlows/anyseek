@@ -5,6 +5,7 @@ use state_memory::Shared;
 use crate::storage::build_budget::{reserve_memory, MemoryLease};
 
 pub(super) struct PlanningView {
+    pub checkpoint_storage: Option<usize>,
     records: BTreeMap<String, Shared<Record>>,
     operations: BTreeMap<OperationId, Shared<Applied>>,
     seq: u64,
@@ -132,6 +133,7 @@ mod tests {
 impl PlanningView {
     pub(super) fn new(basis: &State) -> Result<Self, RecordError> {
         Ok(Self {
+            checkpoint_storage: None,
             records: BTreeMap::new(), operations: BTreeMap::new(),
             seq: basis.seq, epoch_watermark: basis.epoch_watermark,
             time_watermark_ms: basis.time_watermark_ms,
@@ -162,7 +164,7 @@ impl PlanningView {
         Ok((record, operation))
     }
     pub(super) fn input<'a>(&self, previous: Option<&'a Record>, operation: Option<&'a Applied>) -> mutation::Input<'a> {
-        mutation::Input { previous, operation, seq: self.seq,
+        mutation::Input { checkpoint_storage:self.checkpoint_storage, previous, operation, seq: self.seq,
             epoch_watermark: self.epoch_watermark, time_watermark_ms: self.time_watermark_ms,
             record_count: self.record_count, operation_count: self.operation_count, ttl_count: self.ttl_count }
     }
@@ -204,6 +206,12 @@ impl PlanningView {
         let growth = record_key.checked_add(checkpoint_codec::json_length(&request.operation_id)?)
             .and_then(|n| n.checked_add(512)).and_then(|n| (n as u64).checked_mul(32))
             .ok_or_else(|| storage("planning map size overflow"))?;
+        if let Some(bytes) = &mut self.checkpoint_storage {
+            let row = checkpoint_codec::record_storage_bound(prepared.record.wire_bytes(), &prepared.record)?;
+            let operation = checkpoint_codec::operation_storage_bound(prepared.operation.wire_bytes(), request)?;
+            *bytes = bytes.checked_add(row).and_then(|n| n.checked_add(operation))
+                .ok_or_else(|| storage("planned checkpoint storage overflow"))?;
+        }
         self.memory.grow(growth).map_err(memory_error)?;
         self.records.insert(request.record_id.clone(), prepared.record.clone());
         self.operations.insert(request.operation_id.clone(), prepared.operation.clone());

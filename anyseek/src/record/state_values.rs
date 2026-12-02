@@ -53,6 +53,28 @@ pub(super) struct SealedOperation {
     bytes: usize,
     _lease: crate::storage::build_budget::MemoryLease,
 }
+impl SealedOperation {
+    pub(super) fn expanded_frame_len(&self) -> Result<usize, RecordError> {
+        self.bytes.checked_add(b"{\"operations\":[]}".len()).ok_or(RecordError::Busy)
+    }
+    pub(super) fn referenced_frame(&self, pool: &mut crate::storage::payload_pool::PoolBuilder)
+        -> Result<Option<snapshot_json::Value>, RecordError>
+    {
+        for reference in self.document.iter().chain(&self.patch) {
+            if !pool.reuse_reference(reference, &self.pool.reader).map_err(state_rows::read_error)? {
+                return Ok(None);
+            }
+        }
+        let mut frame = snapshot_json::to_value(BTreeMap::from([("operations", [&self.metadata])])).map_err(storage)?;
+        let request = &mut frame["operations"][0]["request"];
+        for (field, reference) in [("document", &self.document), ("vector_patch", &self.patch)] {
+            if let Some(reference) = reference {
+                request[field] = snapshot_json::json!({"$payload": reference});
+            }
+        }
+        Ok(Some(frame))
+    }
+}
 impl std::fmt::Debug for SealedOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SealedOperation")
@@ -62,6 +84,12 @@ impl std::fmt::Debug for SealedOperation {
 }
 
 impl StoredOperation {
+    fn recent_checkpoint_bytes(&self) -> Result<usize, RecordError> {
+        match self {
+            Self::Recent(op) => checkpoint_codec::operation_storage_bound(op.wire_bytes(), &op.request),
+            Self::Sealed(_) => Ok(0),
+        }
+    }
     fn metadata(&self) -> &Applied {
         match self {
             Self::Recent(op) => op,
@@ -120,6 +148,7 @@ impl StoredOperation {
 pub(super) struct Operations {
     values: Vec<StoredOperation>,
     bytes: usize,
+    pub(super) recent_checkpoint_bytes: usize,
 }
 
 impl Operations {
@@ -145,6 +174,12 @@ impl Operations {
             .get(index)
             .ok_or_else(|| storage("operation receipt outside history"))?
             .load()
+    }
+    pub(super) fn sealed(&self, index: usize) -> Option<&SealedOperation> {
+        match self.values.get(index)? {
+            StoredOperation::Sealed(value) => Some(value),
+            StoredOperation::Recent(_) => None,
+        }
     }
     pub(super) fn len(&self) -> usize {
         self.values.len()
@@ -203,15 +238,14 @@ impl Operations {
         let document = take(request, "document")?;
         let patch = take(request, "vector_patch")?;
         let metadata: Applied = snapshot_json::from_value(operation).map_err(storage)?;
-        let metadata_bytes = checkpoint_codec::json_length(&metadata)?
-            .checked_add(512)
-            .ok_or(RecordError::Busy)?;
-        let lease = reserve_memory(
-            (metadata_bytes as u64)
-                .checked_mul(32)
-                .ok_or(RecordError::Busy)?,
-        )
-        .map_err(memory_error)?;
+        // The payload JSON is on disk. The retained Applied contains only
+        // fixed fields and three owned strings, plus payload object IDs.
+        let metadata_bytes = [metadata.request.operation_id.nonce.capacity(),
+            metadata.request.record_id.capacity(), metadata.receipt.record_id.capacity()]
+            .into_iter().chain(document.iter().chain(&patch).map(|reference| reference.object.capacity()))
+            .try_fold(size_of::<SealedOperation>() + 256, usize::checked_add)
+            .and_then(|bytes| bytes.checked_mul(2)).ok_or(RecordError::Busy)?;
+        let lease = reserve_memory(metadata_bytes as u64).map_err(memory_error)?;
         self.append(StoredOperation::Sealed(Arc::new(SealedOperation {
             metadata,
             pool,
@@ -226,17 +260,21 @@ impl Operations {
             .bytes
             .checked_add(value.bytes())
             .ok_or_else(|| storage("history size overflow"))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes.checked_add(value.recent_checkpoint_bytes()?)
+            .ok_or_else(|| storage("recent operation storage overflow"))?;
         self.values.push(value);
         self.bytes = bytes;
         Ok(())
     }
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Applied) -> bool) {
         let bytes = &mut self.bytes;
+        let recent = &mut self.recent_checkpoint_bytes;
         self.values.retain(|value| {
             if keep(value.metadata()) {
                 true
             } else {
                 *bytes -= value.bytes();
+                *recent -= value.recent_checkpoint_bytes().expect("previously admitted operation expense");
                 false
             }
         });
@@ -256,6 +294,8 @@ impl Operations {
             .checked_sub(self.values[index].bytes())
             .and_then(|n| n.checked_add(next.bytes()))
             .ok_or_else(|| storage("history replacement overflow"))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes - self.values[index].recent_checkpoint_bytes()?
+            + next.recent_checkpoint_bytes()?;
         self.values[index] = next;
         Ok(())
     }
@@ -371,6 +411,7 @@ pub(super) struct Records {
     base: Option<Arc<state_rows::Base>>,
     values: Arc<RwLock<RecentRows>>,
     bytes: usize,
+    pub(super) recent_checkpoint_bytes: usize,
     keys_bytes: usize,
     sealed_keys_bytes: usize,
     count: usize,
@@ -514,6 +555,7 @@ impl Records {
             base: self.base.clone(),
             values: Arc::new(RwLock::new(self.recent_rows()?.clone())),
             bytes: self.bytes,
+            recent_checkpoint_bytes: self.recent_checkpoint_bytes,
             keys_bytes: self.keys_bytes,
             sealed_keys_bytes: self.sealed_keys_bytes,
             count: self.count,
@@ -831,6 +873,10 @@ impl Records {
         }
         let mut recent = self.values.write().map_err(|_| RecordError::RecoveryRequired)?;
         let previous = recent.get(id.as_str()).cloned();
+        let old_charge = previous.as_ref().map_or(Ok(0), |row| checkpoint_codec::record_storage_bound(row.wire_bytes(), row))?;
+        self.recent_checkpoint_bytes = self.recent_checkpoint_bytes.checked_sub(old_charge)
+            .and_then(|bytes| bytes.checked_add(checkpoint_codec::record_storage_bound(value.wire_bytes(), &value).ok()?))
+            .ok_or_else(|| storage("recent record storage overflow"))?;
         recent.insert_mut(id, value);
         self.bytes = bytes;
         if let Some(prepared) = prepared_ttl {

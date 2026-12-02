@@ -326,6 +326,11 @@ fn assemble(path: &Path, meta: IndexMetaObject, schema: &[SchemaField], saved: O
 }
 
 pub(crate) async fn create_index(path:&Path,meta:IndexMetaObject,schema:&[SchemaField],config:&crate::record::RecordConfig)->Result<VectorIndexArc,crate::record::RecordError>{
+    let (index, vector) = create_index_components(path, meta, schema).await?;
+    let lexical = crate::record::lexical::runtime::Runtime::create_owned(&path.join("native"), config).await?;
+    Ok(attach_lexical(index, vector, lexical).await)
+}
+pub(crate) async fn create_index_components(path: &Path, meta: IndexMetaObject, schema: &[SchemaField]) -> Result<(VectorIndex, VectorSegmentArc), RecordError> {
     let permit = match crate::resources::Scope::current() {
         Some(scope) if !scope.has_file_io_loan() => Some(scope.journal_io().await.map_err(|e|crate::record::RecordError::Storage(e.to_string()))?),
         _ => None,
@@ -333,12 +338,12 @@ pub(crate) async fn create_index(path:&Path,meta:IndexMetaObject,schema:&[Schema
     let admission=memory::Admission::new(schema.iter().filter(|f|f.index_vector).map(|f|f.field.as_str())
         .chain(schema.iter().filter(|f|f.facet).map(|f|f.field.as_str()))).map_err(crate::record::memory_error)?;
     let create = || create_component_files(path, meta, schema, admission);
-    let (mut index, vector) = match permit { Some(permit) => permit.run(create), None => create() }.map_err(crate::record::RecordError::Storage)?;
-    let lexical = crate::record::lexical::runtime::Runtime::create_owned(&path.join("native"), config)
-        .await?;
+    match permit { Some(permit) => permit.run(create), None => create() }.map_err(crate::record::RecordError::Storage)
+}
+pub(crate) async fn attach_lexical(mut index: VectorIndex, vector: VectorSegmentArc, lexical: Arc<crate::record::lexical::runtime::Runtime>) -> VectorIndexArc {
     let admission=vector.read().await.admission.clone();
     index.segments.push(RetrievalSegment { vector, lexical, admission, visibility: Default::default() });
-    Ok(Arc::new(RwLock::new(index)))
+    Arc::new(RwLock::new(index))
 }
 // Serial local file construction only: no acquired VectorIndex/VectorSegment locks, native
 // writer, spawned task, or remote I/O can be reached while this loan is held.
@@ -383,6 +388,74 @@ fn open_component_files(path:&Path)->Result<(VectorIndex, VectorSegmentArc),crat
 }
 
 impl VectorSegment {
+    /// Write a private component in the merged lexical row order. Input
+    /// statistics carry the original versions and indexed value fingerprints.
+    pub(crate) fn copy_frozen_rows(&mut self, sources: [&Self; 2], rows: &[(usize, usize)]) -> Result<(), RecordError> {
+        use crate::record::memory_error;
+        let storage = |message: &str| RecordError::Storage(message.into());
+        if rows.is_empty() || rows.len() >= ROARING_BLOCK_SIZE { return Err(RecordError::Busy); }
+        for source in sources {
+            if source.facets_size_sum != self.facets_size_sum || source.facets.len() != self.facets.len()
+                || source.facets.iter().zip(&self.facets).any(|(source, target)| source.name != target.name
+                    || source.offset != target.offset || source.field_type != target.field_type) {
+                return Err(storage("frozen merge facet layout mismatch"));
+            }
+        }
+        let mut ordinals = sources.map(|source| vec![u16::MAX; source.indexed_doc_count]);
+        let mut active = crate::active::ActiveStatistics::default();
+        let mut metadata = self.facets_file.as_ref();
+        let row_memory = rows.iter().try_fold(0u64, |bytes, &(slot, ordinal)| {
+            let input = sources[slot].active.as_ref().ok_or_else(|| storage("source statistics missing"))?;
+            let key = input.keys.get(ordinal).ok_or_else(|| storage("source row outside component"))?;
+            bytes.checked_add(256 + key.len() as u64 * 4).ok_or(RecordError::Busy)
+        })?;
+        let dictionary_memory = sources.iter().try_fold(0u64, |bytes, source| {
+            source.facets.iter().flat_map(|facet| facet.values.iter()).try_fold(bytes, |bytes, (key, values)| {
+                let size = values.iter().map(|v| 64 + v.len() as u64 * 4).sum::<u64>();
+                bytes.checked_add(256 + key.len() as u64 * 4 + size).ok_or(RecordError::Busy)
+            })
+        })?;
+        self.admission.grow(row_memory.checked_add(dictionary_memory).ok_or(RecordError::Busy)?, false).map_err(memory_error)?;
+        for (row, &(slot, ordinal)) in rows.iter().enumerate() {
+            let source = sources[slot];
+            let mapped = ordinals[slot].get_mut(ordinal).ok_or_else(|| storage("source row outside component"))?;
+            if *mapped != u16::MAX { return Err(storage("native merge duplicated a source row")); }
+            *mapped = row as u16;
+            let input = source.active.as_ref().ok_or_else(|| storage("source statistics missing"))?;
+            let (version, revision) = input.revisions[ordinal];
+            active.append_identity(input.keys[ordinal].clone(), version, revision, input.fingerprints[ordinal]);
+            active.publish(row);
+            for (facet, input) in self.facets.iter_mut().zip(&source.facets) {
+                let width = field_width(&facet.field_type);
+                let mut value = source.read_facet(ordinal, input)?;
+                if value[width - 1] == 1 && matches!(facet.field_type, FieldType::String | FieldType::StringSet) {
+                    let old_id = read_u32(&value, 0) as usize;
+                    let (key, terms) = input.values.get_index(old_id).ok_or_else(|| storage("source facet dictionary mismatch"))?;
+                    let (id, _) = if let Some(id) = facet.values.get_index_of(key) {
+                        (id, None)
+                    } else {
+                        facet.values.insert_full(key.clone(), terms.clone())
+                    };
+                    write_u32(u32::try_from(id).map_err(|_| RecordError::Busy)?, &mut value, 0);
+                }
+                metadata.write_all(&value[..width]).map_err(read_error)?;
+            }
+        }
+        if ordinals.iter().flatten().any(|n| *n == u16::MAX) { return Err(storage("native merge omitted a source row")); }
+        if self.facets_size_sum != 0 {
+            self.facets_file.set_len(metadata_length(rows.len(), self.facets_size_sum)? as u64).map_err(read_error)?;
+        }
+        self.copy_frozen_vectors(sources, &ordinals)?;
+        self.string_set_to_single_term_id();
+        self.active = Some(active);
+        self.indexed_doc_count = rows.len();
+        self.committed_doc_count = rows.len();
+        self.vector_levels = 1;
+        self.is_last_level_incomplete = true;
+        self.validate_vectors()?;
+        self.sync_descriptor().map_err(read_error)
+    }
+
     pub(crate) fn is_deleted(&self, id: usize) -> bool {
         self.delete_hashset.contains(&id) || self.active.as_ref().is_some_and(|active| !active.is_live(id))
     }
@@ -416,6 +489,9 @@ impl VectorSegment {
             self.is_last_level_incomplete=!self.committed_doc_count.is_multiple_of(ROARING_BLOCK_SIZE);
             self.uncommitted=false;
         }
+        self.sync_descriptor()
+    }
+    fn sync_descriptor(&self) -> std::io::Result<()> {
         if self.facets_size_sum>0 {self.facets_file.sync_all()?;}
         let mut schema= self.schema_map.values().cloned().collect::<Vec<_>>();
         schema.sort_by_key(|field|field.field_id);

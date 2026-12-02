@@ -50,8 +50,9 @@ pub(super) async fn create(
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "snapshot target exists").into(),
         ));
     }
-    checkpoint_codec::validate_size(
-        checkpoint_codec::length(&config, &state)?,
+    let expanded = checkpoint_codec::length(&config, &state)?;
+    checkpoint_codec::validate_referenced_size(
+        expanded, checkpoint_codec::storage_bound(&state, expanded)?,
         mutation::reserve_bytes(&state),
         config.max_journal_bytes,
     )
@@ -78,7 +79,7 @@ pub(super) async fn create(
         crate::resources::file_transaction(|| {
             journal.checkpoint(&payload).map_err(creation_error)?;
             drop(journal);
-            clean_recovery_caches(&prepared)?;
+            clean_recovery_caches(&prepared, None)?;
             segment::sync_tree(&prepared)
         }).await.map_err(|_|RecordError::Busy)??;
         #[cfg(test)]

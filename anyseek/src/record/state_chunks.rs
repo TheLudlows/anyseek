@@ -61,7 +61,7 @@ impl Delta {
     }
     fn write_from(root:&Path,config:&RecordConfig,pool:&mut PoolBuilder,parent:&anchor::Reference,identity:String,
         visit:impl FnOnce(&mut dyn FnMut(&[u8])->std::io::Result<()>)->std::io::Result<()>)->Result<Option<Self>,RecordError> {
-        let mut writer = Writer { root, config, pool, file: None, chunks: Vec::new(), entries: 0, expanded: 0,
+        let mut writer = Writer { root, config, pool, file: None, chunks: Vec::new(), entries: 0, expanded: 0, reuse_payloads: false,
             metadata:descriptor_admission(config)?, };
         let mut digest = PieceDigest::new();
         let mut first = true;
@@ -166,12 +166,7 @@ pub(super) struct Decoded {
 fn filename(root: &Path, slot: usize) -> PathBuf {
     root.join(format!("state-{slot:04x}"))
 }
-fn expanded_limit(limit: u64) -> Result<u64, RecordError> {
-    limit
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(65536))
-        .ok_or_else(|| storage("state expansion limit overflow"))
-}
+use checkpoint_codec::expanded_limit;
 
 fn invalid(message: &str) -> RecordError {
     storage(message)
@@ -185,6 +180,7 @@ struct Writer<'a> {
     chunks: Vec<u64>,
     entries: u64,
     expanded: u64,
+    reuse_payloads: bool,
     metadata: crate::storage::build_budget::MemoryLease,
 }
 fn descriptor_admission(config:&RecordConfig)->Result<crate::storage::build_budget::MemoryLease,RecordError> {
@@ -198,11 +194,7 @@ impl Writer<'_> {
         if expanded > FRAME {
             return Err(invalid("state metadata entry exceeds frame budget"));
         }
-        self.expanded = self
-            .expanded
-            .checked_add(expanded as u64)
-            .filter(|n| *n <= expanded_limit(self.config.max_journal_bytes).unwrap_or(0))
-            .ok_or_else(|| invalid("state metadata expansion budget exceeded"))?;
+        let total = self.expanded_total(expanded)?;
         // Admit before building a temporary JSON tree. The complete State is
         // never converted to Value. This lease lasts through the actual write.
         let _temporary = reserve_memory(
@@ -220,7 +212,15 @@ impl Writer<'_> {
             *body = snapshot_json::json!({"$payload": self.pool.intern(&bytes).map_err(storage)?});
             Ok(())
         })?;
-        let bytes = snapshot_json::to_vec(&wire).map_err(storage)?;
+        self.push_referenced(&wire, expanded, total)
+    }
+    fn expanded_total(&self, expanded: usize) -> Result<u64, RecordError> {
+        self.expanded.checked_add(expanded as u64)
+            .filter(|n| expanded <= FRAME && *n <= expanded_limit(self.config.max_journal_bytes))
+            .ok_or_else(|| invalid("state metadata expansion budget exceeded"))
+    }
+    fn push_referenced(&mut self, wire: &Value, expanded: usize, total: u64) -> Result<(), RecordError> {
+        let bytes = snapshot_json::to_vec(wire).map_err(storage)?;
         if bytes.len() > FRAME {
             return Err(invalid("referenced state entry exceeds frame budget"));
         }
@@ -254,15 +254,32 @@ impl Writer<'_> {
             .map_err(storage)?;
         file.write_all(&bytes).map_err(storage)?;
         *self.chunks.last_mut().unwrap() += framed;
+        self.expanded = total;
         self.entries += 1;
         Ok(())
     }
 }
 trait Pieces {
     fn push(&mut self, raw: &impl Serialize) -> Result<(), RecordError>;
+    fn push_operation(&mut self, operations: &state_values::Operations, position: usize) -> Result<(), RecordError> {
+        let operation = operations.load(position)?;
+        self.push(&BTreeMap::from([("operations", [operation])]))
+    }
 }
 impl Pieces for Writer<'_> {
     fn push(&mut self, raw: &impl Serialize) -> Result<(), RecordError> { Writer::push(self, raw) }
+    fn push_operation(&mut self, operations: &state_values::Operations, position: usize) -> Result<(), RecordError> {
+        if self.reuse_payloads && let Some(sealed) = operations.sealed(position) {
+            let expanded = sealed.expanded_frame_len()?;
+            let total = self.expanded_total(expanded)?;
+            let _temporary = reserve_memory((expanded as u64) * 32).map_err(storage)?;
+            if let Some(wire) = sealed.referenced_frame(self.pool)? {
+                return self.push_referenced(&wire, expanded, total);
+            }
+        }
+        let operation = operations.load(position)?;
+        self.push(&BTreeMap::from([("operations", [operation])]))
+    }
 }
 fn visit_state(state: &State, sink: &mut impl Pieces) -> Result<(), RecordError> {
         // An empty-body header retains all scalar identity and authorization state.
@@ -284,10 +301,7 @@ fn visit_state(state: &State, sink: &mut impl Pieces) -> Result<(), RecordError>
             for (id,owner) in &groups.owners { sink.push(&BTreeMap::from([("group_owners", BTreeMap::from([(id,owner)]))]))?; }
             for receipt in &groups.receipts { sink.push(&BTreeMap::from([("group_receipts", [receipt])]))?; }
         }
-        for position in 0..state.operations.len() {
-            let operation = state.operations.load(position)?;
-            sink.push(&BTreeMap::from([("operations", [operation])]))?;
-        }
+        for position in 0..state.operations.len() { sink.push_operation(&state.operations, position)?; }
         for event in &state.expirations {
             sink.push(&BTreeMap::from([("expirations", [event])]))?;
         }
@@ -316,6 +330,12 @@ impl Pieces for PieceDigest {
     }
 }
 impl Descriptor {
+    pub(super) fn is_disk_base(&self) -> bool { matches!(self.format, 10..=13) }
+    pub(super) fn uses_stored_limit(&self) -> bool { matches!(self.format, 12 | 13) }
+    pub(super) fn logical_limit(&self, authority: u64) -> u64 {
+        let limit = authority.min(self.config.max_journal_bytes);
+        if self.uses_stored_limit() { expanded_limit(limit) } else { limit }
+    }
     pub(super) fn config(&self) -> &RecordConfig {
         &self.config
     }
@@ -335,10 +355,11 @@ impl Descriptor {
     ) -> Result<Self, RecordError> {
         let state = encoded.state();
         validate_config(config)?;
-        if encoded.length() as u64 > config.max_journal_bytes {
+        let referenced = checkpoint_codec::validate_size(encoded.checkpoint_length(config)?, 0, config.max_journal_bytes).is_err();
+        if referenced && (state.checkpoint_base_bytes.is_none() || encoded.length() as u64 > expanded_limit(config.max_journal_bytes)) {
             return Err(invalid("complete state byte budget exceeded"));
         }
-        let records = state_rows::Descriptor::write(root, state, config, pool, project)?;
+        let records = state_rows::Descriptor::write(root, state, config, pool, project, referenced)?;
         let mut writer = Writer {
             root,
             config,
@@ -347,6 +368,7 @@ impl Descriptor {
             chunks: Vec::new(),
             entries: 0,
             expanded: 0,
+            reuse_payloads: referenced,
             metadata:descriptor_admission(config)?,
         };
         visit_state(state, &mut writer)?;
@@ -355,7 +377,7 @@ impl Descriptor {
             file.sync_all().map_err(storage)?;
         }
         Ok(Self {
-            format: if state.groups.is_some() {11} else {10},
+            format: 10 + u32::from(state.groups.is_some()) + 2 * u32::from(referenced),
             config: config.clone(),
             chunks: writer.chunks,
             entries: writer.entries,
@@ -370,10 +392,10 @@ impl Descriptor {
         mut accept:impl FnMut(Value,u64,u64)->Result<u64,RecordError>) -> Result<(),RecordError> {
         validate_config(&self.config)?;
         let limit = authority.min(self.config.max_journal_bytes);
-        if !matches!(self.format, 6..=11)
+        if !matches!(self.format, 6..=13)
             || self.chunks.is_empty()
             || self.chunks.len() > MAX_CHUNKS
-            || self.expanded > expanded_limit(limit)?
+            || self.expanded > expanded_limit(limit)
         {
             return Err(invalid("invalid chunked state descriptor"));
         }
@@ -409,7 +431,7 @@ impl Descriptor {
                 }
                 expanded_total = expanded_total
                     .checked_add(expanded)
-                    .filter(|n| *n <= self.expanded && *n <= expanded_limit(limit).unwrap_or(0))
+                    .filter(|n| *n <= self.expanded && *n <= expanded_limit(limit))
                     .ok_or_else(|| invalid("state expansion budget exceeded"))?;
                 // Admission precedes buffer allocation and deserialization, and
                 // decoded state keeps the reservation after this function returns.
@@ -490,20 +512,14 @@ impl Descriptor {
     // State, retaining only one decoded frame rather than a second full history.
     #[cfg(test)]
     pub(super) fn verify_expected(&self,root:&Path,pool:&PoolReader,authority:u64,state:&State)->Result<(),RecordError> {
-        if !matches!(self.format, 10 | 11) { return Err(invalid("unsupported complete state format")); }
+        if !self.is_disk_base() { return Err(invalid("unsupported complete state format")); }
         self.verify_encoded(root, pool, authority, &checkpoint_codec::StateEncoding::new(state)?)
     }
     pub(super) fn verify_encoded(&self, root: &Path, pool: &PoolReader, authority: u64,
         encoded: &checkpoint_codec::StateEncoding<'_>,
     ) -> Result<(), RecordError> {
+        self.verify_base_identity(authority, encoded)?;
         let state = encoded.state();
-        if (self.format == 11) != state.groups.is_some() { return Err(invalid("group state format mismatch")); }
-        if !matches!(self.format, 10 | 11) { return Err(invalid("unsupported complete state format")); }
-        // Recoverability is checked per bounded frame/value, with the complete
-        // residency charged to the shared pool by its actual owners.
-        if encoded.digest() != self.digest || encoded.length() as u64 > authority.min(self.config.max_journal_bytes) {
-            return Err(invalid("expected state closure mismatch"));
-        }
         validate_restored_state(&self.config,state)?;
         if state.operation_lookup.len()!=state.operations.len() || state.operations.iter().enumerate().any(|(i,op)|state.operation_lookup.get(&op.request.operation_id)!=Some(&i)) {
             return Err(invalid("expected state identity mismatch"));
@@ -514,6 +530,18 @@ impl Descriptor {
         if actual.finish()!=expected.finish() { return Err(invalid("state piece order or content mismatch")); }
         self.record_rows()?.open(root, &state.lineage, state.seq, &self.config, pool, None, None)?
             .verify_records(&state.records)
+    }
+    pub(super) fn verify_base_identity(&self, authority: u64, encoded: &checkpoint_codec::StateEncoding<'_>)
+        -> Result<(), RecordError>
+    {
+        if !self.is_disk_base() { return Err(invalid("unsupported complete state format")); }
+        if matches!(self.format, 11 | 13) != encoded.state().groups.is_some() {
+            return Err(invalid("group state format mismatch"));
+        }
+        if encoded.digest() != self.digest || encoded.length() as u64 > self.logical_limit(authority) {
+            return Err(invalid("expected state closure mismatch"));
+        }
+        Ok(())
     }
     pub(super) fn record_rows(&self) -> Result<&state_rows::Descriptor, RecordError> {
         self.records.as_ref().ok_or_else(|| invalid("missing authenticated disk records"))
@@ -541,7 +569,7 @@ impl Descriptor {
     ) -> Result<Decoded, RecordError> {
         let sealed = match self.format {
             6 | 8 if self.records.is_none() => false,
-            10 | 11 if self.records.is_some() => true,
+            10..=13 if self.records.is_some() => true,
             _ => return Err(invalid("invalid complete State record layout")),
         };
         let mut state=None;
@@ -566,7 +594,6 @@ impl Descriptor {
             let after=state.as_ref().map(State::value_bytes).transpose()?.unwrap_or(0);
             after.checked_sub(before).and_then(|n|(n as u64).checked_mul(32)).ok_or_else(||invalid("decoded value ownership overflow"))
         })?;
-        let limit=authority.min(self.config.max_journal_bytes);
         let mut state = state.ok_or_else(|| invalid("missing state header"))?;
         if let Some(rows) = &self.records {
             if deferred.is_some() {
@@ -581,12 +608,12 @@ impl Descriptor {
                 Ok(())
             })?; }
         }
-        if matches!(self.format, 8 | 11) != state.groups.is_some() { return Err(invalid("group state format mismatch")); }
+        if matches!(self.format, 8 | 11 | 13) != state.groups.is_some() { return Err(invalid("group state format mismatch")); }
         if !state.records.has_sealed_base() && checkpoint_codec::json_digest(&state)? != self.digest
         {
             return Err(invalid("state closure mismatch"));
         }
-        if state_proof::length(&state)? as u64 > limit {
+        if state_proof::length(&state)? as u64 > self.logical_limit(authority) {
             return Err(invalid("complete state byte budget exceeded"));
         }
         state.attach_residency(residency.bytes(), residency);
@@ -938,6 +965,7 @@ mod tests {
             chunks: Vec::new(),
             entries: 0,
             expanded: 0,
+            reuse_payloads: false,
             metadata:descriptor_admission(&config).unwrap(),
         };
         let data = "x".repeat(CHUNK / 2);

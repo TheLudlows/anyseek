@@ -115,6 +115,10 @@ Repeated updates to one ID use the same ordered successful-prefix view. Each suc
 
 Durability, partial failure, and cancellation retain existing semantics. Commit to WAL or remote authority before in-memory and derived publication. An unknown outcome is not a rejection. Failure keeps fencing, and independently owned work completes after acceptance. Ordinary writes no longer clone the full base or shadow. Full-state clones and checks in recovery and maintenance retain their boundaries.
 
+### Referenced local checkpoint sizing
+
+Before WAL publication, write admission checks the capacity required for a full checkpoint. Retries still compare the complete semantic request when records and receipts share bodies. See [State descriptors and checkpoint budgets](storage.en.md#state-descriptors-and-checkpoint-budgets) for format selection, compatible reads, and byte admission.
+
 ### Reserve derived workspaces before WAL
 
 Before persistence, ordinary writes also reserve vector/metadata input, retained values, and identity capacity through `RetrievalView::reserve_component`. Full text selects queryable delta or native publication by applicable size and reserves analysis, identity, manifest/snapshot, and writer workspace. Missing empty native bases are created before WAL. Recoverable pressure returns Busy. Configuration overflow, corruption, and real I/O failures retain their specific errors and cannot all become retryable.
@@ -129,14 +133,6 @@ Planning retains the successful Append's shared Record/Applied values and two sm
 
 A single mutation planner takes explicit Input for the target record, the complete existing decision for that Operation ID, and the candidate's seq/epoch/time plus record/operation/TTL counts. Late vectors, TTL inheritance, and document projection reuse existing helpers. Replay neither advances the prefix, adds an operation, nor reserves a current large document. Full-state recovery and test callers use the same helpers, without divergent mutation rules.
 
-Each successful Append updates global bytes as follows.
-
-```text
-values_next = values_before - prior_record_wire + next_record_wire + applied_wire
-lookup_next = lookup_before + operation_id_wire + epoch_index_allowance
-containers_next = snapshot_next - values_next + lookup_next
-```
-
-snapshot_next retains the original incremental encoding formula for comma changes in globally empty/nonempty state, escaped keys, and changes in sequence/epoch/time digit lengths. Reserve each successful prefix's high-water containers in canonical State before persistence, rather than just final state or small-map sizes. Each map key/node obtains its own lease before insertion. Shared values retain Prepared ownership. All checks and reservations that can fail precede prefix mutation. Lower copying changes available headroom and does not guarantee the former refusal points under memory pressure.
+Before persistence, reserve canonical State container high-water capacity for every successful prefix, including records, receipts, lookup indexes, and encoding overhead. Planning map keys and nodes obtain separate leases. Shared values retain Prepared ownership. Every check and reservation that can fail precedes local prefix mutation. See the [storage protocol](storage.en.md#state-descriptors-and-checkpoint-budgets) for persisted checkpoint budgets.
 
 Receipt GC checks are still against the fixed canonical prefix. New batch operations have seq above fixed history.floor and cannot be collected in this round. Use the greater of current UTC epoch and the successful candidate epoch watermark, preserving a candidate's higher observed epoch near midnight. Per receipt stream, the prefix minimum operation epoch at or below the floor determines whether collection is due. Only maintenance selects and prunes individual receipts. Lookups retain tree-index cost, and persistence and async indexing have their own costs. This does not establish O(batch) for the complete write or guaranteed tail-latency or RSS gains.

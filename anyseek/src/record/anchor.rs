@@ -95,6 +95,24 @@ type Frozen = segment::Package;
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {format:u32,seq:u64,state:anchor_image::Image,payloads:Closure}
+fn payload_extent(payloads: &Closure) -> Result<u64, RecordError> {
+    payloads.objects.values().try_fold(0u64, |sum, payload| {
+        sum.checked_add(payload.bytes).ok_or_else(|| storage("checkpoint payload extent overflow"))
+    })
+}
+fn checkpoint_extent(files: &Inventory, manifest: &Manifest) -> Result<usize, RecordError> {
+    let bytes = files.iter().filter(|file| file.path != "statistics").try_fold(payload_extent(&manifest.payloads)?, |sum, file| {
+        sum.checked_add(file.bytes).ok_or_else(|| storage("checkpoint State extent overflow"))
+    })?;
+    usize::try_from(bytes).map_err(storage)
+}
+fn validate_referenced_extent(files: &Inventory, manifest: &Manifest, limit: u64) -> Result<usize, RecordError> {
+    let bytes = checkpoint_extent(files, manifest)?;
+    if manifest.state.base.uses_stored_limit() && (!manifest.state.deltas.is_empty() || bytes as u64 > limit) {
+        return Err(storage("complete referenced checkpoint byte budget exceeded"));
+    }
+    Ok(bytes)
+}
 /// Raw bytes and decoded metadata have separate owners. Both reservations
 /// precede their allocations; the decoded owner survives every use of Image.
 fn read_manifest(path:&Path,limit:u64)->Result<(Manifest,crate::storage::build_budget::MemoryLease),RecordError> {
@@ -124,6 +142,128 @@ pub(super) struct NativeReuse {
 pub(super) struct NativeAdmission {
     _memory:crate::storage::build_budget::MemoryLease,
     _resources:crate::resources::Lease,
+}
+
+/// Local automatic package-pressure checkpoint. Retain only enough verified
+/// immutable packages to leave room for two further foreground rotations.
+pub(super) struct PressureReuse {
+    packages: Vec<PressurePackage>,
+    frozen_before:usize,
+    _admission: NativeAdmission,
+}
+struct PressurePackage {
+    package: Frozen,
+    active: crate::active::ActiveStatistics,
+    // Checked by the independent source proof before candidate construction.
+    in_source_proof: bool,
+}
+impl PressureReuse {
+    pub(super) fn eligible_state(inner:&Inner)->bool {
+        inner.supports_queryable_tail()
+            && index_manifest::pure_creates(&inner.state)
+            && inner.locations.len() == inner.state.records.len()
+    }
+
+    pub(super) async fn capture(inner:&Inner)->Result<Option<Self>,RecordError> {
+        let rows=inner.state.records.len();
+        if !Self::eligible_state(inner) || !matches!(inner.maintenance_requested,
+            Some(cache_merge::CHECKPOINT_CAUSE | maintenance::STATE_RESIDENCY_CAUSE))
+            || (inner.anchor.is_none() && inner.index.merge_packages.is_empty()) {
+            return Ok(None);
+        }
+        let Ok(root)=inner.journal.root().canonicalize() else {return Ok(None);};
+        let bytes=(inner.index.statistics_wire_length().await? as u64).checked_mul(64)
+            .and_then(|n|n.checked_add(1024*1024)).ok_or_else(||storage("pressure capture metadata overflow"))?;
+        let Ok(memory)=crate::storage::build_budget::reserve_memory(bytes) else {return Ok(None);};
+        let Ok(resources)=crate::resources::io_scope(crate::resources::Lane::Background).bytes(bytes) else {return Ok(None);};
+        let paths=inner.index.ordered_storage_paths().await;
+        let stats=inner.index.local_statistics().await?;
+        let frozen_before=paths.len().saturating_sub(1);
+        let source=inner.anchor.iter().flat_map(|anchor|anchor.segments.iter()).chain(&inner.index.pending_seals);
+        let mut eligible=paths.into_iter().zip(stats).skip(1).filter_map(|(path,active)|{
+            if path.parent()!=Some(root.as_path()) {return None;}
+            let id=path.file_name()?.to_str()?.strip_prefix("segment-")?;
+            // Detached derived topologies reorder or replace selected slots.
+            // Resolve provenance by immutable package ID, not ordinal.
+            let (package,in_source_proof)=source.clone().find(|p|p.id==id).map(|p|(p,true))
+                .or_else(||inner.index.merge_packages.iter().find(|p|p.id==id).map(|p|(p,false)))?;
+            let count=active.keys.len();
+            (count>0 && active.revisions.len()==count && active.fingerprints.len()==count
+                && (0..count).all(|id|active.is_live(id) && active.revisions[id].0==1))
+                .then(||PressurePackage{package:package.clone(),active,in_source_proof})
+        }).collect::<Vec<_>>();
+        eligible.sort_unstable_by(|a,b|b.active.keys.len().cmp(&a.active.keys.len())
+            .then(a.package.id.cmp(&b.package.id)));
+        let target=capacity::package_target(rows);
+        // A residency checkpoint selects State. The independent compactor
+        // can free future slots from the certified immutable segments, so
+        // there is no need to rebuild old rows just to leave two idle slots.
+        let frozen_limit = if inner.maintenance_requested == Some(maintenance::STATE_RESIDENCY_CAUSE) {
+            target
+        } else { target.saturating_sub(2) };
+        let address_budget=capacity::address_slots()?;
+        let mut covered=0usize;
+        let mut keep=0usize;
+        let Some(largest)=eligible.first().map(|p|p.active.keys.len()) else {return Ok(None);};
+        for (i,item) in eligible.iter().enumerate() {
+            covered=covered.checked_add(item.active.keys.len()).filter(|n|*n<=rows)
+                .ok_or_else(||storage("pressure reuse exceeds canonical record count"))?;
+            let remaining=rows-covered;
+            let frozen=i+1+remaining.div_ceil(capacity::PACKAGE_RECORDS);
+            // Bound the interleaved array at the allowed live width, which
+            // includes the writable component and both newly freed slots.
+            let max_rows=largest.max(remaining.min(capacity::PACKAGE_RECORDS));
+            if frozen<=frozen_limit
+                && max_rows.checked_mul(target+1).is_some_and(|n|n<=address_budget) {
+                keep=i+1;
+            }
+        }
+        if keep==0 {return Ok(None);}
+        eligible.truncate(keep);
+        Ok(Some(Self{packages:eligible,frozen_before,_admission:NativeAdmission{_memory:memory,_resources:resources}}))
+    }
+
+    async fn verified_keys(&self,root:&Path,config:&RecordConfig,state:&State)
+        ->Result<Option<std::collections::BTreeSet<String>>,RecordError> {
+        let io=crate::resources::io_scope(crate::resources::Lane::Background)
+            .journal_io().await.map_err(|_|RecordError::Busy)?;
+        let limit=closure_limit(config.max_journal_bytes)?;
+        io.run_blocking(||{
+            let mut keys=std::collections::BTreeSet::new();
+            for PressurePackage{package,active,in_source_proof} in &self.packages {
+                if !in_source_proof {
+                    // Only optional derived packages may fall back on a proof
+                    // failure. Source proof separately authenticates authority.
+                    match package.verify(root,limit) {
+                        Ok(_)=>{},
+                        Err(RecordError::Busy)=>return Err(RecordError::Busy),
+                        Err(error)=>{
+                            log::warn!("pressure checkpoint ignoring unverified merge package: {error}");
+                            return Ok(None);
+                        }
+                    }
+                }
+                for (id,key) in active.keys.iter().enumerate() {
+                    let Some(row)=state.records.find(key)? else {return Ok(None);};
+                    if !row.live() || !keys.insert(key.clone()) {return Ok(None);}
+                    let matches=match &row {
+                        // Sealed rows already carry the canonical index
+                        // fingerprint in the authenticated Record directory.
+                        state_values::CurrentRow::Sealed(_)=>row.matches_candidate(1,active.fingerprints[id]),
+                        state_values::CurrentRow::Recent(record)=>{
+                            if record.version!=1 {return Ok(None);}
+                            let _workspace=build_budget::admit_memory(record.wire_bytes() as u64*2+1024,
+                                crate::resources::Scope::current().as_ref())?;
+                            let indexed=temporal::indexed(record.document.as_ref().unwrap(),&record.temporal,record.ingested_at_ms);
+                            crate::active::fingerprint(&indexed).map_err(storage)?==active.fingerprints[id]
+                        }
+                    };
+                    if !matches {return Ok(None);}
+                }
+            }
+            Ok(Some(keys))
+        })
+    }
 }
 impl NativeReuse {
     pub(super) async fn admit(inner:&Inner)->Result<Option<NativeAdmission>,RecordError> {
@@ -158,11 +298,18 @@ pub(super) struct Loaded {
     pub config:RecordConfig,pub state:State,pub index:VectorIndexArc,
     pub ordinals:Vec<String>,pub locations:BTreeMap<String,usize>,pub payloads:Closure,
 }
-pub(super) struct VerifiedView { index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure, rebased: Option<State> }
+pub(super) struct VerifiedView {
+    index:VectorIndexArc, ordinals:Vec<String>, locations:BTreeMap<String,usize>, payloads:Closure,
+    rebased: Option<State>, capture_covers_root: bool,
+}
 impl VerifiedView {
-    pub(super) fn into_loaded(self, config: RecordConfig, state: State) -> Loaded {
-        Loaded { config, state: self.rebased.unwrap_or(state), index: self.index,
-            ordinals: self.ordinals, locations: self.locations, payloads: self.payloads }
+    pub(super) fn into_loaded(self, config: RecordConfig, capture: State) -> (Loaded, Option<State>) {
+        let (state, proof) = match self.rebased {
+            Some(state) => (state, self.capture_covers_root.then_some(capture)),
+            None => (capture, None),
+        };
+        (Loaded { config, state, index: self.index,
+            ordinals: self.ordinals, locations: self.locations, payloads: self.payloads }, proof)
     }
 }
 fn valid(id:&str)->bool{id.len()==32&&id.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))}
@@ -180,7 +327,7 @@ fn budget(config:&RecordConfig)->Result<Budget,RecordError>{
     Ok(Budget{bytes:config.max_journal_bytes,objects:64,payloads,body_bytes:config.max_record_bytes})
 }
 // This is an acceptance bound, not yet the final build-time allocator quota.
-fn closure_limit(authority:u64)->Result<u64,RecordError>{authority.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024)).ok_or_else(||storage("anchor closure budget overflow"))}
+pub(super) fn closure_limit(authority:u64)->Result<u64,RecordError>{authority.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024)).ok_or_else(||storage("anchor closure budget overflow"))}
 use segment::sync_tree;
 impl Frozen {
     async fn prepare(root:&Path,config:&RecordConfig,state:&State,batch:Option<&[state_memory::Shared<Record>]>)->Result<(Self,crate::active::ActiveStatistics),RecordError>{
@@ -209,7 +356,7 @@ impl Frozen {
         let reference=Self::seal(root,&prepared,id,closure_limit(config.max_journal_bytes)?)?;
         Ok((reference,active))
     }
-    async fn prepare_chunks(root:&Path,config:&RecordConfig,state:&State,selected:Option<&std::collections::BTreeSet<String>>,segments:&mut Vec<Self>,statistics:&mut Vec<crate::active::ActiveStatistics>)->Result<(),RecordError>{
+    async fn prepare_chunks(root:&Path,config:&RecordConfig,state:&State,selected:impl Fn(&str)->bool,segments:&mut Vec<Self>,statistics:&mut Vec<crate::active::ActiveStatistics>)->Result<(),RecordError>{
         // Decode from the ordered cursor while its page is resident. Each row
         // owns its memory admission, and only one package is retained at a time.
         let slots = capacity::PACKAGE_RECORDS * (std::mem::size_of::<state_memory::Shared<Record>>() + std::mem::size_of::<&Record>());
@@ -218,7 +365,7 @@ impl Frozen {
         loop {
             let mut rows = Vec::with_capacity(capacity::PACKAGE_RECORDS);
             crate::resources::file_transaction(|| state.records.scan(after.as_ref().map(|row| row.record_id.as_str()), |id, row| {
-                if row.live() && selected.is_none_or(|set| set.contains(id)) { rows.push(row.load(id)?); }
+                if row.live() && selected(id) { rows.push(row.load(id)?); }
                 Ok(rows.len() < capacity::PACKAGE_RECORDS)
             })).await.map_err(|_| RecordError::Busy)??;
             if rows.is_empty() { break; }
@@ -230,16 +377,22 @@ impl Frozen {
         }
         Ok(())
     }
-    async fn load(&self,root:&Path,config:&RecordConfig,mut active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
-        let path=self.verify(root,closure_limit(config.max_journal_bytes)?)?;
+    #[cfg(test)]
+    async fn load(&self,root:&Path,config:&RecordConfig,active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
+        Self::load_at(&self.path(root)?,&self.files,config,active).await
+    }
+    async fn load_at(path:&Path,inventory:&Inventory,config:&RecordConfig,mut active:crate::active::ActiveStatistics)->Result<VectorIndexArc,RecordError>{
+        if files(path,closure_limit(config.max_journal_bytes)?)?.as_slice()!=inventory.as_slice(){
+            return Err(storage("immutable package closure mismatch"));
+        }
         active.validate().map_err(storage)?;
         let schema:Vec<SchemaField>=serde_json::from_slice(&read_bounded(&path.join("schema.json"),config.max_journal_bytes)?).map_err(storage)?;
         if serde_json::to_vec(&schema).map_err(storage)?!=serde_json::to_vec(&retrieval_schema(config)).map_err(storage)?{return Err(storage("frozen segment schema mismatch"));}
-        let mapped=self.files.iter().try_fold(0u64,|n,f|n.checked_add(f.bytes)).ok_or_else(||storage("loaded segment estimate overflow"))?;
+        let mapped=inventory.iter().try_fold(0u64,|n,f|n.checked_add(f.bytes)).ok_or_else(||storage("loaded segment estimate overflow"))?;
         let estimate=mapped.checked_mul(2).ok_or_else(||storage("loaded segment estimate overflow"))?;
-        let mut reservation=build_budget::admit(config,std::iter::empty()).map_err(|e|storage(format!("stage=frozen_component_base package={} {e}",self.id)))?;
+        let mut reservation=build_budget::admit(config,std::iter::empty()).map_err(|e|storage(format!("stage=frozen_component_base package={:?} {e}",path.file_name())))?;
         reservation.grow(estimate).map_err(storage)?;
-        let index=crate::index::open_index(&path,config).await?;
+        let index=crate::index::open_index(path,config).await?;
         index.read().await.segments[0].vector.write().await.admission.install(reservation).map_err(storage)?;
         {
             let index=index.read().await;
@@ -256,6 +409,9 @@ impl Frozen {
 }
 impl Reference {
     pub(super) fn identity(&self)->&str {&self.id}
+    pub(super) fn rooted_value_bytes(&self) -> Result<usize, RecordError> {
+        self.captured.get().map_or(Ok(0), State::value_bytes)
+    }
     pub(super) fn retained_packages(&self)->&[segment::Package] {&self.segments}
     pub(super) fn remote_files(&self,payloads:&Closure)->Result<Vec<(String,u64,[u8;32])>,RecordError>{
         let mut result=Vec::new();
@@ -271,12 +427,12 @@ impl Reference {
         Ok(result)
     }
     pub(super) async fn prepare_rebuild(root: &Path, config: &RecordConfig,
-        encoded: &checkpoint_codec::StateEncoding<'_>, prior: Closure) -> Result<Self, RecordError> {
-        Self::prepare_encoded(root,config,encoded,prior,None,None,true,None,None,None,None).await
+        encoded: &checkpoint_codec::StateEncoding<'_>, prior: Closure, pressure:Option<&PressureReuse>) -> Result<Self, RecordError> {
+        Self::prepare_encoded(root,config,encoded,prior,None,None,true,None,None,None,None,pressure).await
     }
     pub(super) async fn prepare_captured(root:&Path,config:&RecordConfig,encoded: &checkpoint_codec::StateEncoding<'_>,prior:Closure,
         previous:Option<&Reference>,frames:&[Vec<u8>],native:Option<&NativeReuse>)->Result<Self,RecordError> {
-        Self::prepare_encoded(root,config,encoded,prior,previous,None,false,None,Some(frames),native,None).await
+        Self::prepare_encoded(root,config,encoded,prior,previous,None,false,None,Some(frames),native,None,None).await
     }
     pub(super) async fn prepare_event_time(root: &Path, config: &RecordConfig, encoded: &checkpoint_codec::StateEncoding<'_>,
         prior: Closure, limits: event_time::BuildLimits) -> Result<Self, RecordError> {
@@ -284,7 +440,7 @@ impl Reference {
             Some(state_rows::ProjectionBuild {
                 event_time: Some(limits),
                 entity: encoded.state().records.entity_base().is_some(),
-            })).await
+            }),None).await
     }
     pub(super) async fn prepare_entity(root: &Path, config: &RecordConfig, encoded: &checkpoint_codec::StateEncoding<'_>,
         prior: Closure) -> Result<Self, RecordError> {
@@ -292,9 +448,9 @@ impl Reference {
             None, Some(state_rows::ProjectionBuild {
                 event_time: encoded.state().records.event_time_base().map(|_| event_time::BuildLimits::DEFAULT),
                 entity: true,
-            })).await
+            }),None).await
     }
-    async fn prepare_encoded(root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,prior:Closure,previous:Option<&Reference>,view:Option<&view::RetrievalView>,compact:bool,journal:Option<&mut PartitionJournal>,captured:Option<&[Vec<u8>]>,native:Option<&NativeReuse>,projection:Option<state_rows::ProjectionBuild>)->Result<Self,RecordError>{
+    async fn prepare_encoded(root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,prior:Closure,previous:Option<&Reference>,view:Option<&view::RetrievalView>,compact:bool,journal:Option<&mut PartitionJournal>,captured:Option<&[Vec<u8>]>,native:Option<&NativeReuse>,projection:Option<state_rows::ProjectionBuild>,pressure:Option<&PressureReuse>)->Result<Self,RecordError>{
         let state=encoded.state();
         let _phase=maintenance::Phase::new("anchor_prepare",state.seq);
         let id=format!("{:032x}",rand::random::<u128>());
@@ -329,13 +485,16 @@ impl Reference {
         let mut image_lease=None;
         let mut base_reason=if compact {"forced_full_base"} else if pool_compaction {"payload_pool_bound"}
             else {"missing_predecessor_or_journal"};
-        if !compact && !pool_compaction {
+        if !compact && !pool_compaction && checkpoint_codec::validate_size(encoded.checkpoint_length(config)?, 0, config.max_journal_bytes).is_ok() {
             if let Some(previous)=previous.filter(|_|journal.is_some() || captured.is_some()) {
                 base_reason="missing_captured_proof";
                 if previous.captured.get().is_some() {
                     let (_,manifest,_,mut manifest_lease)=previous.authenticated_manifest(root,config.max_journal_bytes)?;
-                    base_reason="delta_count_bound";
-                    if manifest.state.deltas.len()<anchor_image::MAX_DELTAS {
+                    if manifest.state.base.uses_stored_limit() {
+                        // Referenced bases cannot carry deltas even when the new State fits
+                        // the ordinary budget. Use the full-base path below.
+                        base_reason="referenced_base";
+                    } else if manifest.state.deltas.len()<anchor_image::MAX_DELTAS {
                         base_reason="empty_journal_suffix";
                         let delta=if let Some(frames)=captured {
                             state_chunks::Delta::write_captured(&prepared,config,&mut pool,frames,previous,previous.id.clone())?
@@ -357,6 +516,8 @@ impl Reference {
                             base_reason="incremental";
                             image_lease=Some(manifest_lease);
                         }
+                    } else {
+                        base_reason="delta_count_bound";
                     }
                 }
             }
@@ -403,13 +564,23 @@ impl Reference {
             return Err(storage("complete anchor manifest byte budget exceeded"));
         }
         write_json(&prepared.join("manifest"),&manifest)?;
+        if manifest.state.deltas.is_empty() {
+            let files = files(&prepared, closure_limit(config.max_journal_bytes)?)?;
+            let physical = validate_referenced_extent(&files, &manifest, config.max_journal_bytes)?;
+            if manifest.state.base.uses_stored_limit() {
+                checkpoint_codec::validate_size(physical, mutation::reserve_bytes(state), config.max_journal_bytes).map_err(storage)?;
+            }
+            let payloads = payload_extent(&manifest.payloads)?;
+            log::info!("record_maintenance event=checkpoint_extent seq={} expanded_bytes={} payload_bytes={payloads} state_metadata_bytes={} stored_bytes={physical} limit={} referenced={}",
+                state.seq, encoded.length(), physical as u64 - payloads, config.max_journal_bytes, manifest.state.base.uses_stored_limit());
+        }
         drop(manifest);
         drop(image_lease);
         Ok::<_,RecordError>(Ok((state_blocks,previous_capture,metadata_lease)))
         })?;
         let (state_blocks,previous_capture,mut metadata_lease)=match image {
             Ok(metadata)=>metadata,
-            Err(payloads)=>return Box::pin(Self::prepare_encoded(root,config,encoded,payloads,previous,view,compact,None,None,native,projection)).await,
+            Err(payloads)=>return Box::pin(Self::prepare_encoded(root,config,encoded,payloads,previous,view,compact,None,None,native,projection,pressure)).await,
         };
         let mut segments=Vec::new();let mut statistics=Vec::new();
         let pending_count=native.map_or_else(||view.map_or(0,|v|v.pending_seals.len()),|capture|capture.pending.len());
@@ -430,10 +601,24 @@ impl Reference {
             }
             let keys=tail.keys.iter().enumerate().filter(|(id,_)|tail.is_live(*id)).map(|(_,key)|key.clone()).collect::<std::collections::BTreeSet<_>>();
             if !keys.is_empty() {
-                Frozen::prepare_chunks(root,config,state,Some(&keys),&mut segments,&mut statistics).await?;
+                Frozen::prepare_chunks(root,config,state,|id|keys.contains(id),&mut segments,&mut statistics).await?;
             }
         } else {
-            Frozen::prepare_chunks(root,config,state,None,&mut segments,&mut statistics).await?;
+            let reused=if let Some(pressure)=pressure {
+                if let Some(covered)=pressure.verified_keys(root,config,state).await? {
+                    for PressurePackage{package,active,..} in &pressure.packages {
+                        segments.push(package.clone());
+                        statistics.push(active.clone());
+                    }
+                    covered
+                } else {Default::default()}
+            } else {Default::default()};
+            Frozen::prepare_chunks(root,config,state,|id|!reused.contains(id),&mut segments,&mut statistics).await?;
+            if let Some(pressure)=pressure.filter(|_|!reused.is_empty()) {
+                log::info!("record_maintenance event=pressure_index_reuse seq={} reused_rows={} rebuilt_rows={} frozen_before={} frozen_after={} writer_slots_free={}",
+                    state.seq,reused.len(),state.records.len()-reused.len(),pressure.frozen_before,segments.len(),
+                    package_target.saturating_sub(segments.len()));
+            }
         }
         // Keep one empty physical segment so the query engine retains schema.
         if segments.is_empty(){let (segment,active)=Frozen::prepare(root,config,state,None).await?;segments.push(segment);statistics.push(active);}
@@ -455,11 +640,13 @@ impl Reference {
     /// Call only after this selected closure and the journal have authenticated,
     /// under the exclusive journal owner. Reclaim crash-left derived packages
     /// before creating another recovery tail, without touching selected/pinned data.
-    pub(super) fn reclaim_unselected_segments(&self,root:&Path)->Result<(),RecordError>{
+    pub(super) fn reclaim_unselected_segments(root:&Path,selected:Option<&Self>,
+        manifest:Option<&index_manifest::Manifest>)->Result<(),RecordError>{
         for entry in std::fs::read_dir(root).map_err(storage)? {
             let entry=entry.map_err(storage)?;let name=entry.file_name();let Some(name)=name.to_str() else{continue;};
             let Some(id)=name.strip_prefix("segment-") else{continue;};
-            if !valid(id) || self.segments.iter().any(|s|s.id==id){continue;}
+            if !valid(id) || selected.is_some_and(|a| a.segments.iter().any(|s|s.id==id))
+                || manifest.is_some_and(|view| view.protects(name)){continue;}
             package_pins::retire_if_unpinned(&entry.path(),||{
                 if !entry.file_type().map_err(storage)?.is_dir(){return Err(storage("derived segment is not a directory"));}
                 std::fs::remove_dir_all(entry.path()).map_err(storage)
@@ -477,13 +664,22 @@ impl Reference {
         // captured is set only after full load/manifest validation and cannot
         // mutate. Reauthenticated inventory binds the exact originally validated
         // manifest/base/deltas, not a sequence-keyed mutable cache.
-        let (_path,manifest,_pool,_metadata)=self.authenticated_manifest(root,config.max_journal_bytes)?;
-        if manifest.seq!=captured.seq || checkpoint_codec::json_digest(manifest.state.config())?!=checkpoint_codec::json_digest(config)? {
-            return Err(storage("selected recovery proof identity mismatch"));
+        {
+            let _phase = maintenance::Phase::new("source_manifest_authentication", live.seq);
+            let (_path, manifest, _pool, _metadata) = self.authenticated_manifest(root, config.max_journal_bytes)?;
+            if manifest.seq != captured.seq || checkpoint_codec::json_digest(manifest.state.config())? != checkpoint_codec::json_digest(config)? {
+                return Err(storage("selected recovery proof identity mismatch"));
+            }
         }
         for package in self.segments.iter().chain(pending) {package.verify(root,closure_limit(config.max_journal_bytes)?)?;}
-        if state_proof::length(live)? as u64>config.max_journal_bytes {return Err(storage("live State proof exceeds authority budget"));}
-        let mut replayed=captured.try_clone()?;
+        let live_bytes = checkpoint_codec::length(config, live)?;
+        checkpoint_codec::validate_referenced_size(live_bytes, checkpoint_codec::storage_bound(live, live_bytes)?, 0, config.max_journal_bytes)
+            .map_err(|_| storage("live State proof exceeds authority budget"))?;
+        let share_creates = index_manifest::pure_creates(live) && index_manifest::pure_creates(captured);
+        let mut replayed = {
+            let _phase = maintenance::Phase::new("source_replay_clone", live.seq);
+            captured.try_clone()?
+        };
         let expected=checkpoint_codec::json_digest(self)?;
         let mut first=true;
         #[derive(Debug)]
@@ -504,6 +700,7 @@ impl Reference {
                 let entry=proof_decode::mutation(bytes)?;
                 let state_bytes = replayed.admit_replay_frame(checkpoint_codec::json_length(&entry)?)?;
                 match entry {
+                    Entry::Applied(op) if share_creates => maintenance::apply_proven_create(&mut replayed, live, &op),
                     Entry::Applied(op)=>apply(&mut replayed,&op),
                     Entry::GroupApplied(d)=>group_plan::apply(&mut replayed,d,state_bytes),
                     Entry::Expired(event)=>temporal::apply(&mut replayed,&event),
@@ -561,6 +758,7 @@ impl Reference {
         manifest.state.entity = adjacency;
         validate_config(manifest.state.config())?;
         let mut limits=budget(manifest.state.config())?;limits.bytes=limits.bytes.min(authority_budget);
+        validate_referenced_extent(&self.files, &manifest, limits.bytes)?;
         // PoolReader retains a separate copy of the closure while Manifest is
         // still used. Admit that copy before clone, not under the State lease.
         manifest_lease.grow(metadata_charge(checkpoint_codec::json_length(&manifest.payloads)?)?).map_err(memory_error)?;
@@ -643,7 +841,7 @@ impl Reference {
         let config=manifest.state.config().clone();
         let state=if local {
             let pool = Arc::new(state_values::OperationPool::new(pool)?);
-            manifest.state.read_local(&pool,authority_budget,|id|directory(root,id))?
+            self.read_rooted_state(root, &manifest, &pool, authority_budget)?
         } else {
             manifest.state.read(&pool,authority_budget,|id|directory(root,id))?
         };
@@ -652,6 +850,15 @@ impl Reference {
         if self.captured.get().is_none() { let _=self.captured.set(state.try_clone()?); }
         Ok(Loaded{config,state,index:view.index,ordinals:view.ordinals,locations:view.locations,payloads:view.payloads})
     }
+    fn read_rooted_state(&self, root: &Path, manifest: &Manifest, pool: &Arc<state_values::OperationPool>, authority: u64) -> Result<State, RecordError> {
+        let mut state = manifest.state.read_local(pool, authority, |id| directory(root,id))?;
+        let limit = authority.min(manifest.state.config().max_journal_bytes);
+        if manifest.state.base.is_disk_base() && manifest.state.deltas.is_empty() {
+            let bytes = validate_referenced_extent(&self.files, manifest, limit)?;
+            if bytes as u64 <= limit { state.checkpoint_base_bytes = Some(bytes); }
+        }
+        Ok(state)
+    }
     // Authenticate the sealed package against the owned captured cut. Its State
     // stays alive throughout verification and becomes the candidate; do not
     // deserialize a second complete history from the same package.
@@ -659,7 +866,7 @@ impl Reference {
     async fn load_captured(&self, root: &Path, config: RecordConfig, state: State, local: bool) -> Result<Loaded, RecordError> {
         let encoded = checkpoint_codec::StateEncoding::capture(&state).await?;
         let view = self.load_verified_encoded(root, &config, &encoded, local).await?;
-        Ok(view.into_loaded(config, state))
+        Ok(view.into_loaded(config, state).0)
     }
     pub(super) async fn load_verified_encoded(&self,root:&Path,config:&RecordConfig,encoded:&checkpoint_codec::StateEncoding<'_>,local:bool)->Result<VerifiedView,RecordError>{
         let view=self.load_verified_view(root,config,encoded,local).await?;
@@ -676,12 +883,15 @@ impl Reference {
         #[cfg(test)]
         pause_file_io_for_test(root,"load").await?;
         let manifest_io=crate::resources::io_scope(crate::resources::Lane::Background).journal_io().await.map_err(|_|RecordError::Busy)?;
-        let (path,payloads,rebased)=manifest_io.run_blocking(|| {
+        let (path,payloads,rebased,capture_covers_root)=manifest_io.run_blocking(|| {
         let (path,manifest,pool,_manifest_lease)=self.authenticated_manifest(root,config.max_journal_bytes)?;
         if manifest.seq!=state.seq || serde_json::to_vec(manifest.state.config()).map_err(storage)?!=serde_json::to_vec(config).map_err(storage)? {
             return Err(storage("expected anchor identity mismatch"));
         }
-        if manifest.state.deltas.is_empty() {
+        let rooted_proof = local && manifest.state.deltas.is_empty() && manifest.state.base.uses_stored_limit();
+        if rooted_proof {
+            manifest.state.base.verify_base_identity(config.max_journal_bytes, encoded)?;
+        } else if manifest.state.deltas.is_empty() {
             manifest.state.base.verify_encoded(&path,&pool,config.max_journal_bytes,encoded)?;
         } else if let Some(captured)=self.captured.get() {
             state_proof::verify(config,state,captured)?;
@@ -696,18 +906,27 @@ impl Reference {
         manifest.state.validate_encoded(encoded,config.max_journal_bytes)?;
         let rebased = if local {
             let pool = Arc::new(state_values::OperationPool::new(pool)?);
-            let rooted = manifest.state.read_local(&pool, config.max_journal_bytes, |id| directory(root, id))?;
+            let rooted = self.read_rooted_state(root, &manifest, &pool, config.max_journal_bytes)?;
             if rooted.seq != state.seq || rooted.lineage != state.lineage
                 || state_proof::length(&rooted)? != encoded.length() {
                 return Err(storage("prepared local root differs from certified cut"));
             }
             Some(rooted)
         } else { None };
-        Ok::<_,RecordError>((path,manifest.payloads,rebased))
+        Ok::<_,RecordError>((path,manifest.payloads,rebased,rooted_proof))
         })?;
+        if let Some(rooted) = rebased.as_ref().filter(|_| capture_covers_root) {
+            let _phase = maintenance::Phase::new("candidate_root_comparison", state.seq);
+            let io = crate::resources::io_scope(crate::resources::Lane::Background)
+                .journal_io().await.map_err(|_| RecordError::Busy)?;
+            // Compare the actual readers that will be installed, including
+            // each authenticated body, after releasing the staging metadata.
+            io.run_blocking(|| state_proof::verify(config, state, rooted))?;
+        }
         // Native reader admission below has its own I/O permit.
         let mut view=self.load_components(root,&path,config.max_journal_bytes,config,rebased.as_ref().unwrap_or(state),payloads).await?;
         view.rebased = rebased;
+        view.capture_covers_root = capture_covers_root;
         Ok(view)
     }
     async fn load_components(&self,root:&Path,path:&Path,authority_budget:u64,config:&RecordConfig,state:&State,payloads:Closure)->Result<VerifiedView,RecordError>{
@@ -722,9 +941,17 @@ impl Reference {
     async fn load_parts(root:&Path,config:&RecordConfig,state:&State,payloads:Closure,
         segments:&[segment::Package],statistics:Vec<crate::active::ActiveStatistics>)->Result<VerifiedView,RecordError>{
         if statistics.len()!=segments.len(){return Err(storage("segment statistics closure mismatch"));}
-        let n=segments.len();let mut locations=BTreeMap::new();let mut ordinals=Vec::new();let mut indexes=Vec::new();
+        let parts=segments.iter().map(|segment|Ok((segment.path(root)?,&segment.files))).collect::<Result<Vec<_>,RecordError>>()?;
+        let (index,ordinals,locations)=Self::load_index_parts(config,state,parts,statistics).await?;
+        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None,capture_covers_root:false})
+    }
+    pub(super) async fn load_index_parts(config:&RecordConfig,state:&State,
+        parts:Vec<(PathBuf,&Inventory)>,statistics:Vec<crate::active::ActiveStatistics>)
+        ->Result<(VectorIndexArc,Vec<String>,BTreeMap<String,usize>),RecordError>{
+        if parts.is_empty() || statistics.len()!=parts.len(){return Err(storage("segment statistics closure mismatch"));}
+        let n=parts.len();let mut locations=BTreeMap::new();let mut ordinals=Vec::new();let mut indexes=Vec::new();
         let address_budget=capacity::address_slots()?;
-        for (slot,(segment,active)) in segments.iter().zip(statistics).enumerate(){
+        for (slot,((path,inventory),active)) in parts.into_iter().zip(statistics).enumerate(){
             for (id,key) in active.keys.iter().enumerate(){
                 let address=id.checked_mul(n).and_then(|v|v.checked_add(slot)).filter(|v|*v<address_budget).ok_or_else(||storage("segment address budget exceeded"))?;
                 if ordinals.len()<=address{ordinals.try_reserve(address+1-ordinals.len()).map_err(storage)?;ordinals.resize(address+1,String::new());}
@@ -733,7 +960,7 @@ impl Reference {
                     return Err(storage("duplicate live segment identity"));
                 }
             }
-            indexes.push(segment.load(root,&config,active).await?);
+            indexes.push(Frozen::load_at(&path,inventory,config,active).await?);
         }
         crate::resources::file_transaction(|| {
             let mut indexed = locations.keys();
@@ -749,7 +976,7 @@ impl Reference {
         let index=indexes[0].clone();
         let mut shards=Vec::new();for component in &indexes{shards.push(component.read().await.segments[0].clone());}
         {let mut root=index.write().await;root.segments=shards;}
-        Ok(VerifiedView{index,ordinals,locations,payloads,rebased:None})
+        Ok((index,ordinals,locations))
     }
 }
 
@@ -760,7 +987,7 @@ pub(super) async fn snapshot_payload(root:&Path,config:&RecordConfig,state:&Stat
     ->Result<(Vec<u8>,crate::storage::build_budget::MemoryLease,crate::storage::build_budget::DiskScope),RecordError>{
     let disk=crate::storage::build_budget::DiskScope::begin(root,closure_limit(config.max_journal_bytes)?).map_err(storage)?;
     let encoded=checkpoint_codec::StateEncoding::capture(state).await?;
-    let reference=Reference::prepare_encoded(root,config,&encoded,Closure::default(),None,None,true,None,None,None,None).await?;
+    let reference=Reference::prepare_encoded(root,config,&encoded,Closure::default(),None,None,true,None,None,None,None,None).await?;
     // An independent snapshot never becomes a live delta-proof predecessor.
     // Authenticate the same bytes without retaining another State's containers.
     let verified=reference.load_verified_view(root,config,&encoded,false).await?;
@@ -821,11 +1048,12 @@ impl Inner {
     /// Local derived index sealing does not advance or replace journal authority.
     /// Recovery reconstructs pending packages from the complete committed suffix.
     pub(super) async fn maintain_index_tail(&mut self)->Result<(),RecordError> {
+        let _phase=maintenance::Phase::new("local_tail_seal_locked",self.state.seq);
         self.index.drain_batch_prefix(self.state.seq).await?;
         // The successor's disk ledger rescans this root. Finish this tail's
         // background file writes before the serialized scan and later seal.
         self.index.join_materializers().await?;
-        if self.background.is_some(){return Err(RecordError::Busy);}
+        if self.background.is_some() || self.index_manifest_active {return Err(RecordError::Busy);}
         // The certificate continues selecting its own immutable packages. The
         // live derived view has an independent finite component allowance plus
         // one successor, so foreground writes can proceed during a merge.
@@ -842,10 +1070,14 @@ impl Inner {
         let fenced = self.output.write().map_err(|_| RecordError::RecoveryRequired)?.begin_rotation();
         self.healthy=false;
         self.index.seal_cache_into_successor(successor,&mut self.ordinals,&mut self.locations,budget,self.state.seq).await?;
+        self.request_index_manifest();
         self.healthy=true;
         self.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=fenced;
-        if self.index.component_count().await>=limit && self.maintenance_requested.is_none() {
+        let components = self.index.component_count().await;
+        if components >= limit && self.maintenance_requested.is_none_or(|cause| cause == cache_merge::EARLY_CAUSE) {
             self.maintenance_requested=Some(cache_merge::CAUSE);
+        } else {
+            self.request_early_index_compaction(components, limit);
         }
         Ok(())
     }
@@ -912,7 +1144,7 @@ impl Inner {
         let encoded={let _phase=maintenance::Phase::new("state_measure_and_digest",next.seq);checkpoint_codec::StateEncoding::capture(next).await?};
         let snapshot_bytes=encoded.checkpoint_length(&self.config)?;
         let prior=if reuse{self.payloads.clone()}else{Closure::default()};
-        let mut reference=Reference::prepare_encoded(&root,&self.config,&encoded,prior,self.anchor.as_ref(),Some(&self.index),!reuse,if candidate.is_none() && reuse {Some(&mut self.journal)}else{None},None,None,None).await?;
+        let mut reference=Reference::prepare_encoded(&root,&self.config,&encoded,prior,self.anchor.as_ref(),Some(&self.index),!reuse,if candidate.is_none() && reuse {Some(&mut self.journal)}else{None},None,None,None,None).await?;
         #[cfg(test)]
         if root.join(".test-anchor-reject-prepared").exists() {
             return Err(storage("injected candidate rejection before certificate"));
@@ -1013,10 +1245,14 @@ impl Inner {
         let caches=self.index.storage_paths().await;
         for entry in std::fs::read_dir(root).map_err(storage)?{
             let entry=entry.map_err(storage)?;let name=entry.file_name();let Some(name)=name.to_str() else{continue;};
+            let index_head=self.index.index_manifest.as_ref();
+            index_manifest::Manifest::reclaim(root,name,index_head)?;
+            if index_head.is_some_and(|head| head.protects(name)) {continue;}
             let remove=if let Some(id)=name.strip_prefix("anchor-") {
                 valid(id)&&self.anchor.as_ref().is_none_or(|reference|reference.id!=id&&!reference.state_blocks.iter().any(|b|b.id==id))
             }else if let Some(id)=name.strip_prefix("segment-") {
-                valid(id)&&self.anchor.as_ref().is_none_or(|a|!a.segments.iter().any(|s|s.id==id))
+                valid(id)&&!caches.iter().any(|path|path.file_name()==Some(std::ffi::OsStr::new(name)))
+                    &&self.anchor.as_ref().is_none_or(|a|!a.segments.iter().any(|s|s.id==id))
             }else if let Some(id)=name.strip_prefix(".segment-prepare-") {valid(id)
             }else if let Some(id)=name.strip_prefix("payload-") {
                 valid(id)&&!self.payloads.objects.contains_key(id)
@@ -1441,13 +1677,23 @@ mod tests {
             request.document.as_mut().unwrap().insert("bucket".into(),serde_json::json!(bucket));
             request
         };
+        // Direct partition calls need an admission context to drain detached
+        // index manifest publication before joining the resident workers.
+        let drain = |lifecycle: Arc<crate::resources::Lifecycle>| async move {
+            lifecycle.stop();
+            tokio::time::timeout(std::time::Duration::from_secs(5), lifecycle.drained())
+                .await.expect("admitted fixture work did not drain");
+        };
+        let lifecycle = Arc::new(crate::resources::Lifecycle::default());
         p.write(row("seed","seed",1)).await.unwrap();p.compact_journal().await.unwrap();
         let selected=p.inner.lock().await.anchor.as_ref().unwrap().id.clone();
         let mut receipts=Vec::new();
-        for n in 0..129 {
-            let req=row(&format!("op-{n}"),&format!("r-{n}"),i32::from(matches!(n,126|127)));
-            let receipt=p.write(req.clone()).await.unwrap();receipts.push((req,receipt));
-        }
+        lifecycle.enter().unwrap().run(async {
+            for n in 0..129 {
+                let req=row(&format!("op-{n}"),&format!("r-{n}"),i32::from(matches!(n,126|127)));
+                let receipt=p.write(req.clone()).await.unwrap();receipts.push((req,receipt));
+            }
+        }).await;
         {let inner=p.inner.lock().await;assert_eq!(inner.anchor.as_ref().unwrap().id,selected,"native rotation must not replace the State checkpoint");assert!(inner.index.detached_cache);assert_eq!(inner.index.component_count().await,3);}
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],200).await.unwrap().count_total,130);
         let exact_page=|vector:bool| RecordQuery {
@@ -1468,7 +1714,15 @@ mod tests {
         let last_id=receipts.last().unwrap().0.record_id.clone();
         let expected_point=p.get(&last_id).await.unwrap().unwrap().document.clone();
         let generation=p.inner.lock().await.journal.generation();
+        drain(lifecycle).await;
         p.finish_service_shutdown().await.unwrap();drop(p);
+        // Exercise rebuilding the complete committed suffix from the original
+        // checkpoint, even if the advisory index prefix published in time.
+        let entries = std::fs::read_dir(&path).unwrap()
+            .map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+        for name in entries {
+            index_manifest::Manifest::reclaim(&path, name.to_str().unwrap(), None).unwrap();
+        }
         let wal=path.join(format!("generation-{generation:016x}")).join("wal");
         let committed_end=std::fs::metadata(&wal).unwrap().len();
         {
@@ -1515,10 +1769,14 @@ mod tests {
         }
         for (req,receipt) in receipts {assert_eq!(p.write(req).await.unwrap(),receipt);}
         // The recovered immutable suffix still leaves a full writer rotation.
-        for n in 0..129 {
-            let req=write(&format!("next-{n}"),&format!("next-{n}"),"alpha",ExpectedVersion::Absent);
-            assert_eq!(p.write(req).await.unwrap().seq,131+n);
-        }
+        let lifecycle = Arc::new(crate::resources::Lifecycle::default());
+        lifecycle.enter().unwrap().run(async {
+            for n in 0..129 {
+                let req=write(&format!("next-{n}"),&format!("next-{n}"),"alpha",ExpectedVersion::Absent);
+                assert_eq!(p.write(req).await.unwrap().seq,131+n);
+            }
+        }).await;
+        drain(lifecycle).await;
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
         assert_eq!(p.statistics().await.unwrap().active_records,259);

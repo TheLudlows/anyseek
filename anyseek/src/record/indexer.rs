@@ -37,6 +37,7 @@ struct Plan {
     resources: crate::resources::Lease,
     source:Option<maintenance::SourceCapture>,
     native:Option<anchor::NativeReuse>,
+    pressure:Option<anchor::PressureReuse>,
     intent:maintenance::Intent,
     remote:Option<remote_checkpoint::RemoteBuild>,
     archive: Option<(local_archive::Policy, u64)>,
@@ -146,7 +147,7 @@ impl RecordPartition {
                 drop(waiting);
                 let _capture_phase=maintenance::Phase::new("background_capture_locked",inner.state.seq);
                 if !inner.healthy { return Err(RecordError::RecoveryRequired); }
-                if inner.background.is_some() { return Err(RecordError::Busy); }
+                if inner.background.is_some() || inner.index_manifest_active { return Err(RecordError::Busy); }
                 if matches!(mode, JobMode::EventTime(_)) && (inner.remote.is_some() || inner.archive.is_some()) {
                     return Err(RecordError::Rejected("event-time checkpoint requires local-only storage without archive".into()));
                 }
@@ -176,16 +177,15 @@ impl RecordPartition {
 
                 if mode==JobMode::VectorIndex {inner.observe_time()?;}
                 inner.reclaim_anchor_objects().await?;
-                let estimate = (inner.snapshot_bytes as u64).checked_mul(4)
-                    .ok_or_else(||storage("index snapshot estimate overflow"))?;
-                let tail_bytes=inner.config.max_journal_bytes.min(crate::storage::build_budget::EXPLICIT_BUFFERS);
+                let containers = inner.state.clone_container_charge(0)?;
+                let tail_bytes = inner.config.max_journal_bytes.min(crate::storage::build_budget::EXPLICIT_BUFFERS);
                 let resources = crate::resources::io_scope(crate::resources::Lane::Background)
-                    .bytes(estimate.checked_add(tail_bytes).ok_or(RecordError::Busy)?)
-                    .map_err(|_|RecordError::Busy)?;
-                // State::try_clone owns the complete snapshot's 32x residency.
-                // The former generic 4x snapshot reservation covered that same
-                // allocation before State had ownership; no whole JSON buffer is
-                // built here. Keep the distinct raw-tail lease and Scope quota.
+                    .bytes(containers.checked_add(tail_bytes).ok_or_else(|| RecordError::Busy)?)
+                    .map_err(|_| RecordError::Busy)?;
+                // The clone shares immutable body/receipt owners. Charge the
+                // same new containers as its process lease, plus the raw WAL
+                // suffix. Streaming State I/O has its own actual leases.
+                log::info!("record_maintenance event=checkpoint_work_admission seq={} container_bytes={containers} wal_suffix_limit={tail_bytes}", inner.state.seq);
                 let memory = crate::storage::build_budget::reserve_memory(tail_bytes).map_err(storage)?;
                 let root = inner.journal.root().to_path_buf();
                 let limit = inner.config.max_journal_bytes.checked_mul(64).and_then(|n|n.checked_add(32*1024*1024))
@@ -203,6 +203,7 @@ impl RecordPartition {
                         Some(anchor::NativeReuse::capture(&inner,admission).await?)
                     }else{None}
                 }else{None};
+                let pressure=if automatic {anchor::PressureReuse::capture(&inner).await?}else{None};
                 let archive = inner.archive.clone().map(|policy| (policy, inner.journal.generation()));
                 let source=if matches!(mode, JobMode::Automatic | JobMode::Compact) || archive.is_some() {Some(maintenance::SourceCapture::capture(&inner)?)}else{None};
                 // Complete fallible local capture before acquiring the remote pin.
@@ -224,13 +225,13 @@ impl RecordPartition {
                     inner.output.write().map_err(|_|RecordError::RecoveryRequired)?.fenced=true;
                     return Err(RecordError::RecoveryRequired);
                 }
-                let result = Plan {source,native,intent,root,config:inner.config.clone(),snapshot,prior:inner.payloads.clone(),
+                let result = Plan {source,native,pressure,intent,root,config:inner.config.clone(),snapshot,prior:inner.payloads.clone(),
                     base,disk,memory,resources,
                     remote,archive};
                 inner.background = Some(Tail{id,entries:Vec::new(),bytes:0,max_bytes:tail_bytes,overflowed:false,revision:0});
                 result
             };
-            let Plan{source,native,intent,root,config,mut snapshot,prior,base,disk,memory,resources:_resources,
+            let Plan{source,native,pressure,intent,root,config,mut snapshot,prior,base,disk,memory,resources:_resources,
                 remote,archive} = plan;
             let cut = snapshot.seq;
             #[cfg(any(test,feature="fault-injection"))]
@@ -295,17 +296,18 @@ impl RecordPartition {
                     }
                     JobMode::EventTime(limits) => anchor::Reference::prepare_event_time(&root,&config,&encoded,prior,limits).await?,
                     JobMode::Entity => anchor::Reference::prepare_entity(&root,&config,&encoded,prior).await?,
-                    _ => anchor::Reference::prepare_rebuild(&root,&config,&encoded,prior).await?,
+                    _ => anchor::Reference::prepare_rebuild(&root,&config,&encoded,prior,pressure.as_ref()).await?,
                 };
                 drop(source);
                 drop(native);
+                drop(pressure);
                 #[cfg(test)]
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-prepared").exists() {
                     return Err(storage("injected candidate rejection before certificate"));
                 }
                 // Preparation and authentication use the same immutable cut.
                 // The borrow keeps its encoding valid through both phases.
-                let loaded = reference.load_verified_encoded(&root, &config, &encoded, remote.is_none()).await?
+                let (loaded, mut verified_capture) = reference.load_verified_encoded(&root, &config, &encoded, remote.is_none()).await?
                     .into_loaded(config.clone(), snapshot);
                 #[cfg(test)]
                 if mode==JobMode::Compact && root.join(".test-anchor-reject-loaded").exists() {
@@ -365,6 +367,9 @@ impl RecordPartition {
                             snapshot_bytes:&mut candidate.snapshot_bytes,
                             #[cfg(test)] fail_publication_stage:0};
                         let replayed=!raw.is_empty();
+                        if replayed {
+                            verified_capture = None;
+                        }
                         for bytes in raw {context.replay_private(serde_json::from_slice(&bytes).map_err(storage)?).await?;}
                         if replayed {context.index.flush_replayed_native().await?;}
                         intent.apply(&mut expected,&config)?;
@@ -377,7 +382,10 @@ impl RecordPartition {
                         let proof_io = scope.journal_io().await.map_err(|_| RecordError::Busy)?;
                         if started.elapsed() >= timeout { return Err(RecordError::Busy); }
                         proof_io.run_blocking(|| {
-                            state_proof::verify(&config, &expected, &candidate.state)
+                            // An unchanged private candidate already compared equal
+                            // to this capture. Compare the latest live State with
+                            // that same capture, including same-sequence metadata.
+                            state_proof::verify(&config, &expected, verified_capture.as_ref().unwrap_or(&candidate.state))
                         })?;
                     }
                     history::validate_state(&candidate.state)?;
@@ -393,6 +401,7 @@ impl RecordPartition {
                     if tail.revision!=revision || tail.entries.len()!=entry_count || tail.bytes!=entry_bytes {continue;}
                     break (writer_guard,inner);
                 };
+                drop(verified_capture);
                 let _install_phase=maintenance::Phase::new("candidate_install_locked",inner.state.seq);
                 if archive_generation.is_some_and(|generation| generation != inner.journal.generation()) {
                     return Err(RecordError::Busy);

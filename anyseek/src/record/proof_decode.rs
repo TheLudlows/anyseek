@@ -29,7 +29,7 @@ impl WireState {
         let mut admitted_operations=state_values::Operations::default();
         for operation in operations {admitted_operations.push(operation)?;}
         // Exhaustive initializer: a new State field must be considered here.
-        Ok(State{residency:None,lineage,history,independent_snapshot,seq,
+        Ok(State{checkpoint_base_bytes:None,residency:None,lineage,history,independent_snapshot,seq,
             epoch_watermark,time_watermark_ms,retired_operation_prefix,groups,expirations,
             records:admitted_records,operations:admitted_operations,
             operation_lookup:BTreeMap::new(),operation_epochs:ReceiptEpochs::default(),lookup_bytes:0})
