@@ -375,14 +375,17 @@ impl CatalogFrameGeneration {
     pub(crate) fn try_pin(&self) -> Result<Option<CatalogFrameGuard>, CatalogError> {
         let owner = self.inner.upgrade().ok_or(CatalogError::RecoveryRequired)?;
         let Ok(inner) = owner.try_lock_owned() else { return Ok(None); };
-        inner.authorized_entry(&self.id, Some(self.generation))?;
-        Ok(Some(CatalogFrameGuard { _inner: inner }))
+        self.authorize_pin(inner).map(Some)
     }
 
-    pub(crate) async fn wait_active(&self) -> Result<(), CatalogError> {
+    pub(crate) async fn pin(&self) -> Result<CatalogFrameGuard, CatalogError> {
         let owner = self.inner.upgrade().ok_or(CatalogError::RecoveryRequired)?;
-        owner.lock().await.authorized_entry(&self.id, Some(self.generation))?;
-        Ok(())
+        self.authorize_pin(owner.lock_owned().await)
+    }
+
+    fn authorize_pin(&self, inner: tokio::sync::OwnedMutexGuard<Inner>) -> Result<CatalogFrameGuard, CatalogError> {
+        inner.authorized_entry(&self.id, Some(self.generation))?;
+        Ok(CatalogFrameGuard { _inner: inner })
     }
 }
 fn backup_id(id: &str) -> Result<(), CatalogError> {
