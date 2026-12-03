@@ -1665,6 +1665,27 @@ mod tests {
     }
     #[tokio::test]
     async fn automatic_seal_leaves_checkpoint_unchanged_and_replays_complete_suffix() {
+        async fn write_suffix(
+            partition: &RecordPartition, requests: Vec<RecordWrite>, first_seq: u64,
+        ) -> Vec<(RecordWrite, WriteReceipt)> {
+            // Publish each chunk before submitting the next. Two 64-row
+            // batches fill the tail and the 129th row still forces a seal.
+            let mut receipts = Vec::with_capacity(requests.len());
+            for chunk in requests.chunks(64) {
+                let batch = partition.write_batch(chunk).await.unwrap();
+                assert!(batch.stop.is_none(), "interrupted fixture batch: {:?}", batch.stop);
+                assert_eq!(batch.results.len(), chunk.len());
+                for (request, result) in chunk.iter().zip(batch.results) {
+                    let CommittedItem::Committed(receipt) = result else {
+                        panic!("fixture write {:?} failed: {result:?}", request.operation_id);
+                    };
+                    assert_eq!(receipt.seq, first_seq + receipts.len() as u64);
+                    receipts.push((request.clone(), receipt));
+                }
+            }
+            receipts
+        }
+
         let root=tempfile::tempdir().unwrap();let path=root.path().join("partition");let mut settings=config();
         settings.max_candidates=256;
         settings.max_journal_bytes=16*1024*1024;
@@ -1679,21 +1700,19 @@ mod tests {
         };
         // Direct partition calls need an admission context to drain detached
         // index manifest publication before joining the resident workers.
-        let drain = |lifecycle: Arc<crate::resources::Lifecycle>| async move {
+        let drain = |lifecycle: Arc<crate::resources::Lifecycle>, stage: &'static str| async move {
             lifecycle.stop();
-            tokio::time::timeout(std::time::Duration::from_secs(5), lifecycle.drained())
-                .await.expect("admitted fixture work did not drain");
+            // Index manifest publication includes durable file syncs.
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(30), lifecycle.drained()).await.is_ok(),
+                    "admitted fixture work did not drain after {stage}");
         };
         let lifecycle = Arc::new(crate::resources::Lifecycle::default());
         p.write(row("seed","seed",1)).await.unwrap();p.compact_journal().await.unwrap();
         let selected=p.inner.lock().await.anchor.as_ref().unwrap().id.clone();
-        let mut receipts=Vec::new();
-        lifecycle.enter().unwrap().run(async {
-            for n in 0..129 {
-                let req=row(&format!("op-{n}"),&format!("r-{n}"),i32::from(matches!(n,126|127)));
-                let receipt=p.write(req.clone()).await.unwrap();receipts.push((req,receipt));
-            }
-        }).await;
+        let requests = (0..129).map(|n| {
+            row(&format!("op-{n}"), &format!("r-{n}"), i32::from(matches!(n, 126 | 127)))
+        }).collect();
+        let receipts = lifecycle.enter().unwrap().run(write_suffix(&p, requests, 2)).await;
         {let inner=p.inner.lock().await;assert_eq!(inner.anchor.as_ref().unwrap().id,selected,"native rotation must not replace the State checkpoint");assert!(inner.index.detached_cache);assert_eq!(inner.index.component_count().await,3);}
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],200).await.unwrap().count_total,130);
         let exact_page=|vector:bool| RecordQuery {
@@ -1714,7 +1733,7 @@ mod tests {
         let last_id=receipts.last().unwrap().0.record_id.clone();
         let expected_point=p.get(&last_id).await.unwrap().unwrap().document.clone();
         let generation=p.inner.lock().await.journal.generation();
-        drain(lifecycle).await;
+        drain(lifecycle, "the original suffix").await;
         p.finish_service_shutdown().await.unwrap();drop(p);
         // Exercise rebuilding the complete committed suffix from the original
         // checkpoint, even if the advisory index prefix published in time.
@@ -1770,13 +1789,12 @@ mod tests {
         for (req,receipt) in receipts {assert_eq!(p.write(req).await.unwrap(),receipt);}
         // The recovered immutable suffix still leaves a full writer rotation.
         let lifecycle = Arc::new(crate::resources::Lifecycle::default());
-        lifecycle.enter().unwrap().run(async {
-            for n in 0..129 {
-                let req=write(&format!("next-{n}"),&format!("next-{n}"),"alpha",ExpectedVersion::Absent);
-                assert_eq!(p.write(req).await.unwrap().seq,131+n);
-            }
-        }).await;
-        drain(lifecycle).await;
+        let requests = (0..129).map(|n| {
+            let id = format!("next-{n}");
+            write(&id, &id, "alpha", ExpectedVersion::Absent)
+        }).collect();
+        lifecycle.enter().unwrap().run(write_suffix(&p, requests, 131)).await;
+        drain(lifecycle, "the recovered suffix").await;
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,settings.max_journal_bytes).await.unwrap();
         assert_eq!(p.statistics().await.unwrap().active_records,259);
