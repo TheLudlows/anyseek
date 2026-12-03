@@ -752,24 +752,17 @@ impl Service {
                 RecordPartition::resume_initialization(&path, entry.config.max_journal_bytes).await?;
             }
             if path.exists() {
-                RecordPartition::open(&path, entry.config.max_journal_bytes).await?
+                RecordPartition::open_for_catalog(&path, &entry.config).await?
             } else if !entry.active {
                 if let Some(backup_id) = &entry.restore_from {
-                    let backup = RecordPartition::open(
+                    let backup = RecordPartition::open_for_catalog(
                         &self.root.join(format!("backup-{backup_id}")),
-                        entry.config.max_journal_bytes,
+                        &entry.config,
                     )
                     .await?;
-                    if serde_json::to_value(backup.configuration().await?).map_err(storage)?
-                        != serde_json::to_value(&entry.config).map_err(storage)?
-                    {
-                        return Err(storage(
-                            "backup configuration differs from durable restore intent",
-                        ));
-                    }
                     backup.checkpoint(&path).await?;
                     drop(backup);
-                    RecordPartition::open(&path, entry.config.max_journal_bytes).await?
+                    RecordPartition::open_for_catalog(&path, &entry.config).await?
                 } else {
                     RecordPartition::create(&path, entry.config.clone()).await?
                 }
@@ -2472,6 +2465,84 @@ mod tests {
         create_collection(State(service.clone()),headers.clone(),serde_json::to_vec(&create).unwrap().into()).await.unwrap();
         (service,path,headers)
     }
+    #[tokio::test]
+    async fn cold_open_rejects_catalog_configuration_mismatch() {
+        use tower::ServiceExt;
+
+        let (service, root, headers) = setup().await;
+        let entry = service.catalog.collection_entry("tenant", "c").await.unwrap();
+        let partition_path = root.join(entry.directory());
+        let retained = root.join("retained-partition");
+        service.shutdown().wait().await.unwrap();
+        std::fs::rename(&partition_path, &retained).unwrap();
+
+        let mut wrong_config = entry.config.clone();
+        wrong_config.schema[0].field = "alternate".into();
+        for sealed in [false, true] {
+            let wrong = RecordPartition::create(&partition_path, wrong_config.clone())
+                .await
+                .unwrap();
+            wrong
+                .write(RecordWrite {
+                    operation_id: OperationId::new("wrong-partition".into()),
+                    record_id: "wrong".into(),
+                    expected: crate::record::ExpectedVersion::Absent,
+                    document: Some([("alternate".into(), json!("synthetic"))].into()),
+                    vector_patch: None,
+                    temporal: None,
+                })
+                .await
+                .unwrap();
+            if sealed {
+                assert_eq!(wrong.compact_journal().await.unwrap(), 1);
+            }
+            wrong.finish_service_shutdown().await.unwrap();
+            drop(wrong);
+
+            let Err(error) = local::LocalEngine::open(&root, false).await else {
+                panic!("embedded open accepted the mismatched root: sealed={sealed}");
+            };
+            assert_eq!(error.code(), "open_failed", "sealed={sealed}");
+
+            let service = Service::open_http(
+                &root,
+                std::num::NonZeroUsize::new(200).unwrap(),
+                "anyseek-unit-test-secret",
+            )
+            .await
+            .unwrap();
+            let response = router(service.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/api/v1/index/c")
+                        .header("apikey", headers["apikey"].clone())
+                        .header(TENANT_HEADER, "tenant")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "sealed={sealed}");
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), MAX_RESPONSE)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["code"], "storage_error", "sealed={sealed}");
+            service.shutdown().wait().await.unwrap();
+            std::fs::remove_dir_all(&partition_path).unwrap();
+        }
+
+        std::fs::rename(retained, partition_path).unwrap();
+        let engine = local::LocalEngine::open(&root, false).await.unwrap();
+        let info = engine.collection_info("tenant", "c").await.unwrap();
+        assert_eq!(info["schema"][0]["field"], "body");
+        engine.shutdown().await.unwrap();
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn shutdown_refuses_new_roots_but_finishes_admitted_batch_and_consumers() {
         use tower::ServiceExt;

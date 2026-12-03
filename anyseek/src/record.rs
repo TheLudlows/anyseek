@@ -148,6 +148,19 @@ pub struct RecordConfig {
     /// Candidate/final-result bound for this partition.
     pub max_candidates: usize,
 }
+
+fn check_catalog_configuration(
+    recovered: &RecordConfig,
+    expected: Option<[u8; 32]>,
+) -> Result<(), RecordError> {
+    if let Some(expected) = expected
+        && checkpoint_codec::json_digest(recovered)? != expected
+    {
+        return Err(storage("recovered Record configuration differs from the Catalog"));
+    }
+    Ok(())
+}
+
 /// Shared admission check for collection intent and physical initialization.
 pub fn validate_config(config: &RecordConfig) -> Result<(), RecordError> {
     history::validate_config(&config.history)?;
@@ -1423,21 +1436,38 @@ impl RecordPartition {
     /// Recover complete authoritative state before serving any query. The budget
     /// is supplied before reading files, not trusted from a potentially bad file.
     pub async fn open(path: &Path, max_journal_bytes: u64) -> Result<Self, RecordError> {
-        Self::open_partition(path, max_journal_bytes, true).await
+        Self::open_partition(path, max_journal_bytes, true, None).await
+    }
+    /// Bind a local recovery to the immutable configuration admitted by the Catalog.
+    pub(crate) async fn open_for_catalog(path: &Path, config: &RecordConfig) -> Result<Self, RecordError> {
+        let expected = checkpoint_codec::json_digest(config)?;
+        Self::open_partition(path, config.max_journal_bytes, true, Some(expected)).await
     }
     async fn open_remote_cache(path: &Path, max_journal_bytes: u64) -> Result<Self, RecordError> {
-        Self::open_partition(path, max_journal_bytes, false).await
+        Self::open_partition(path, max_journal_bytes, false, None).await
     }
-    async fn open_partition(path: &Path, max_journal_bytes: u64, local: bool) -> Result<Self, RecordError> {
+    async fn open_partition(
+        path: &Path,
+        max_journal_bytes: u64,
+        local: bool,
+        expected_config: Option<[u8; 32]>,
+    ) -> Result<Self, RecordError> {
         let path = path.to_owned();
         // The owned task retains the journal lock until every indexing task has
         // drained, even if the caller cancels recovery.
-        crate::resources::spawn(async move { Self::open_owned(&path, max_journal_bytes, local).await })
-            .await
-            .map_err(storage)?
+        crate::resources::spawn(async move {
+            Self::open_owned(&path, max_journal_bytes, local, expected_config).await
+        })
+        .await
+        .map_err(storage)?
     }
 
-    async fn open_owned(path: &Path, max_journal_bytes: u64, local: bool) -> Result<Self, RecordError> {
+    async fn open_owned(
+        path: &Path,
+        max_journal_bytes: u64,
+        local: bool,
+        expected_config: Option<[u8; 32]>,
+    ) -> Result<Self, RecordError> {
         #[cfg(test)] let _phase=maintenance::Phase::new("record_open_owned",0);
         let _frames = crate::storage::build_budget::reserve_memory(max_journal_bytes).map_err(storage)?;
         let (mut journal, entries) =
@@ -1453,10 +1483,13 @@ impl RecordPartition {
         let mut pending=Vec::new();
         let first_decode = crate::storage::build_budget::reserve_memory((first.len() as u64).checked_mul(32).ok_or_else(||storage("initial frame estimate overflow"))?).map_err(storage)?;
         let (config,mut state,mut prepared,selected,payloads)=match serde_json::from_slice(&first).map_err(storage)? {
-            Entry::Checkpoint{config,state}=>(config,state,None,None,Default::default()),
+            Entry::Checkpoint{config,state}=>{
+                check_catalog_configuration(&config, expected_config)?;
+                (config,state,None,None,Default::default())
+            },
             Entry::Anchor(reference)=>{
                 let loaded = if local {
-                    reference.load_local(path, max_journal_bytes).await?
+                    reference.load_local(path, max_journal_bytes, expected_config).await?
                 } else {
                     reference.load(path, max_journal_bytes).await?
                 };
