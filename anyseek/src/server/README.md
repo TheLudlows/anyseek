@@ -143,7 +143,13 @@ HTTP 非 2xx 表示请求级失败。收到 HTTP 200 后，逐项检查 `results
 
 成功返回 `atomic: true`、原 operation ID 和 `receipt`（`seq`、`group_id`、`group_version`、`record_count`）。超时或结果未知时，重用同一 operation ID 与完整原请求取得原回执，不能生成新 ID 猜测重试结果。`GET /api/v1/index/{id}/group?group_id=guide` 返回当前组版本；从未存在的组返回 404。group ID 是不透明业务值，请按 URL 查询参数编码。当前版本查询不是某次操作的结果查询。
 
-两个接口都使用 `apikey` 服务凭据和 `X-AnySeek-Tenant` 命名空间，请求作用于该租户的当前集合代次。`/batch` 返回 `atomic: false`，已有组成员的归属仍由整组替换管理。
+组接口使用 `apikey` 服务凭据和 `X-AnySeek-Tenant` 命名空间，请求作用于该租户的当前集合代次。`/batch` 返回 `atomic: false`，已有组成员的归属仍由整组替换管理。
+
+### 同切点组读
+
+`POST /api/v1/index/{id}/group/read` 和 Rust `LocalEngine::read_groups` 可一次读取 1 至 16 个不同的组。HTTP 请求形如 `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`。`fields` 为空或省略时返回配置为 `store` 的全部字段。单个 ID 最多 256 字节。最多选择 128 个成员，原始有效记录合计及编码后的响应各限 8 MiB。超出任何界限，整次请求失败。
+
+响应的 `visible_seq` 和 `evaluation_time_ms` 对全部组共用。`groups` 遵循请求顺序，组的 `records` 按 `record_id` 升序，并携带每条记录的规范版本。缺失组返回 `group_version: null` 和空数组。已清空或成员全部到期的组返回保留的 `group_version` 和空数组。缺失或已撤销集合使用集合错误。读期间有后续成功提交时，仍可交付一个完整的旧切点。交付复核集合代次、发布故障、截止和返回成员的 TTL。触及 TTL 或预算边界时不会输出部分组。上层继续复核业务来源、授权和撤回。
 
 ## 索引进度与查询可见性
 

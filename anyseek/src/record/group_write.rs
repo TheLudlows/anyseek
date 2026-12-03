@@ -198,6 +198,8 @@ impl replay::Context<'_>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     fn request(op:&str,version:u64,ids:&[&str])->GroupReplace {
         GroupReplace{operation_id:OperationId::new(op.into()),group_id:"group".into(),expected_group_version:version,
             records:ids.iter().map(|id|GroupRecord{record_id:(*id).into(),document:super::super::tests::write("unused",id,"alpha",ExpectedVersion::Any).document.unwrap(),temporal:None}).collect()}
@@ -216,6 +218,10 @@ mod tests {
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,cfg.max_journal_bytes).await.unwrap();
         assert_eq!(p.replace_group(next).await.unwrap(),newer);assert_eq!(p.group_version("group").await.unwrap(),Some(2));
+        let snapshot = p.read_groups(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(snapshot.visible_seq, newer.seq);
+        assert_eq!(snapshot.groups[0].group_version, Some(2));
+        assert_eq!(member_versions(&snapshot.groups[0]), [("a", 2), ("d", 1)]);
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,2);
         let cleared=p.replace_group(request("clear",2,&[])).await.unwrap();assert_eq!(cleared.seq,3);assert_eq!(cleared.group_version,3);
         p.inner.lock().await.index.drain_indexes().await.unwrap();
@@ -223,6 +229,87 @@ mod tests {
         p.finish_service_shutdown().await.unwrap();drop(p);
         let p=RecordPartition::open(&path,cfg.max_journal_bytes).await.unwrap();assert_eq!(p.group_version("group").await.unwrap(),Some(3));
         assert_eq!(p.search("alpha".into(),None,SearchMode::Lexical,vec![],10).await.unwrap().count_total,0);p.finish_service_shutdown().await.unwrap();
+    }
+
+    fn groups(ids: &[&str]) -> GroupRead {
+        GroupRead { group_ids: ids.iter().map(|id| (*id).to_owned()).collect(), fields: vec!["body".into()] }
+    }
+
+    fn read_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(20)
+    }
+
+    fn member_versions(group: &GroupSnapshot) -> Vec<(&str, u64)> {
+        group.records.iter().map(|row| (row.record_id.as_str(), row.version)).collect()
+    }
+
+    #[tokio::test]
+    async fn group_read_keeps_one_cut_across_replacement_and_rejects_failed_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("records");
+        let p = RecordPartition::create(&root, super::super::tests::config()).await.unwrap();
+        p.replace_group(request("old", 0, &["a", "b"])).await.unwrap();
+        let mut other = request("other", 0, &["d"]);
+        other.group_id = "second".into();
+        let before = p.replace_group(other).await.unwrap().seq;
+        let pause = root.join(".test-group-read-captured");
+        std::fs::write(&pause, b"pause").unwrap();
+        let reader = p.clone();
+        let old = tokio::spawn(async move {
+            reader.read_groups(groups(&["second", "group"]), read_deadline()).await.unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join(".test-group-read-captured-entered").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let new = p.replace_group(request("new", 1, &["a", "c"])).await.unwrap();
+        std::fs::remove_file(pause).unwrap();
+        let old = old.await.unwrap();
+        assert_eq!(old.visible_seq, before);
+        assert_eq!(old.groups[0].group_id, "second");
+        assert_eq!(member_versions(&old.groups[0]), [("d", 1)]);
+        assert_eq!(old.groups[1].group_version, Some(1));
+        assert_eq!(member_versions(&old.groups[1]), [("a", 1), ("b", 1)]);
+
+        let (fresh, output) = p.read_groups_with_output(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(fresh.visible_seq, new.seq);
+        assert_eq!(fresh.groups[0].group_version, Some(2));
+        assert_eq!(member_versions(&fresh.groups[0]), [("a", 2), ("c", 1)]);
+        p.inner.lock().await.fail_after_durable = true;
+        assert!(matches!(p.replace_group(request("failed", 2, &[])).await, Err(RecordError::DurablePending(_))));
+        assert_eq!(output.deliver_after_publication(|| ()).await, Err(RecordError::RecoveryRequired));
+        assert!(matches!(p.read_groups(groups(&["group"]), read_deadline()).await, Err(RecordError::RecoveryRequired)));
+    }
+
+    struct GroupClock(AtomicU64);
+
+    impl temporal::Clock for GroupClock {
+        fn now_ms(&self) -> Result<u64, RecordError> {
+            Ok(self.0.load(Ordering::Acquire))
+        }
+    }
+
+    #[tokio::test]
+    async fn group_read_deadline_keeps_expired_group_version_without_body() {
+        let temp = tempfile::tempdir().unwrap();
+        let p = RecordPartition::create(&temp.path().join("records"), super::super::tests::config()).await.unwrap();
+        let now = p.inner.lock().await.observe_time().unwrap();
+        let clock = Arc::new(GroupClock(AtomicU64::new(now)));
+        p.inner.lock().await.set_clock(clock.clone());
+        let mut expiring = request("expiring", 0, &["due", "stays"]);
+        let expiry = now + 1_000;
+        expiring.records[0].temporal = Some(TemporalMetadata { expire_at_ms: Some(expiry), ..Default::default() });
+        let receipt = p.replace_group(expiring).await.unwrap();
+        let (before, output) = p.read_groups_with_output(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(member_versions(&before.groups[0]), [("due", 1), ("stays", 1)]);
+        clock.0.store(expiry, Ordering::Release);
+        assert_eq!(output.deliver_after_publication(|| ()).await, Err(RecordError::Busy));
+        let after = p.read_groups(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(after.visible_seq, receipt.seq);
+        assert_eq!(after.evaluation_time_ms, expiry);
+        assert_eq!(after.groups[0].group_version, Some(1));
+        assert_eq!(member_versions(&after.groups[0]), [("stays", 1)]);
     }
 
     #[tokio::test]

@@ -31,6 +31,8 @@ mod point;
 pub use output::DataOutputPermit;
 mod group_plan;
 pub use group_plan::{GroupReplace,GroupRecord,GroupReceipt};
+mod group_read;
+pub use group_read::{GroupRead, GroupReadResult, GroupSnapshot};
 mod group_write;
 mod group_remote;
 mod mutation;

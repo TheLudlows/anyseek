@@ -141,7 +141,13 @@ Generate `operation_id` using the same current epoch rules as ordinary Record wr
 
 Success returns `atomic: true`, the original operation ID, and a `receipt` with `seq`, `group_id`, `group_version`, and `record_count`. For timeouts or unknown results, repeat the complete original request and operation ID to get its original receipt. Do not use a new ID to guess an earlier result. `GET /api/v1/index/{id}/group?group_id=guide` returns the current group version. A group that has never existed returns 404. The group ID is an opaque application value. URL-encode it as a query parameter. A current version lookup is distinct from an operation outcome lookup.
 
-Both endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. `/batch` returns `atomic: false`. Group replacement manages the ownership of existing group members.
+Group endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. `/batch` returns `atomic: false`. Group replacement manages the ownership of existing group members.
+
+### Read groups at one cut
+
+`POST /api/v1/index/{id}/group/read` and Rust `LocalEngine::read_groups` read 1 to 16 distinct groups per call. For example, send `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`. Omitting `fields` or passing an empty list selects all fields configured with `store`. Each ID is at most 256 bytes. The call selects up to 128 members. Both the total size of live source records and the encoded response are capped at 8 MiB. Exceeding any limit fails the entire read.
+
+The response carries one `visible_seq` and `evaluation_time_ms` for all groups. `groups` follows request order. A group's `records` are sorted by `record_id` and include the canonical row versions. A missing group returns `group_version: null` with an empty array. Cleared and fully expired groups retain their version and return an empty array. A missing or retired collection returns a collection error. A concurrent successful commit may leave a complete prior cut eligible for delivery. Delivery checks the collection generation, publication failure barrier, deadline, and returned member TTLs. A reached TTL during delivery or an exceeded budget yields no partial group results. The application still rechecks its provenance, authorization, and withdrawal rules.
 
 ## Index progress and query visibility
 

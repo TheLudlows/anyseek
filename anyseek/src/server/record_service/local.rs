@@ -419,6 +419,23 @@ impl LocalEngine {
         .await
     }
 
+    /// Read ordered publication groups at one durable cut of an authorized collection.
+    pub async fn read_groups(
+        &self,
+        tenant: &str,
+        collection: &str,
+        request: GroupRead,
+    ) -> Result<GroupReadResult, LocalError> {
+        let deadline = tokio::time::Instant::now() + self.service()?.request_timeout;
+        tokio::time::timeout_at(deadline, self.run(
+            tenant, collection, Lane::Foreground,
+            async move |service, tenant, collection| {
+                let (result, output) = read_collection_groups(&service, tenant, collection, request, deadline).await?;
+                output.deliver_after_publication(|| result).await
+            },
+        )).await.map_err(|_| LocalError::from(output_timeout()))?
+    }
+
     /// Atomically replace a group and return once it is durable and queryable.
     /// Cancelling the waiter preserves accepted writes.
     pub async fn replace_group(
