@@ -444,7 +444,20 @@ mod tests {
         let members = reopened.read_groups(groups(&["group"]), read_deadline()).await.unwrap();
         assert_eq!(members.visible_seq, 2);
         assert_eq!(member_versions(&members.groups[0]), [("a", 1), ("c", 1)]);
+        assert_eq!(reopened.compact_journal().await.unwrap(), 2);
+        {
+            let inner = reopened.inner.lock().await;
+            let certificate = serde_json::to_value(inner.anchor.as_ref().unwrap()).unwrap();
+            assert_eq!(certificate["state_blocks"].as_array().unwrap().len(), 1);
+        }
         reopened.finish_service_shutdown().await.unwrap();
+        drop(reopened);
+        let sealed = RecordPartition::open(&path, config.max_journal_bytes).await.unwrap();
+        assert_eq!(sealed.withdraw_group(crash_withdrawal()).await.unwrap(), receipt);
+        let members = sealed.read_groups(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(members.visible_seq, 2);
+        assert_eq!(member_versions(&members.groups[0]), [("a", 1), ("c", 1)]);
+        sealed.finish_service_shutdown().await.unwrap();
     }
 
     #[tokio::test]
