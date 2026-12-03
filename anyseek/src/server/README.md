@@ -151,6 +151,8 @@ HTTP 非 2xx 表示请求级失败。收到 HTTP 200 后，逐项检查 `results
 
 回执的 `record_count` 是操作后组内剩余的成员数。使用相同操作 ID 和原请求重试可取回原回执。WAL 以 `RecordGroupWithdrawalV1` 写入本次修改的墓碑。重开、恢复或核验含此记录的备份时，应使用支持该记录的版本。
 
+已登记归档的集合和 S3 集合返回 HTTP 400 或 Rust SDK 错误，错误码为 `group_withdrawal_unsupported`。收到此错误时，本次撤回写入尚未受理。其他错误沿用原有的重试及恢复语义。
+
 ### 同切点组读
 
 `POST /api/v1/index/{id}/group/read` 和 Rust `LocalEngine::read_groups` 可一次读取 1 至 16 个不同的组。HTTP 请求形如 `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`。`fields` 为空或省略时返回配置为 `store` 的全部字段。单个 ID 最多 256 字节。最多选择 128 个成员，原始有效记录合计及编码后的响应各限 8 MiB。超出任何界限，整次请求失败。

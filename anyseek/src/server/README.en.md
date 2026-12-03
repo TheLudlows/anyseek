@@ -149,6 +149,8 @@ Use `POST /api/v1/index/{id}/group/withdraw` or Rust `LocalEngine::withdraw_grou
 
 The receipt's `record_count` is the number of members remaining in the group. Retry the same operation ID and payload to recover the original receipt. The WAL encodes the withdrawal as `RecordGroupWithdrawalV1` with only the changed tombstones. Run a version that recognizes this entry when reopening, recovering, or verifying a backup that contains it.
 
+Archive-enrolled and S3 collections return HTTP 400 or a Rust SDK error with code `group_withdrawal_unsupported`. This result guarantees that the withdrawal attempt was rejected before accepting a write. Other errors retain their usual retry and recovery semantics.
+
 ### Read groups at one cut
 
 `POST /api/v1/index/{id}/group/read` and Rust `LocalEngine::read_groups` read 1 to 16 distinct groups per call. For example, send `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`. Omitting `fields` or passing an empty list selects all fields configured with `store`. Each ID is at most 256 bytes. The call selects up to 128 members. Both the total size of live source records and the encoded response are capped at 8 MiB. Exceeding any limit fails the entire read.

@@ -97,6 +97,8 @@ pub enum RecordError {
     Busy,
     /// Invalid request or an exhausted resource budget; no write accepted.
     Rejected(String),
+    /// This collection's backend does not support group withdrawal. This attempt was not accepted.
+    GroupWithdrawalUnsupported,
     /// Conditional version or operation digest conflict.
     Conflict(String),
     /// The operation's epoch is outside the supported retry window.

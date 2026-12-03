@@ -63,6 +63,15 @@ mod tests {
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("warm");let db=temp.path().join("authority.sqlite");
         let (p,_,clock)=source(&root,&db).await;let first=request("first",0,&["a","b","c"]);
         let receipt=p.replace_group(first.clone()).await.unwrap();assert_eq!(receipt.seq,1);
+        let withdrawal = GroupWithdrawal {
+            operation_id: OperationId::new("unsupported".into()),
+            group_id: "g".into(),
+            expected_group_version: 1,
+            record_ids: vec!["b".into()],
+        };
+        assert!(matches!(p.withdraw_group(withdrawal).await, Err(RecordError::GroupWithdrawalUnsupported)));
+        assert_eq!(p.group_version("g").await.unwrap(), Some(1));
+        assert_eq!(p.get("b").await.unwrap().unwrap().version, 1);
         let next=request("next",1,&["a","d"]);std::fs::write(root.join(".test-cache-append-failure"),b"fail").unwrap();
         assert!(matches!(p.replace_group(next.clone()).await,Err(RecordError::DurablePending(2))));
         assert!(matches!(p.get("a").await,Err(RecordError::RecoveryRequired)));
