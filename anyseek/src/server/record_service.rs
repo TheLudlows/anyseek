@@ -42,7 +42,7 @@ use anyseek::{
     record::{
         EventTimeError, EventTimeResult, OperationId, RecordConfig, RecordCursor, RecordError, RecordPartition, RecordQuery,
         TimeMixedQuery, TimeVectorQuery, TimeVectorResult,
-        RecordWrite, DataOutputPermit, S3CompatibleRecordConfig, IndependentItem, GroupReplace,
+        RecordWrite, DataOutputPermit, S3CompatibleRecordConfig, IndependentItem, GroupRead, GroupReadResult, GroupReplace,
     },
     vector::{Inference, Precision, Quantization},
     vector_similarity::{AnnMode, VectorSimilarity},
@@ -1156,6 +1156,40 @@ async fn group_version(
     }).await?;
     protected_data(result.map_err(Error::from).and_then(|value|value.ok_or_else(not_found)),Some(data))
 }
+
+const GROUP_READ_PATH: &str = "/api/v1/index/{id}/group/read";
+
+async fn read_groups(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Path(collection): Path<String>,
+    bytes: Bytes,
+) -> Result<Response, Error> {
+    let tenant = service.authenticate(&headers).await?;
+    let request = parse(&bytes)?;
+    let deadline = REQUEST_DEADLINE.with(|deadline| *deadline);
+    let (result, output) = read_collection_groups(&service, tenant, collection, request, deadline).await?;
+    encode_data_response(Ok(result), Some(TransportData::Query(Arc::new(output))))
+}
+
+async fn read_collection_groups(
+    service: &Arc<Service>,
+    tenant: String,
+    collection: String,
+    request: GroupRead,
+    deadline: tokio::time::Instant,
+) -> Result<(GroupReadResult, QueryOutput), Error> {
+    let partition = service.record(&tenant, &collection).await?;
+    let catalog = service.catalog.frame_generation(&tenant, &collection, partition.generation)?;
+    let (result, record) = service.catalog.authorized_generation(
+        tenant, collection, partition.generation, move |_| async move {
+            let (result, record) = partition.read_groups_with_output(request, deadline).await?;
+            Ok::<_, RecordError>((result, record.with_residency(partition.residency.clone())))
+        },
+    ).await??;
+    Ok((result, QueryOutput { record, catalog, deadline }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchRequest {
@@ -2333,6 +2367,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/index/{id}/iterator", post(iterate))
         .route("/api/v1/index/{id}/batch", post(batch))
         .route("/api/v1/index/{id}/group/replace", post(replace_group))
+        .route(GROUP_READ_PATH, post(read_groups))
         .route("/api/v1/index/{id}/group", get(group_version))
         .route("/api/v1/index/{id}/delete-plan", post(deletion_plan))
         .route(
@@ -2823,6 +2858,25 @@ mod tests {
         assert_eq!(status,StatusCode::OK);assert_eq!(replay,receipt);
         let partition=service.record("tenant","c").await.unwrap();
         let sdk = local::LocalEngine::from_test_service(service.clone());
+        let groups = json!({"group_ids":["missing",id],"fields":["body"]});
+        let (status, snapshot) = tenant_api(&app,"POST","/api/v1/index/c/group/read",key,Some(groups.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(snapshot["visible_seq"], second["receipt"]["seq"]);
+        assert_eq!(snapshot["groups"][0], json!({"group_id":"missing","group_version":null,"records":[]}));
+        assert_eq!(snapshot["groups"][1]["group_id"], id);
+        assert_eq!(snapshot["groups"][1]["group_version"], 2);
+        assert_eq!(snapshot["groups"][1]["records"][0]["record_id"], "a");
+        assert_eq!(snapshot["groups"][1]["records"][0]["version"], 2);
+        assert_eq!(snapshot["groups"][1]["records"][1]["record_id"], "d");
+        assert_eq!(snapshot["groups"][1]["records"][1]["document"], json!({"body":"alpha"}));
+        let local = sdk.read_groups("tenant", "c", serde_json::from_value(groups.clone()).unwrap()).await.unwrap();
+        assert_eq!(local.visible_seq, snapshot["visible_seq"].as_u64().unwrap());
+        assert_eq!(serde_json::to_value(local.groups).unwrap(), snapshot["groups"]);
+        assert!(sdk.read_groups("another-tenant", "c", serde_json::from_value(groups.clone()).unwrap()).await.is_err());
+        let duplicate = json!({"group_ids":[id,id]});
+        let (status, result) = tenant_api(&app,"POST","/api/v1/index/c/group/read",key,Some(duplicate)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(result.get("groups").is_none());
         for (member, visible) in [("a", true), ("b", false), ("c", false), ("d", true)] {
             let point = format!("/api/v1/index/c/doc/{member}");
             assert_eq!(tenant_api(&app, "GET", &point, key, None).await.0,
@@ -2830,6 +2884,8 @@ mod tests {
             assert_eq!(sdk.get("tenant", "c", member).await.unwrap().is_some(), visible);
         }
         drop(sdk);
+        let pending = namespace_response(&app, "POST", "/api/v1/index/c/group/read", "tenant", Some(groups.clone())).await;
+        assert_eq!(pending.status(), StatusCode::OK);
         let (status,current)=tenant_api(&app,"GET",uri,key,None).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(current,json!({"group_id":id,"group_version":2}));
         let write=json!({"operation_id":OperationId::new("owned".into()),"record_id":"a","expected":"Any","document":{"body":"must not replace member"}});
@@ -2841,6 +2897,9 @@ mod tests {
         let (status,clear)=tenant_api(&app,"POST","/api/v1/index/c/group/replace",key,Some(request("group-clear",2,&[]))).await;
         assert_eq!(status,StatusCode::OK);assert_eq!(clear["receipt"]["record_count"],0);
         assert_eq!(tenant_api(&app,"GET",uri,key,None).await.1["group_version"],3);
+        let (status, snapshot) = tenant_api(&app,"POST","/api/v1/index/c/group/read",key,Some(groups)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(snapshot["groups"][1], json!({"group_id":id,"group_version":3,"records":[]}));
         assert_eq!(partition.statistics().await.unwrap().retained_operations,3);
         let value=json!({"writes":[{"operation_id":OperationId::new("standalone".into()),"record_id":"standalone","expected":"Absent","document":{"body":"alpha"}}]});
         let (status,result)=tenant_api(&app,"POST","/api/v1/index/c/batch",key,Some(value)).await;
@@ -2848,6 +2907,9 @@ mod tests {
         let item=&result["results"][0];
         assert_eq!(item["code"],"applied","{result}");
         assert_eq!(item["receipt"]["record_id"],"standalone");
+        let retire = json!({"operation_id":OperationId::new("retire-group-collection".into())});
+        assert_eq!(tenant_api(&app, "DELETE", "/api/v1/index/c", key, Some(retire)).await.0, StatusCode::OK);
+        assert!(axum::body::to_bytes(pending.into_body(), MAX_RESPONSE).await.is_err());
         drop(partition);drop(app);service.shutdown().wait().await.unwrap();std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
@@ -2868,6 +2930,7 @@ mod tests {
         for (method,path,value) in [
             ("POST", "/api/v1/index/c/group/replace", Some(request.clone())),
             ("GET", "/api/v1/index/c/group?group_id=g", None),
+            ("POST", "/api/v1/index/c/group/read", Some(json!({"group_ids":["g"]}))),
         ] {
             assert_eq!(namespace_api(&app,method,path,"other",value.clone()).await.0, StatusCode::FORBIDDEN);
             assert_eq!(tenant_api(&app,method,path,&STANDARD.encode([8;32]),value).await.0, StatusCode::UNAUTHORIZED);
@@ -4052,6 +4115,12 @@ fn openapi_document() -> Value {
             Some(json!({"$ref":"#/components/schemas/EntityCheckpointRequest"}))),
         ("/api/v1/index/{id}/ingest", "get", "Record committed_seq and asynchronous lexical_seq/vector_seq", None),
         ("/api/v1/index/{id}/group/replace","post","Replace a complete Record group atomically; retry the same operation identity and payload",Some(json!({"$ref":"#/components/schemas/GroupReplace"}))),
+        (GROUP_READ_PATH, "post", "Read complete groups at one Record cut within a collection", Some(json!({
+            "type":"object", "additionalProperties":false, "required":["group_ids"], "properties":{
+                "group_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},
+                "fields":{"type":"array","maxItems":128,"items":{"type":"string","maxLength":256}}
+            }
+        }))),
         ("/api/v1/index/{id}/group","get","Current group version, including an empty group's tombstone; not an operation outcome lookup",None),
         (
             "/api/v1/index/{id}/operation/{epoch}/{nonce}",
@@ -4220,6 +4289,18 @@ fn openapi_document() -> Value {
         if path.ends_with("/group/replace") {
             operation["responses"]["200"]=json!({"description":"Durable and searchable atomic group receipt; replay returns the original receipt","content":{"application/json":{"schema":{"type":"object","required":["atomic","operation_id","receipt","expires_at"],"properties":{"atomic":{"const":true},"operation_id":{"$ref":"#/components/schemas/OperationId"},"receipt":{"$ref":"#/components/schemas/GroupReceipt"},"expires_at":{"type":"integer"}}}}}});
         }
+        if path == GROUP_READ_PATH {
+            operation["responses"]["200"] = json!({"description":"One durable cut with ordered groups. A missing group has a null version. A cleared or expired group keeps its version.","content":{"application/json":{"schema":{
+                "type":"object","required":["visible_seq","evaluation_time_ms","groups"],"properties":{
+                    "visible_seq":{"type":"integer","minimum":0},"evaluation_time_ms":{"type":"integer","minimum":0},
+                    "groups":{"type":"array","items":{"type":"object","required":["group_id","group_version","records"],"properties":{
+                        "group_id":{"type":"string"},"group_version":{"type":["integer","null"],"minimum":1},"records":{"type":"array","items":{"type":"object"}}
+                    }}}
+                }
+            }}}});
+            operation["responses"]["400"] = json!({"description":"Invalid group selection or read budget exceeded"});
+            operation["responses"]["429"] = json!({"description":"Temporary admission or expiry refusal (busy)"});
+        }
         operation["parameters"] = json!(params);
         if let Some(schema) = schema {
             operation["requestBody"] =
@@ -4272,6 +4353,7 @@ fn identity_schemas_and_external_sync_routes_are_strict() {
     let paths = doc["paths"].as_object().unwrap();
     assert!(paths.contains_key("/api/v1/index/{id}/operation/{epoch}/{nonce}"));
     assert!(paths.contains_key("/api/v1/index/{id}/group/replace"));
+    assert!(paths.contains_key(GROUP_READ_PATH));
     assert!(paths.contains_key("/api/v1/index/{id}/group"));
     assert_eq!(doc["components"]["schemas"]["GroupReplace"]["properties"]["expected_group_version"]["minimum"],0);
     assert_eq!(doc["components"]["schemas"]["GroupRecord"]["required"],json!(["record_id","document"]));
