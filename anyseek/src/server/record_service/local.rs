@@ -444,13 +444,33 @@ impl LocalEngine {
         collection: &str,
         request: GroupReplace,
     ) -> Result<anyseek::record::GroupReceipt, LocalError> {
+        self.mutate_group(tenant, collection, GroupMutation::Replace(request)).await
+    }
+
+    /// Atomically withdraw selected group members in local storage without archival.
+    /// Cancelling the waiter preserves accepted writes.
+    pub async fn withdraw_group(
+        &self,
+        tenant: &str,
+        collection: &str,
+        request: GroupWithdrawal,
+    ) -> Result<anyseek::record::GroupReceipt, LocalError> {
+        self.mutate_group(tenant, collection, GroupMutation::Withdraw(request)).await
+    }
+
+    async fn mutate_group(
+        &self,
+        tenant: &str,
+        collection: &str,
+        mutation: GroupMutation,
+    ) -> Result<anyseek::record::GroupReceipt, LocalError> {
         self.run(
             tenant,
             collection,
             Lane::Foreground,
             async move |service, tenant, collection| {
                 owned(async move {
-                    replace_collection_group(&service, tenant, collection, request).await
+                    mutate_collection_group(&service, tenant, collection, mutation).await
                 })
                 .await
             },

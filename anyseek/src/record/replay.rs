@@ -213,7 +213,14 @@ impl Context<'_> {
                 self.publish_prepared_with_native(&applied,bytes,Some(prepared),publish_native).await?;
                 return Ok(());
             },
-            Entry::GroupApplied(d)=>return self.replay_group(d,publish_native).await,
+            Entry::GroupApplied(decision) => {
+                let prepared = group_plan::Prepared::new(self.state, decision, *self.snapshot_bytes)?;
+                return self.replay_group(prepared, publish_native).await;
+            },
+            Entry::GroupWithdrawal(decision) => {
+                let prepared = group_plan::Prepared::withdrawal(self.state, decision, *self.snapshot_bytes)?;
+                return self.replay_group(prepared, publish_native).await;
+            },
             Entry::Expired(event)=>{
                 let prepared = temporal::PreparedExpiration::prepare(self.state, &event, *self.snapshot_bytes)?;
                 prepared.admit(self.state)?;

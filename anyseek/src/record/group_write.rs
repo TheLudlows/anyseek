@@ -12,7 +12,19 @@ impl RecordPartition {
     /// Atomically replace one bounded group and confirm it when searchable.
     /// Cancellation never cancels accepted work.
     pub async fn replace_group(&self,request:GroupReplace)->Result<GroupReceipt,RecordError>{
-        let bytes=checkpoint_codec::json_length(&request)?;
+        self.mutate_group(GroupMutation::Replace(request)).await
+    }
+
+    /// Atomically withdraw exact group members at the requested version.
+    pub async fn withdraw_group(&self, request: GroupWithdrawal) -> Result<GroupReceipt, RecordError> {
+        self.mutate_group(GroupMutation::Withdraw(request)).await
+    }
+
+    pub(crate) async fn mutate_group(&self, request: GroupMutation) -> Result<GroupReceipt, RecordError> {
+        let bytes = match &request {
+            GroupMutation::Replace(request) => checkpoint_codec::json_length(request)?,
+            GroupMutation::Withdraw(request) => checkpoint_codec::json_length(request)?,
+        };
         if bytes>4*1024*1024 {return Err(RecordError::Rejected("group request byte budget exceeded".into()));}
         let memory=crate::storage::build_budget::reserve_memory((bytes as u64).checked_mul(32).ok_or(RecordError::Busy)?).map_err(memory_error)?;
         let permit=self.admission.clone().try_acquire_owned().map_err(|_|RecordError::Busy)?;
@@ -20,7 +32,7 @@ impl RecordPartition {
         crate::resources::spawn(async move{
             let _permit=permit;let _memory=memory;
             let _writer=p.writer.lock().await;
-            let result=std::panic::AssertUnwindSafe(p.replace_group_owned(request)).catch_unwind().await
+            let result=std::panic::AssertUnwindSafe(p.mutate_group_owned(request)).catch_unwind().await
                 .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group writer unwound".into())));
             if result.as_ref().err().is_some_and(requires_recovery) {
                 p.inner.lock().await.fence_failed_write();
@@ -29,12 +41,12 @@ impl RecordPartition {
             result
         }).await.map_err(|e|RecordError::OutcomeUnknown(e.to_string()))?
     }
-    async fn replace_group_owned(&self,request:GroupReplace)->Result<GroupReceipt,RecordError>{
+    async fn mutate_group_owned(&self,request:GroupMutation)->Result<GroupReceipt,RecordError>{
         // Keep the guard through error handling; only the unselected object upload
         // releases it, while the owned task retains the writer and admission leases.
         let mut guard=Some(self.inner.lock().await);
         let (completion, pending) = tokio::sync::watch::channel(());
-        let result=std::panic::AssertUnwindSafe(self.replace_group_locked(&mut guard,request,pending)).catch_unwind().await
+        let result=std::panic::AssertUnwindSafe(self.mutate_group_locked(&mut guard,request,pending)).catch_unwind().await
             .unwrap_or_else(|_|Err(RecordError::OutcomeUnknown("group publication unwound".into())));
         if guard.is_none() {guard=Some(self.inner.lock().await);}
         let inner=guard.as_mut().unwrap();
@@ -51,20 +63,33 @@ impl RecordPartition {
         drop(completion);
         result
     }
-    async fn replace_group_locked<'a>(&'a self,guard:&mut Option<tokio::sync::MutexGuard<'a,Inner>>,request:GroupReplace,pending:tokio::sync::watch::Receiver<()>)->Result<GroupReceipt,RecordError>{
+    async fn mutate_group_locked<'a>(&'a self,guard:&mut Option<tokio::sync::MutexGuard<'a,Inner>>,request:GroupMutation,pending:tokio::sync::watch::Receiver<()>)->Result<GroupReceipt,RecordError>{
         let inner=guard.as_mut().unwrap();
         if !inner.healthy{return Err(RecordError::RecoveryRequired);}
         inner.observe_time()?;
-        let replay=inner.state.groups.as_ref().is_some_and(|g|g.receipt(&request.operation_id).is_some());
+        if matches!(request, GroupMutation::Withdraw(_)) && (inner.remote.is_some() || inner.archive.is_some()) {
+            return Err(RecordError::Rejected("group withdrawal requires local storage without archival".into()));
+        }
+        let replay=inner.state.groups.as_ref().is_some_and(|g|g.receipt(request.operation_id()).is_some());
         if !replay && maintenance::has_expired_operations(&inner.state,current_epoch()) {return Err(inner.request_checkpoint("expired_group_receipts"));}
-        let decision=match group_plan::prepare(&inner.state,&inner.config,request,current_epoch(),inner.evaluation_time_ms)? {
-            group_plan::Plan::Replay(r)=>return Ok(r),group_plan::Plan::Replace(d)=>d,
+        let epoch = current_epoch();
+        let now = inner.evaluation_time_ms;
+        let plan = match request {
+            GroupMutation::Replace(request) => group_plan::prepare(&inner.state, &inner.config, request, epoch, now)?,
+            GroupMutation::Withdraw(request) => group_plan::prepare_withdrawal(&inner.state, &inner.config, request, epoch, now)?,
+        };
+        let entry = match plan {
+            group_plan::Plan::Replay(receipt) => return Ok(receipt),
+            group_plan::Plan::Replace(decision) => Entry::GroupApplied(decision),
+            group_plan::Plan::Withdraw(decision) => Entry::GroupWithdrawal(decision),
         };
         if inner.maintenance_requested.is_some_and(|cause| cause != cache_merge::EARLY_CAUSE){return Err(RecordError::Busy);}
-        let entry = Entry::GroupApplied(decision);
         let payload = encode_entry(&entry)?;
-        let Entry::GroupApplied(decision) = entry else { unreachable!() };
-        let prepared = group_plan::Prepared::new(&inner.state, decision, inner.snapshot_bytes)?;
+        let prepared = match entry {
+            Entry::GroupApplied(decision) => group_plan::Prepared::new(&inner.state, decision, inner.snapshot_bytes)?,
+            Entry::GroupWithdrawal(decision) => group_plan::Prepared::withdrawal(&inner.state, decision, inner.snapshot_bytes)?,
+            _ => unreachable!("group plan produces only group entries"),
+        };
         let seq = prepared.stored.receipt.seq;
         let stored = if inner.supports_queryable_tail() {
             checkpoint_codec::storage_bound(&inner.state, inner.snapshot_bytes)?.map(|base| {
@@ -178,8 +203,7 @@ impl replay::Context<'_>{
         #[cfg(test)] if self.fail_publication_stage!=0{return Err(RecordError::DurablePending(seq));}
         Ok(())
     }
-    pub(super) async fn replay_group(&mut self,d:group_plan::Decision,publish_native:bool)->Result<(),RecordError>{
-        let prepared = group_plan::Prepared::new(self.state, d, *self.snapshot_bytes)?;
+    pub(super) async fn replay_group(&mut self,prepared:group_plan::Prepared,publish_native:bool)->Result<(),RecordError>{
         let seq = prepared.stored.receipt.seq;
         let (growth, updates) = group_index_growth(&prepared, self.config)?;
         if growth>0&&!self.index.can_admit(growth,updates).await {if !publish_native{self.index.flush_replayed_native().await?;}self.stage_stable_tail().await?;}
@@ -373,10 +397,56 @@ mod tests {
     #[ignore = "invoked by group WAL crash parent"]
     async fn group_wal_crash_worker(){
         let root=PathBuf::from(std::env::var("ANYSEEK_GROUP_CRASH_ROOT").unwrap());
-        let p=RecordPartition::create(&root,super::super::tests::config()).await.unwrap();
-        let _=p.replace_group(request("crash",0,&["a","b"])).await;
+        let config = super::super::tests::config();
+        if std::env::var_os("ANYSEEK_GROUP_CRASH_WITHDRAW").is_some() {
+            let p = RecordPartition::open(&root, config.max_journal_bytes).await.unwrap();
+            let _ = p.withdraw_group(crash_withdrawal()).await;
+        } else {
+            let p = RecordPartition::create(&root, config).await.unwrap();
+            let _ = p.replace_group(request("crash", 0, &["a", "b"])).await;
+        }
         panic!("crash hook was not reached");
     }
+    fn crash_withdrawal() -> GroupWithdrawal {
+        GroupWithdrawal {
+            operation_id: OperationId::new("withdraw-at-crash".into()),
+            group_id: "group".into(),
+            expected_group_version: 1,
+            record_ids: vec!["b".into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn group_wal_withdrawal_recovers_receipt_and_preserves_retained_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("records");
+        let config = super::super::tests::config();
+        let p = RecordPartition::create(&path, config.clone()).await.unwrap();
+        p.replace_group(request("seed-withdrawal", 0, &["a", "b", "c"])).await.unwrap();
+        let retained = serde_json::to_value(p.get("a").await.unwrap().unwrap()).unwrap();
+        p.compact_journal().await.unwrap();
+        p.finish_service_shutdown().await.unwrap();
+        drop(p);
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "record::group_write::tests::group_wal_crash_worker", "--ignored", "--nocapture"])
+            .env("ANYSEEK_GROUP_CRASH_ROOT", &path)
+            .env("ANYSEEK_GROUP_CRASH_WITHDRAW", "1")
+            .output().unwrap();
+        assert_eq!(output.status.code(), Some(72), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let reopened = RecordPartition::open(&path, config.max_journal_bytes).await.unwrap();
+        let receipt = reopened.withdraw_group(crash_withdrawal()).await.unwrap();
+        assert_eq!((receipt.seq, receipt.group_version, receipt.record_count), (2, 2, 2));
+        assert!(reopened.get("b").await.unwrap().is_none());
+        assert_eq!(serde_json::to_value(reopened.get("a").await.unwrap().unwrap()).unwrap(), retained);
+        assert_eq!(reopened.search("alpha".into(), None, SearchMode::Lexical, vec![], 10).await.unwrap().count_total, 2);
+        let members = reopened.read_groups(groups(&["group"]), read_deadline()).await.unwrap();
+        assert_eq!(members.visible_seq, 2);
+        assert_eq!(member_versions(&members.groups[0]), [("a", 1), ("c", 1)]);
+        reopened.finish_service_shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn group_wal_process_exit_recovers_single_decision(){
         let temp=tempfile::tempdir().unwrap();let path=temp.path().join("records");

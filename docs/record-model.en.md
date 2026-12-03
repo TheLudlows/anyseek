@@ -17,6 +17,7 @@ Before sending, save the complete `operation_id` and semantic request. An identi
 | Result | Semantics and action |
 | --- | --- |
 | Applied `/batch` item or group replacement receipt | A local collection with archiving disabled confirms a durable commit visible to ordinary queries. Archive-enrolled and S3 collections wait for both indexes to publish. [Progress and retries](../anyseek/src/server/README.en.md#index-progress-and-query-visibility) |
+| Group withdrawal receipt | A local collection with archiving disabled confirms a durable, visible removal at one group version. Retained members keep their Record versions. [Group withdrawal](../anyseek/src/server/README.en.md#withdraw-selected-members) |
 | Low-level Rust `write` and `write_batch` | Wait for both indexes to publish before confirming. |
 | rejected / conflict / busy | Validation, precondition, or admission for this attempt. It leaves any earlier unknown outcome unresolved. |
 | outcome_unknown | Persistence or response outcome is unknown. Look up or retry with the original identity after recovery. |
