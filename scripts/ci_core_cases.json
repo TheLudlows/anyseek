@@ -10,7 +10,7 @@
   "server::record_service::event_time_tests::event_time_public_handoffs_keep_point_observed_expiry_after_rollback",
   "server::record_service::event_time_tests::ordinary_query_handoff_rejects_a_hit_that_expired_after_headers",
   "server::record_service::event_time_tests::ordinary_queries_see_batch_receipts_before_indexes_publish",
-  "server::record_service::event_time_tests::http_and_sdk_group_replacement_confirm_complete_cuts_with_paused_indexes",
+  "server::record_service::event_time_tests::http_and_sdk_group_mutations_confirm_complete_cuts_with_paused_indexes",
   "server::record_service::tests::group_http_replaces_replays_clears_and_preserves_independent_writes",
   "server::record_service::tests::group_http_rejects_invalid_requests_conflicts_and_other_credentials",
   "server::record_service::event_time_tests::event_time_vector_stringset_work_counts_tail_and_sealed_tags",
