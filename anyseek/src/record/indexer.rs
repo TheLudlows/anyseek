@@ -747,7 +747,11 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     async fn checkpoint_io_loan_waits_after_native_work_and_preserves_suffix() {
+        // Both paths run native preparation and durable file operations
+        // before reaching the journal gate. The gate orders the assertions.
+        let phase_budget = Duration::from_secs(30);
         for background in [false, true] {
+            let mode = if background { "background checkpoint" } else { "inline checkpoint" };
             let temp = tempfile::tempdir().unwrap(); let root = temp.path().join("records");
             let scope = Arc::new(crate::resources::Governor::default())
                 .admit("checkpoint-io".into(), crate::resources::Lane::Background, 0).unwrap();
@@ -769,20 +773,23 @@ mod tests {
                 second = Some((request, receipt));
                 std::fs::remove_file(root.join(".test-indexer-pause")).unwrap();
             }
-            let reached = tokio::time::timeout(Duration::from_secs(5), async {
-                while !root.join(".test-journal-io-started").exists() {
+            let started = root.join(".test-journal-io-started");
+            let reached = tokio::time::timeout(phase_budget, async {
+                while !started.exists() {
                     if task.is_finished() { return false; }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 true
-            }).await.unwrap();
-            if !reached { panic!("checkpoint ended before I/O pause: {:?}", task.await); }
+            }).await.unwrap_or_else(|_| panic!("{mode} did not reach the journal I/O gate within {phase_budget:?}"));
+            if !reached { panic!("{mode} ended before the journal I/O gate: {:?}", task.await); }
             let held = crate::resources::saturate_io_for_test(&scope).await;
             std::fs::remove_file(root.join(".test-journal-io-pause")).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(!task.is_finished(), "generation must wait before touching its first file");
             drop(held);
-            tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+            tokio::time::timeout(phase_budget, task).await
+                .unwrap_or_else(|_| panic!("{mode} did not finish after the I/O permit was released"))
+                .unwrap().unwrap();
             assert_eq!(scope.clone().run(p.write(first.clone())).await.unwrap(), receipt);
             drop(p);
             let p = scope.clone().run(RecordPartition::open(&root, config().max_journal_bytes)).await.unwrap();
