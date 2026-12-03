@@ -703,6 +703,7 @@ impl Reference {
                     Entry::Applied(op) if share_creates => maintenance::apply_proven_create(&mut replayed, live, &op),
                     Entry::Applied(op)=>apply(&mut replayed,&op),
                     Entry::GroupApplied(d)=>group_plan::apply(&mut replayed,d,state_bytes),
+                    Entry::GroupWithdrawal(d)=>group_plan::apply_withdrawal(&mut replayed,d,state_bytes),
                     Entry::Expired(event)=>temporal::apply(&mut replayed,&event),
                     Entry::HistoryTrim(event)=>history::apply_trim(&mut replayed,&config.history,&event),
                     Entry::Anchor(_)|Entry::Checkpoint{..}=>Err(storage("authority in WAL suffix")),

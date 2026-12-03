@@ -42,7 +42,7 @@ use anyseek::{
     record::{
         EventTimeError, EventTimeResult, OperationId, RecordConfig, RecordCursor, RecordError, RecordPartition, RecordQuery,
         TimeMixedQuery, TimeVectorQuery, TimeVectorResult,
-        RecordWrite, DataOutputPermit, S3CompatibleRecordConfig, IndependentItem, GroupRead, GroupReadResult, GroupReplace,
+        RecordWrite, DataOutputPermit, S3CompatibleRecordConfig, IndependentItem, GroupMutation, GroupRead, GroupReadResult, GroupReplace, GroupWithdrawal,
     },
     vector::{Inference, Precision, Quantization},
     vector_similarity::{AnnMode, VectorSimilarity},
@@ -1108,17 +1108,35 @@ async fn replace_group(
     State(s): State<Arc<Service>>, headers: HeaderMap, Path(id): Path<String>, bytes: Bytes,
 ) -> Result<Response, Error> {
     let request: GroupReplace = parse(&bytes)?;
+    perform_group_mutation(s, headers, id, GroupMutation::Replace(request)).await
+}
+
+const GROUP_WITHDRAW_PATH: &str = "/api/v1/index/{id}/group/withdraw";
+
+async fn withdraw_group(
+    State(s): State<Arc<Service>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    bytes: Bytes,
+) -> Result<Response, Error> {
+    let request: GroupWithdrawal = parse(&bytes)?;
+    perform_group_mutation(s, headers, id, GroupMutation::Withdraw(request)).await
+}
+
+async fn perform_group_mutation(
+    s: Arc<Service>, headers: HeaderMap, id: String, mutation: GroupMutation,
+) -> Result<Response, Error> {
     let key = s.authenticate(&headers).await?;
     owned(async move {
-        let operation_id = request.operation_id.clone();
-        let receipt = replace_collection_group(&s, key, id, request).await?;
+        let operation_id = mutation.operation_id().clone();
+        let receipt = mutate_collection_group(&s, key, id, mutation).await?;
         response(json!({"atomic":true,"operation_id":operation_id,"receipt":receipt,
             "expires_at":operation_id.expires_at_unix_seconds()}))
     }).await
 }
 
-async fn replace_collection_group(
-    s: &Arc<Service>, key: String, id: String, request: GroupReplace,
+async fn mutate_collection_group(
+    s: &Arc<Service>, key: String, id: String, mutation: GroupMutation,
 ) -> Result<anyseek::record::GroupReceipt, Error> {
     let gate = s.write_gate.clone().read_owned().await;
     let partition = s.record(&key, &id).await?;
@@ -1128,7 +1146,7 @@ async fn replace_collection_group(
         let _gate = gate;
         #[cfg(feature = "fault-injection")]
         pause_authorized_for_test(&pause_collection).await?;
-        partition.replace_group(request).await
+        partition.mutate_group(mutation).await
     }).await?;
     result.map_err(Into::into)
 }
@@ -2360,6 +2378,7 @@ pub fn router(service: Arc<Service>) -> Router {
         .route("/api/v1/index/{id}/iterator", post(iterate))
         .route("/api/v1/index/{id}/batch", post(batch))
         .route("/api/v1/index/{id}/group/replace", post(replace_group))
+        .route(GROUP_WITHDRAW_PATH, post(withdraw_group))
         .route(GROUP_READ_PATH, post(read_groups))
         .route("/api/v1/index/{id}/group", get(group_version))
         .route("/api/v1/index/{id}/delete-plan", post(deletion_plan))
@@ -4138,6 +4157,14 @@ fn openapi_document() -> Value {
         "operation_id":{"$ref":"#/components/schemas/OperationId"},"group_id":{"type":"string","description":"Opaque business group ID within this collection."},
         "expected_group_version":{"type":"integer","minimum":0,"description":"Use 0 only when the group has never existed. Empty groups keep their version."},
         "records":{"type":"array","items":{"$ref":"#/components/schemas/GroupRecord"},"description":"Complete replacement membership; empty clears the group. Bounds apply to the expanded old plus new work."}}}));
+    schemas.insert("GroupWithdrawal".into(),json!({"type":"object","additionalProperties":false,
+        "required":["operation_id","group_id","expected_group_version","record_ids"],
+        "properties":{
+            "operation_id":{"$ref":"#/components/schemas/OperationId"},
+            "group_id":{"type":"string","minLength":1,"maxLength":256},
+            "expected_group_version":{"type":"integer","minimum":1},
+            "record_ids":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1}}
+        }}));
     schemas.insert("GroupReceipt".into(),json!({"type":"object","required":["seq","group_id","group_version","record_count"],"properties":{
         "seq":{"type":"integer","minimum":0},"group_id":{"type":"string"},"group_version":{"type":"integer","minimum":1},"record_count":{"type":"integer","minimum":0}}}));
     let mut paths = serde_json::Map::new();
@@ -4186,6 +4213,7 @@ fn openapi_document() -> Value {
             Some(json!({"$ref":"#/components/schemas/EntityCheckpointRequest"}))),
         ("/api/v1/index/{id}/ingest", "get", "Record committed_seq and asynchronous lexical_seq/vector_seq", None),
         ("/api/v1/index/{id}/group/replace","post","Replace a complete Record group atomically; retry the same operation identity and payload",Some(json!({"$ref":"#/components/schemas/GroupReplace"}))),
+        (GROUP_WITHDRAW_PATH,"post","Atomically withdraw group members in local storage without archival",Some(json!({"$ref":"#/components/schemas/GroupWithdrawal"}))),
         (GROUP_READ_PATH, "post", "Read complete groups at one Record cut within a collection", Some(json!({
             "type":"object", "additionalProperties":false, "required":["group_ids"], "properties":{
                 "group_ids":{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}},
@@ -4357,7 +4385,7 @@ fn openapi_document() -> Value {
             params.push(json!({"name":"group_id","in":"query","required":true,"schema":{"type":"string"}}));
             operation["responses"]["200"]=json!({"description":"Current group version","content":{"application/json":{"schema":{"type":"object","required":["group_id","group_version"],"properties":{"group_id":{"type":"string"},"group_version":{"type":"integer","minimum":1}}}}}});
         }
-        if path.ends_with("/group/replace") {
+        if path.ends_with("/group/replace") || path == GROUP_WITHDRAW_PATH {
             operation["responses"]["200"]=json!({"description":"Durable and searchable atomic group receipt; replay returns the original receipt","content":{"application/json":{"schema":{"type":"object","required":["atomic","operation_id","receipt","expires_at"],"properties":{"atomic":{"const":true},"operation_id":{"$ref":"#/components/schemas/OperationId"},"receipt":{"$ref":"#/components/schemas/GroupReceipt"},"expires_at":{"type":"integer"}}}}}});
         }
         if path == GROUP_READ_PATH {

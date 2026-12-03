@@ -17,6 +17,7 @@ HTTP 请求、字段、配额和操作示例以[服务指南](../anyseek/src/ser
 | 结果 | 语义与处理 |
 | --- | --- |
 | `/batch` 的 applied 项、整组替换回执 | 无归档的本地集合在持久提交且普通查询可见后确认成功。归档和 S3 集合等待两路索引发布。[进度与重试](../anyseek/src/server/README.md#索引进度与查询可见性) |
+| 组成员撤回回执 | 无归档的本地集合在同一组版本完成持久且可见的撤回，保留成员的 Record 版本不变。[撤回指定成员](../anyseek/src/server/README.md#撤回指定成员) |
 | 低层 Rust `write` 和 `write_batch` | 保留等两路索引发布后返回的接口契约。 |
 | rejected / conflict / busy | 描述本次校验、条件或准入结果；不解除早先未知状态 |
 | outcome_unknown | 持久化或响应结果不明确；恢复后以原身份查账/重试 |

@@ -30,7 +30,8 @@ mod output;
 mod point;
 pub use output::DataOutputPermit;
 mod group_plan;
-pub use group_plan::{GroupReplace,GroupRecord,GroupReceipt};
+pub use group_plan::{GroupReplace,GroupRecord,GroupReceipt,GroupWithdrawal};
+pub(crate) use group_plan::GroupMutation;
 mod group_read;
 pub use group_read::{GroupRead, GroupReadResult, GroupSnapshot};
 mod group_write;
@@ -337,6 +338,8 @@ enum Entry {
     Applied(Applied),
     #[serde(rename = "RecordGroupAppliedV1")]
     GroupApplied(group_plan::Decision),
+    #[serde(rename = "RecordGroupWithdrawalV1")]
+    GroupWithdrawal(group_plan::WithdrawalDecision),
     #[serde(rename = "RecordExpiredV13")]
     Expired(temporal::Expiration),
     #[serde(rename = "RecordHistoryTrimV14")]
@@ -583,6 +586,7 @@ impl RemotePersistence {
                     format!("{}:{}", applied.request.operation_id.epoch, applied.request.operation_id.nonce),
                 ),
                 Entry::GroupApplied(d) => (d.receipt.seq,format!("{}:{}",d.operation_id.epoch,d.operation_id.nonce)),
+                Entry::GroupWithdrawal(d) => (d.receipt.seq,format!("{}:{}",d.operation_id.epoch,d.operation_id.nonce)),
                 Entry::Expired(event) => (event.seq, format!("system:expired:{}", event.seq)),
                 Entry::Checkpoint { .. } | Entry::Anchor(_) | Entry::HistoryTrim(_) =>
                     return Err(RecordError::RecoveryRequired),
@@ -1537,6 +1541,7 @@ impl RecordPartition {
             match entry {
                 Entry::Applied(applied) => apply(&mut state, &applied)?,
                 Entry::GroupApplied(d) => group_plan::apply(&mut state,d,state_bytes)?,
+                Entry::GroupWithdrawal(d) => group_plan::apply_withdrawal(&mut state,d,state_bytes)?,
                 Entry::Expired(event) => temporal::apply(&mut state, &event)?,
                 Entry::HistoryTrim(trim) => history::apply_trim(&mut state,&config.history,&trim)?,
                 Entry::Checkpoint { .. } | Entry::Anchor(_) => {

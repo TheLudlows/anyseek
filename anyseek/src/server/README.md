@@ -145,6 +145,12 @@ HTTP 非 2xx 表示请求级失败。收到 HTTP 200 后，逐项检查 `results
 
 组接口使用 `apikey` 服务凭据和 `X-AnySeek-Tenant` 命名空间，请求作用于该租户的当前集合代次。`/batch` 返回 `atomic: false`，已有组成员的归属仍由整组替换管理。
 
+### 撤回指定成员
+
+在关闭归档的本地集合中，使用 `POST /api/v1/index/{id}/group/withdraw` 或 Rust `LocalEngine::withdraw_group`。请求传入 `operation_id`、`group_id`、`expected_group_version` 和 `record_ids`，最多选择 64 个不同的当前成员，至少选择一个。所有指定成员在同一版本撤回，保留记录的内容、版本和时间戳不变。组版本过期或指定 ID 不属于当前成员时，整次请求返回 `conflict`。
+
+回执的 `record_count` 是操作后组内剩余的成员数。使用相同操作 ID 和原请求重试可取回原回执。WAL 以 `RecordGroupWithdrawalV1` 写入本次修改的墓碑。重开、恢复或核验含此记录的备份时，应使用支持该记录的版本。
+
 ### 同切点组读
 
 `POST /api/v1/index/{id}/group/read` 和 Rust `LocalEngine::read_groups` 可一次读取 1 至 16 个不同的组。HTTP 请求形如 `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`。`fields` 为空或省略时返回配置为 `store` 的全部字段。单个 ID 最多 256 字节。最多选择 128 个成员，原始有效记录合计及编码后的响应各限 8 MiB。超出任何界限，整次请求失败。

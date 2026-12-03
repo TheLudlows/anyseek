@@ -297,15 +297,38 @@ def main():
             group_view('roundnext', ['round-a', 'round-c'], first_seq + 1)
             call('GET', groups + '/doc/round-b', status=404)
             assert call('POST', groups + '/query', {'query': 'roundprior'})['count_total'] == 0
-            withdrawal = group(2, [], '')
-            withdrawn = call('POST', replace, withdrawal)
-            assert withdrawn['receipt']['record_count'] == 0
-            assert withdrawn['receipt']['group_version'] == 3
+            retained = call('GET', groups + '/doc/round-c')
+            withdraw = groups + '/group/withdraw'
+            partial = {'operation_id': operation(), 'group_id': 'round',
+                       'expected_group_version': 2, 'record_ids': ['round-a']}
+            partial_result = call('POST', withdraw, partial)
+            assert partial_result['receipt'] == {
+                'group_id': 'round', 'group_version': 3, 'seq': first_seq + 2, 'record_count': 1,
+            }
+            assert call('GET', groups + '/doc/round-c') == retained
+            call('GET', groups + '/doc/round-a', status=404)
             restart()
-            assert call('POST', replace, withdrawal) == withdrawn
-            group_view('roundnext', [], first_seq + 2)
-            assert call('GET', groups + '/group?group_id=round')['group_version'] == 3
-            print('PASS group HTTP: replace, lost response replay, withdrawal, reopen and both index watermarks')
+            assert call('POST', withdraw, partial) == partial_result
+            group_view('roundnext', ['round-c'], first_seq + 2)
+            group_backup = call('POST', groups + '/backup', {'operation_id': operation()})
+            restored = '/api/v1/index/restored-group'
+            call('POST', '/api/v1/restore', {'operation_id': operation(),
+                'collection_id': 'restored-group', 'backup_id': group_backup['backup_id']})
+            assert call('POST', restored + '/group/withdraw', partial) == partial_result
+            assert call('GET', restored + '/doc/round-c') == retained
+            call('GET', restored + '/doc/round-a', status=404)
+            assert {hit['record']['record_id'] for hit in call('POST', restored + '/query', {
+                'query': 'roundnext'})['hits']} == {'round-c'}
+
+            clear = group(3, [], '')
+            cleared = call('POST', replace, clear)
+            assert cleared['receipt']['record_count'] == 0
+            assert cleared['receipt']['group_version'] == 4
+            restart()
+            assert call('POST', replace, clear) == cleared
+            group_view('roundnext', [], first_seq + 3)
+            assert call('GET', groups + '/group?group_id=round')['group_version'] == 4
+            print('PASS group HTTP: replacement, lost receipt replay, partial withdrawal, backup restore, clear and reopen')
 
             if args.faults:
                 import http.client

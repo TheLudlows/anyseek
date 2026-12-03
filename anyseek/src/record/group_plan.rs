@@ -20,6 +20,34 @@ pub struct GroupReplace {
     pub expected_group_version: u64,
     pub records: Vec<GroupRecord>,
 }
+/// Atomically withdraw exact members from the current version of a group.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupWithdrawal {
+    /// The original retry identity for this exact request.
+    pub operation_id: OperationId,
+    /// Group owned by the authorized collection.
+    pub group_id: String,
+    /// Version of the group when the caller selected the members.
+    pub expected_group_version: u64,
+    /// Distinct IDs of members to remove in the same commit.
+    pub record_ids: Vec<String>,
+}
+
+pub(crate) enum GroupMutation {
+    Replace(GroupReplace),
+    Withdraw(GroupWithdrawal),
+}
+
+impl GroupMutation {
+    pub(crate) fn operation_id(&self) -> &OperationId {
+        match self {
+            Self::Replace(request) => &request.operation_id,
+            Self::Withdraw(request) => &request.operation_id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupReceipt {
     pub seq: u64,
@@ -41,6 +69,19 @@ pub(super) struct Decision {
     pub observed_epoch:u64,
     pub observed_time_ms:u64,
 }
+
+/// The remaining membership is derived from the previous head at replay.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WithdrawalDecision {
+    pub operation_id: OperationId,
+    pub request_digest: [u8; 32],
+    pub receipt: GroupReceipt,
+    pub records: Vec<Record>,
+    pub observed_epoch: u64,
+    pub observed_time_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredReceipt {
@@ -97,7 +138,11 @@ impl Groups {
         self.receipts.push(receipt);
     }
 }
-pub(super) enum Plan { Replay(GroupReceipt), Replace(Decision) }
+pub(super) enum Plan {
+    Replay(GroupReceipt),
+    Replace(Decision),
+    Withdraw(WithdrawalDecision),
+}
 pub(super) const MAX_MEMBERS:usize=64;
 const MAX_BYTES:usize=4*1024*1024;
 
@@ -105,13 +150,7 @@ pub(super) fn prepare(state:&State, config:&RecordConfig, request:GroupReplace,
     wall_epoch:u64, now:u64)->Result<Plan,RecordError> {
     let empty = Groups::default();
     let groups = state.groups.as_ref().unwrap_or(&empty);
-    let epoch=wall_epoch.max(state.epoch_watermark);
-    if request.operation_id.epoch>epoch || request.operation_id.epoch.saturating_add(1)<epoch {
-        return Err(RecordError::OperationExpired);
-    }
-    if request.group_id.is_empty() || request.group_id.len()>256 || request.operation_id.nonce.is_empty() {
-        return Err(RecordError::Rejected("invalid group or operation identity".into()));
-    }
+    let epoch = request_epoch(state, &request.operation_id, &request.group_id, wall_epoch)?;
     if request.records.len()>MAX_MEMBERS || checkpoint_codec::json_length(&request)?>MAX_BYTES {
         return Err(RecordError::Rejected("group request budget exceeded".into()));
     }
@@ -148,20 +187,116 @@ pub(super) fn prepare(state:&State, config:&RecordConfig, request:GroupReplace,
     let writes=request.records.iter().map(|r|(r.record_id.clone(),Some(r.document.clone()),r.temporal.clone()))
         .chain(removed.into_iter().map(|id|(id,None,None)));
     for (id,document,temporal) in writes {
-        let previous=state.records.load(&id)?;
-        let previous=previous.as_deref();
         let write=RecordWrite{operation_id:request.operation_id.clone(),record_id:id,expected:ExpectedVersion::Any,document,vector_patch:None,temporal};
-        let input=mutation::Input{checkpoint_storage:None,previous,operation:None,seq:state.seq,epoch_watermark:epoch,time_watermark_ms:state.time_watermark_ms,
-            record_count:state.records.len(),operation_count:state.operations.len(),ttl_count:ttl};
-        let _request_plan=mutation::reserve_request(&write)?;
-        let mutation::PlannedRecord { record, .. } = mutation::prepare_record(&input,config,write,epoch,now)?;
-        ttl=ttl-usize::from(previous.is_some_and(temporal::live_ttl))+usize::from(temporal::live_ttl(&record));
-        records.push(record);
+        records.push(plan_record(state, config, write, epoch, now, &mut ttl)?);
     }
     Ok(Plan::Replace(Decision{request_digest:request_digest(&request)?,operation_id:request.operation_id,members,receipt,records,observed_epoch:epoch,observed_time_ms:now}))
 }
 
-fn request_digest(request:&GroupReplace)->Result<[u8;32],RecordError>{
+fn request_epoch(state: &State, id: &OperationId, group: &str, wall_epoch: u64) -> Result<u64, RecordError> {
+    let epoch = wall_epoch.max(state.epoch_watermark);
+    if id.epoch > epoch || id.epoch.saturating_add(1) < epoch {
+        return Err(RecordError::OperationExpired);
+    }
+    if group.is_empty() || group.len() > 256 || id.nonce.is_empty() {
+        return Err(RecordError::Rejected("invalid group or operation identity".into()));
+    }
+    Ok(epoch)
+}
+
+fn plan_record(
+    state: &State,
+    config: &RecordConfig,
+    write: RecordWrite,
+    epoch: u64,
+    now: u64,
+    ttl: &mut usize,
+) -> Result<Record, RecordError> {
+    let previous = state.records.load(&write.record_id)?;
+    let previous = previous.as_deref();
+    let input = mutation::Input {
+        checkpoint_storage: None,
+        previous,
+        operation: None,
+        seq: state.seq,
+        epoch_watermark: epoch,
+        time_watermark_ms: state.time_watermark_ms,
+        record_count: state.records.len(),
+        operation_count: state.operations.len(),
+        ttl_count: *ttl,
+    };
+    let _request_plan = mutation::reserve_request(&write)?;
+    let mutation::PlannedRecord { record, .. } =
+        mutation::prepare_record(&input, config, write, epoch, now)?;
+    *ttl = *ttl - usize::from(previous.is_some_and(temporal::live_ttl))
+        + usize::from(temporal::live_ttl(&record));
+    Ok(record)
+}
+
+pub(super) fn prepare_withdrawal(
+    state: &State,
+    config: &RecordConfig,
+    request: GroupWithdrawal,
+    wall_epoch: u64,
+    now: u64,
+) -> Result<Plan, RecordError> {
+    let epoch = request_epoch(state, &request.operation_id, &request.group_id, wall_epoch)?;
+    if request.record_ids.is_empty() || request.record_ids.len() > MAX_MEMBERS {
+        return Err(RecordError::Rejected("invalid group withdrawal size".into()));
+    }
+    let group = state.groups.as_ref();
+    let digest = request_digest(&request)?;
+    if state.operation_lookup.contains_key(&request.operation_id) {
+        return Err(RecordError::Conflict("operation identity belongs to an ordinary write".into()));
+    }
+    if let Some(previous) = group.and_then(|g| g.receipt(&request.operation_id)) {
+        return if previous.request_digest == digest {
+            Ok(Plan::Replay(previous.receipt.clone()))
+        } else {
+            Err(RecordError::Conflict("operation identity reused with another group request".into()))
+        };
+    }
+    let head = group.and_then(|g| g.heads.get(&request.group_id))
+        .filter(|head| head.version == request.expected_group_version)
+        .ok_or_else(|| RecordError::Conflict("group version precondition failed".into()))?;
+    let mut removed = BTreeSet::new();
+    for id in request.record_ids {
+        if id.is_empty() || !removed.insert(id) {
+            return Err(RecordError::Rejected("empty or duplicate group member".into()));
+        }
+    }
+    if !removed.is_subset(&head.members) {
+        return Err(RecordError::Conflict("record is not a current group member".into()));
+    }
+    let receipt = GroupReceipt {
+        seq: state.seq.checked_add(1).ok_or_else(|| storage("sequence exhausted"))?,
+        group_id: request.group_id,
+        group_version: head.version.checked_add(1).ok_or_else(|| storage("group version exhausted"))?,
+        record_count: head.members.len() - removed.len(),
+    };
+    let mut ttl = state.records.live_ttl_count();
+    let records = removed.into_iter().map(|id| {
+        let write = RecordWrite {
+            operation_id: request.operation_id.clone(),
+            record_id: id,
+            expected: ExpectedVersion::Any,
+            document: None,
+            vector_patch: None,
+            temporal: None,
+        };
+        plan_record(state, config, write, epoch, now, &mut ttl)
+    }).collect::<Result<Vec<_>, _>>()?;
+    Ok(Plan::Withdraw(WithdrawalDecision {
+        operation_id: request.operation_id,
+        request_digest: digest,
+        receipt,
+        records,
+        observed_epoch: epoch,
+        observed_time_ms: now,
+    }))
+}
+
+fn request_digest(request:&impl Serialize)->Result<[u8;32],RecordError>{
     fn sorted(value:serde_json::Value)->serde_json::Value {
         match value {
             serde_json::Value::Object(map)=>serde_json::Value::Object(map.into_iter().map(|(k,v)|(k,sorted(v))).collect::<BTreeMap<_,_>>().into_iter().collect()),
@@ -175,9 +310,9 @@ impl State {
     pub(super) fn group_publication_revision(&self)->u64 {self.groups.as_ref().map_or(0,|g|g.publication_seq)}
 }
 
-fn validate_decision(state: &State, d: &Decision) -> Result<(), RecordError> {
+fn validate_decision(state: &State, d: &Decision, withdrawal: bool) -> Result<(), RecordError> {
     if state.seq.checked_add(1)!=Some(d.receipt.seq) || d.observed_time_ms<state.time_watermark_ms
-        || d.records.len()>MAX_MEMBERS || d.members.len()!=d.receipt.record_count
+        || d.records.len()>MAX_MEMBERS
         || d.operation_id.nonce.is_empty() || d.receipt.group_id.is_empty() || d.receipt.group_id.len()>256
         || d.operation_id.epoch>d.observed_epoch || d.operation_id.epoch.saturating_add(1)<d.observed_epoch {
         return Err(storage("invalid group decision sequence or bounds"));
@@ -187,13 +322,21 @@ fn validate_decision(state: &State, d: &Decision) -> Result<(), RecordError> {
         || groups.heads.get(&d.receipt.group_id).map_or(0,|h|h.version).checked_add(1)!=Some(d.receipt.group_version) {
         return Err(storage("invalid group decision version or retry identity"));
     }
-    let old=groups.heads.get(&d.receipt.group_id).map(|h|&h.members);
-    let expected:BTreeSet<_>=old.into_iter().flatten().chain(d.members.iter()).cloned().collect();
-    let actual:BTreeSet<_>=d.records.iter().map(|r|r.record_id.clone()).collect();
-    if actual!=expected || actual.len()!=d.records.len() {return Err(storage("group decision omits or duplicates members"));}
+    if !withdrawal {
+        let old = groups.heads.get(&d.receipt.group_id).map(|h| &h.members);
+        let expected: BTreeSet<_> = old.into_iter().flatten().chain(d.members.iter()).collect();
+        let actual: BTreeSet<_> = d.records.iter().map(|r| &r.record_id).collect();
+        if actual.len() != d.records.len() || actual != expected {
+            return Err(storage("group replacement omits members"));
+        }
+    }
+    if d.members.len() != d.receipt.record_count {
+        return Err(storage("group decision has incorrect member count"));
+    }
     for r in &d.records {
         let previous = state.records.find(&r.record_id)?;
-        if previous.as_ref().map_or(Some(1),|old|old.version().checked_add(1))!=Some(r.version)
+        if (withdrawal && (previous.is_none() || groups.owners.get(&r.record_id) != Some(&d.receipt.group_id)))
+            || previous.as_ref().map_or(Some(1),|old|old.version().checked_add(1))!=Some(r.version)
             || r.document.is_some()!=d.members.contains(&r.record_id) || r.expired_at_ms.is_some()
             || r.ingested_at_ms!=if r.document.is_some(){d.observed_time_ms}else{previous.as_ref().map_or(d.observed_time_ms, state_values::CurrentRow::ingested_at_ms)}
             || groups.owners.get(&r.record_id).is_some_and(|g|g!=&d.receipt.group_id)
@@ -226,13 +369,33 @@ fn map_key_bytes(key: &str, has_entries: bool) -> Result<usize, RecordError> {
 }
 
 impl Prepared {
+    pub(super) fn withdrawal(state: &State, decision: WithdrawalDecision, snapshot_bytes: usize) -> Result<Self, RecordError> {
+        let WithdrawalDecision { operation_id, request_digest, receipt, records,
+            observed_epoch, observed_time_ms } = decision;
+        let head = state.groups.as_ref().and_then(|groups| groups.heads.get(&receipt.group_id))
+            .ok_or_else(|| storage("withdrawal has no prior group head"))?;
+        let mut members = head.members.clone();
+        if records.is_empty() || records.len() > MAX_MEMBERS || records.iter().any(|record| {
+            record.document.is_some() || !members.remove(&record.record_id)
+        }) {
+            return Err(storage("invalid group withdrawal decision"));
+        }
+        let decision = Decision { operation_id, request_digest, members, receipt, records,
+            observed_epoch, observed_time_ms };
+        Self::prepare(state, decision, snapshot_bytes, true)
+    }
+
     /// Admit only the changed values and metadata. The writer keeps the same
     /// basis until publication, and every byte delta describes the existing
     /// checkpoint representation, including the first group and map delimiters.
-    pub(super) fn new(state: &State, decision: Decision, mut snapshot_bytes: usize) -> Result<Self, RecordError> {
-        validate_decision(state, &decision)?;
+    pub(super) fn new(state: &State, decision: Decision, snapshot_bytes: usize) -> Result<Self, RecordError> {
+        Self::prepare(state, decision, snapshot_bytes, false)
+    }
+
+    fn prepare(state: &State, decision: Decision, mut snapshot_bytes: usize, withdrawal: bool) -> Result<Self, RecordError> {
+        validate_decision(state, &decision, withdrawal)?;
         let Decision { operation_id, request_digest, members, receipt, records,
-            observed_epoch, observed_time_ms } = decision;
+            observed_epoch, observed_time_ms, .. } = decision;
         let empty = Groups::default();
         let groups = state.groups.as_ref().unwrap_or(&empty);
         if state.groups.is_none() {
@@ -331,6 +494,15 @@ impl Prepared {
 /// Apply an already durable decision during checkpoint/WAL proof replay.
 pub(super) fn apply(state: &mut State, decision: Decision, state_bytes: usize) -> Result<(), RecordError> {
     let prepared = Prepared::new(state, decision, state_bytes)?;
+    install_replayed(state, prepared)
+}
+
+pub(super) fn apply_withdrawal(state: &mut State, decision: WithdrawalDecision, state_bytes: usize) -> Result<(), RecordError> {
+    let prepared = Prepared::withdrawal(state, decision, state_bytes)?;
+    install_replayed(state, prepared)
+}
+
+fn install_replayed(state: &mut State, prepared: Prepared) -> Result<(), RecordError> {
     prepared.admit_containers(state)?;
     prepared.install(state)?;
     Ok(())

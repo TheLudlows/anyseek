@@ -143,6 +143,12 @@ Success returns `atomic: true`, the original operation ID, and a `receipt` with 
 
 Group endpoints use the `apikey` service credential and the `X-AnySeek-Tenant` namespace. The request applies to that tenant's current collection generation. `/batch` returns `atomic: false`. Group replacement manages the ownership of existing group members.
 
+### Withdraw selected members
+
+Use `POST /api/v1/index/{id}/group/withdraw` or Rust `LocalEngine::withdraw_group` for a local collection with archiving disabled. Submit an `operation_id`, `group_id`, `expected_group_version`, and `record_ids` containing 1 to 64 distinct current members. The request removes all selected members at one version and preserves the retained records, including their versions and timestamps. An outdated group version or an ID outside the current membership returns `conflict` and removes nothing.
+
+The receipt's `record_count` is the number of members remaining in the group. Retry the same operation ID and payload to recover the original receipt. The WAL encodes the withdrawal as `RecordGroupWithdrawalV1` with only the changed tombstones. Run a version that recognizes this entry when reopening, recovering, or verifying a backup that contains it.
+
 ### Read groups at one cut
 
 `POST /api/v1/index/{id}/group/read` and Rust `LocalEngine::read_groups` read 1 to 16 distinct groups per call. For example, send `{"group_ids":["turn-2","turn-1"],"fields":["body"]}`. Omitting `fields` or passing an empty list selects all fields configured with `store`. Each ID is at most 256 bytes. The call selects up to 128 members. Both the total size of live source records and the encoded response are capped at 8 MiB. Exceeding any limit fails the entire read.

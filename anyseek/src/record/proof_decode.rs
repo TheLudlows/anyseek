@@ -48,6 +48,8 @@ pub(super) fn bootstrap(bytes:&[u8])->Result<(RecordConfig,State),RecordError>{
 enum Mutation {
     #[serde(rename="RecordGroupAppliedV1")]
     GroupApplied(group_plan::Decision),
+    #[serde(rename="RecordGroupWithdrawalV1")]
+    GroupWithdrawal(group_plan::WithdrawalDecision),
     #[serde(rename="RecordAppliedV16")]
     Applied(Applied),
     #[serde(rename="RecordExpiredV13")]
@@ -59,6 +61,7 @@ pub(super) fn mutation(bytes:&[u8])->Result<Entry,RecordError>{
     Ok(match serde_json::from_slice(bytes).map_err(storage)? {
         Mutation::Applied(op)=>Entry::Applied(op),
         Mutation::GroupApplied(op)=>Entry::GroupApplied(op),
+        Mutation::GroupWithdrawal(op)=>Entry::GroupWithdrawal(op),
         Mutation::Expired(event)=>Entry::Expired(event),
         Mutation::HistoryTrim(event)=>Entry::HistoryTrim(event),
     })

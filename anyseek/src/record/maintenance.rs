@@ -715,6 +715,7 @@ impl SourceProof {
                 }
                 Entry::Applied(op)=>apply(state,&op)?,
                 Entry::GroupApplied(d)=>group_plan::apply(state,d,state_bytes)?,
+                Entry::GroupWithdrawal(d)=>group_plan::apply_withdrawal(state,d,state_bytes)?,
                 Entry::Expired(event)=>temporal::apply(state,&event)?,
                 Entry::HistoryTrim(event)=>history::apply_trim(state,&config.history,&event)?,
                 _=>return Err(storage("unexpected captured source authority")),

@@ -1279,7 +1279,7 @@ async fn assert_ordinary_write_cut(app: &Router, sdk: &local::LocalEngine, cut: 
 }
 
 #[tokio::test]
-async fn http_and_sdk_group_replacement_confirm_complete_cuts_with_paused_indexes() {
+async fn http_and_sdk_group_mutations_confirm_complete_cuts_with_paused_indexes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("catalog");
     let service = open(&root).await;
@@ -1319,12 +1319,26 @@ async fn http_and_sdk_group_replacement_confirm_complete_cuts_with_paused_indexe
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["receipt"]["seq"], 3);
     assert_ordinary_write_cut(&app, &sdk, 3, &[("d", 2, "alpha http"), ("e", 1, "alpha final")]).await;
+    let withdrawal = GroupWithdrawal {
+        operation_id: OperationId::new("withdraw".into()),
+        group_id: "g".into(),
+        expected_group_version: 3,
+        record_ids: vec!["d".into()],
+    };
+    let receipt = tokio::time::timeout(Duration::from_secs(5),
+        sdk.withdraw_group("tenant", "window", withdrawal.clone())).await.unwrap().unwrap();
+    assert_eq!((receipt.seq, receipt.group_version, receipt.record_count), (4, 4, 1));
+    assert_ordinary_write_cut(&app, &sdk, 4, &[("e", 1, "alpha final")]).await;
+    let (status, response) = namespace_api(&app, "POST", "/api/v1/index/window/group/withdraw",
+        "tenant", Some(serde_json::to_value(withdrawal).unwrap())).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["receipt"], serde_json::to_value(receipt).unwrap());
     let progress = partition.committed_progress().await;
-    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(3), 1, 1));
+    assert_eq!((progress.committed_seq, progress.lexical_seq, progress.vector_seq), (Some(4), 1, 1));
     for lane in lanes {
         std::fs::remove_file(directory.join(format!(".test-{lane}-consumer-pause"))).unwrap();
     }
-    wait_index_cut(&partition, 3).await;
+    wait_index_cut(&partition, 4).await;
     drop((partition, sdk, app));
     service.shutdown().wait().await.unwrap();
 }

@@ -86,7 +86,7 @@ impl Delta {
                         digest.push(&piece)?;
                         writer.push(&piece)?;
                     }
-                    Entry::GroupApplied(_) => {
+                    Entry::GroupApplied(_) | Entry::GroupWithdrawal(_) => {
                         grouped = true;
                         let piece = BTreeMap::from([("event", &entry)]);
                         digest.push(&piece)?;
@@ -143,7 +143,7 @@ impl Delta {
                 let entry: Entry = snapshot_json::from_value(object.remove("event")
                     .ok_or_else(|| invalid("missing delta event"))?).map_err(storage)?;
                 if !(matches!(entry, Entry::Expired(_) | Entry::HistoryTrim(_))
-                    || self.frames.format == 9 && matches!(entry, Entry::GroupApplied(_))) {
+                    || self.frames.format == 9 && matches!(entry, Entry::GroupApplied(_) | Entry::GroupWithdrawal(_))) {
                     return Err(invalid("invalid delta maintenance entry"));
                 }
                 entry

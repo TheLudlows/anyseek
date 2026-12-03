@@ -199,6 +199,7 @@ fn replay(config: &RecordConfig, state: &mut State, frame: &[u8]) -> Result<(), 
     match entry {
         Entry::Applied(op) => apply(state, &op),
         Entry::GroupApplied(decision) => group_plan::apply(state, decision, state_bytes),
+        Entry::GroupWithdrawal(decision) => group_plan::apply_withdrawal(state, decision, state_bytes),
         Entry::Expired(event) => temporal::apply(state, &event),
         Entry::HistoryTrim(trim) => history::apply_trim(state, &config.history, &trim),
         _ => Err(storage("archive suffix contains a new checkpoint")),

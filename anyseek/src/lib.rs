@@ -66,7 +66,7 @@ pub mod server;
 
 /// In-process access to a local AnySeek catalog and record collections.
 pub mod sdk {
-    pub use crate::record::{EntityRecall, EventTimeResult, GroupReceipt, GroupReplace, OperationId, TimeVectorResult};
+    pub use crate::record::{EntityRecall, EventTimeResult, GroupReceipt, GroupReplace, GroupWithdrawal, OperationId, TimeVectorResult};
     pub use crate::server::api_types::{CreateIndexRequest, EventTimeRequest, SearchRequestObject, TimeAnnRequest, TimeEntityRecall, TimeEntityRequest, TimeTextRequest, TimeVectorRecall, TimeVectorRequest};
     pub use crate::search::{TimeEntityRrfOptions, TimeRrfOptions};
     pub use crate::server::record_service::local::*;

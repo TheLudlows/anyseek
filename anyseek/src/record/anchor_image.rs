@@ -108,6 +108,7 @@ impl Image {
             match entry {
                 Entry::Applied(applied) => apply(state, &applied),
                 Entry::GroupApplied(d) => group_plan::apply(state,d,state_bytes),
+                Entry::GroupWithdrawal(d) => group_plan::apply_withdrawal(state,d,state_bytes),
                 Entry::Expired(event) => temporal::apply(state, &event),
                 Entry::HistoryTrim(event) => history::apply_trim(state, &config.history, &event),
                 Entry::Anchor(_) | Entry::Checkpoint { .. } => Err(storage("authority in state delta")),
