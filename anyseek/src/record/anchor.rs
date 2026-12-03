@@ -830,14 +830,26 @@ impl Reference {
         if state.seq!=manifest.seq{return Err(storage("archive anchor sequence mismatch"));}
         Ok((config,state,config_owner))
     }
-    pub(super) async fn load(&self,root:&Path,authority_budget:u64)->Result<Loaded,RecordError>{
-        self.load_inner(root, authority_budget, false).await
+    pub(super) async fn load(&self, root: &Path, authority_budget: u64) -> Result<Loaded, RecordError> {
+        self.load_inner(root, authority_budget, false, None).await
     }
-    pub(super) async fn load_local(&self, root: &Path, authority_budget: u64) -> Result<Loaded, RecordError> {
-        self.load_inner(root, authority_budget, true).await
+    pub(super) async fn load_local(
+        &self,
+        root: &Path,
+        authority_budget: u64,
+        expected_config: Option<[u8; 32]>,
+    ) -> Result<Loaded, RecordError> {
+        self.load_inner(root, authority_budget, true, expected_config).await
     }
-    async fn load_inner(&self,root:&Path,authority_budget:u64, local:bool)->Result<Loaded,RecordError>{
+    async fn load_inner(
+        &self,
+        root: &Path,
+        authority_budget: u64,
+        local: bool,
+        expected_config: Option<[u8; 32]>,
+    ) -> Result<Loaded, RecordError> {
         let (path,manifest,pool,_manifest_lease)=self.authenticated_manifest(root,authority_budget)?;
+        check_catalog_configuration(manifest.state.config(), expected_config)?;
         let config=manifest.state.config().clone();
         let state=if local {
             let pool = Arc::new(state_values::OperationPool::new(pool)?);

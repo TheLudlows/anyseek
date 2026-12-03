@@ -702,7 +702,7 @@ async fn event_time_checkpoint_rejects_wrong_binding_and_corrupt_selected_page()
     // file hashes pass. The actual journal certificate is left untouched.
     Arc::get_mut(&mut selected.metadata).unwrap().data.files =
         files(&path, closure_limit(settings.max_journal_bytes).unwrap()).unwrap();
-    let Err(error) = selected.load_local(&root, settings.max_journal_bytes).await else {
+    let Err(error) = selected.load_local(&root, settings.max_journal_bytes, None).await else {
         panic!("accepted an event-time descriptor from another owner")
     };
     assert!(
@@ -719,7 +719,7 @@ async fn event_time_checkpoint_rejects_wrong_binding_and_corrupt_selected_page()
     std::fs::write(&pages_path, pages).unwrap();
     Arc::get_mut(&mut selected.metadata).unwrap().data.files =
         files(&path, closure_limit(settings.max_journal_bytes).unwrap()).unwrap();
-    let Err(error) = selected.load_local(&root, settings.max_journal_bytes).await else {
+    let Err(error) = selected.load_local(&root, settings.max_journal_bytes, None).await else {
         panic!("accepted a bad event-time root page")
     };
     assert!(
