@@ -110,6 +110,7 @@ impl From<RecordError> for Error {
             RecordError::Busy => (StatusCode::TOO_MANY_REQUESTS, "busy"),
             RecordError::ClockUncertain => (StatusCode::SERVICE_UNAVAILABLE, "clock_uncertain"),
             RecordError::Rejected(_) => (StatusCode::BAD_REQUEST, "rejected"),
+            RecordError::GroupWithdrawalUnsupported => (StatusCode::BAD_REQUEST, "group_withdrawal_unsupported"),
             RecordError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             RecordError::OperationExpired => (StatusCode::GONE, "operation_expired"),
             RecordError::DurablePending(_) => (StatusCode::SERVICE_UNAVAILABLE, "durable_pending"),
@@ -3003,6 +3004,55 @@ mod tests {
         drop(partition);drop(app);service.shutdown().wait().await.unwrap();std::fs::remove_dir_all(path).unwrap();
     }
     #[tokio::test]
+    async fn group_http_and_sdk_report_archive_withdrawal_as_unsupported_before_write() {
+        let (service, root, _) = setup().await;
+        let app = router(service.clone());
+        let replace = |version, ids: &[&str]| json!({
+            "operation_id": OperationId::new(format!("archive-{version}")),
+            "group_id": "g", "expected_group_version": version,
+            "records": ids.iter().map(|id| json!({"record_id": id, "document": {"body": "alpha"}})).collect::<Vec<_>>(),
+        });
+        let replace_path = "/api/v1/index/c/group/replace";
+        assert_eq!(namespace_api(&app, "POST", replace_path, "tenant", Some(replace(0, &["a", "b"]))).await.0, StatusCode::OK);
+        let entry = service.catalog.collection_entry("tenant", "c").await.unwrap();
+        let partition_path = root.join(entry.directory());
+        let budget = entry.config.max_journal_bytes;
+        drop(app);
+        service.shutdown().wait().await.unwrap();
+
+        let medium = tempfile::tempdir().unwrap();
+        let backup = medium.path().join("base");
+        RecordPartition::export_local_archive_base(&partition_path, &backup, budget).await.unwrap();
+        RecordPartition::enroll_local_archive(&partition_path, &backup, medium.path(), budget, budget * 2, 2, false).await.unwrap();
+        let service = Service::open_http(&root, std::num::NonZeroUsize::new(200).unwrap(), "anyseek-unit-test-secret").await.unwrap();
+        let app = router(service.clone());
+        let sdk = local::LocalEngine::from_test_service(service.clone());
+        let request = GroupWithdrawal {
+            operation_id: OperationId::new("archive-withdraw".into()),
+            group_id: "g".into(), expected_group_version: 1, record_ids: vec!["b".into()],
+        };
+        let response = namespace_response(&app, "POST", "/api/v1/index/c/group/withdraw", "tenant",
+            Some(serde_json::to_value(&request).unwrap())).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[ERROR_CODE_HEADER], "group_withdrawal_unsupported");
+        let body = axum::body::to_bytes(response.into_body(), MAX_RESPONSE).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        drop(body);
+        assert_eq!(error["code"], "group_withdrawal_unsupported");
+        let error = sdk.withdraw_group("tenant", "c", request).await.unwrap_err();
+        assert_eq!(error.code(), "group_withdrawal_unsupported");
+        assert_eq!(sdk.get("tenant", "c", "b").await.unwrap().unwrap().version, 1);
+        let (status, result) = namespace_api(&app, "POST", replace_path, "tenant", Some(replace(1, &["a"]))).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["receipt"]["seq"], 2);
+        assert!(sdk.get("tenant", "c", "b").await.unwrap().is_none());
+        drop((sdk, app));
+        tokio::time::timeout(std::time::Duration::from_secs(10), service.shutdown().wait())
+            .await.expect("archive test shutdown must drain HTTP body owners").unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn group_http_rejects_invalid_requests_conflicts_and_other_credentials() {
         let (service,path,headers)=setup().await;
         let app=router(service.clone());let key=headers["apikey"].to_str().unwrap();
@@ -4387,6 +4437,9 @@ fn openapi_document() -> Value {
         }
         if path.ends_with("/group/replace") || path == GROUP_WITHDRAW_PATH {
             operation["responses"]["200"]=json!({"description":"Durable and searchable atomic group receipt; replay returns the original receipt","content":{"application/json":{"schema":{"type":"object","required":["atomic","operation_id","receipt","expires_at"],"properties":{"atomic":{"const":true},"operation_id":{"$ref":"#/components/schemas/OperationId"},"receipt":{"$ref":"#/components/schemas/GroupReceipt"},"expires_at":{"type":"integer"}}}}}});
+        }
+        if path == GROUP_WITHDRAW_PATH {
+            operation["responses"]["400"] = json!({"description":"Invalid request (rejected), or the collection backend does not accept native group withdrawal (group_withdrawal_unsupported)."});
         }
         if path == GROUP_READ_PATH {
             operation["responses"]["200"] = json!({"description":"One durable cut with ordered groups. A missing group has a null version. A cleared or expired group keeps its version.","content":{"application/json":{"schema":{

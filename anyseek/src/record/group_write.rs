@@ -68,7 +68,7 @@ impl RecordPartition {
         if !inner.healthy{return Err(RecordError::RecoveryRequired);}
         inner.observe_time()?;
         if matches!(request, GroupMutation::Withdraw(_)) && (inner.remote.is_some() || inner.archive.is_some()) {
-            return Err(RecordError::Rejected("group withdrawal requires local storage without archival".into()));
+            return Err(RecordError::GroupWithdrawalUnsupported);
         }
         let replay=inner.state.groups.as_ref().is_some_and(|g|g.receipt(request.operation_id()).is_some());
         if !replay && maintenance::has_expired_operations(&inner.state,current_epoch()) {return Err(inner.request_checkpoint("expired_group_receipts"));}
