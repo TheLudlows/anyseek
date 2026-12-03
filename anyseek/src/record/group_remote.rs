@@ -66,12 +66,21 @@ mod tests {
         let next=request("next",1,&["a","d"]);std::fs::write(root.join(".test-cache-append-failure"),b"fail").unwrap();
         assert!(matches!(p.replace_group(next.clone()).await,Err(RecordError::DurablePending(2))));
         assert!(matches!(p.get("a").await,Err(RecordError::RecoveryRequired)));
+        let read = || GroupRead { group_ids: vec!["g".into()], fields: vec!["body".into()] };
+        let deadline = || tokio::time::Instant::now() + Duration::from_secs(20);
+        assert!(matches!(p.read_groups(read(), deadline()).await, Err(RecordError::RecoveryRequired)));
         {let inner=p.inner.lock().await;let r=inner.remote.as_ref().unwrap();let h=r.authority.lock().await.read_head("groups").unwrap().unwrap();
             assert_eq!(h.committed_seq,2);let entries=crate::storage::object_log::load_committed_entries_after(&r.store,&h,0,100,4*1024*1024).await.unwrap();
             assert_eq!(entries.len(),2);assert_eq!(entries[0].seq,1);assert_eq!(entries[1].seq,2);}
         let p=cold(p,&temp.path().join("cold"),clock).await;
         assert_eq!(p.replace_group(first).await.unwrap(),receipt);assert_eq!(p.replace_group(next).await.unwrap().seq,2);
         assert_eq!(p.group_version("g").await.unwrap(),Some(2));assert!(p.get("b").await.unwrap().is_none());assert!(p.get("d").await.unwrap().is_some());
+        let snapshot = p.read_groups(read(), deadline()).await.unwrap();
+        assert_eq!(snapshot.visible_seq, 2);
+        assert_eq!(snapshot.groups[0].group_version, Some(2));
+        let members = snapshot.groups[0].records.iter()
+            .map(|row| (row.record_id.as_str(), row.version)).collect::<Vec<_>>();
+        assert_eq!(members, [("a", 2), ("d", 1)]);
         p.finish_service_shutdown().await.unwrap();
     }
     #[tokio::test(flavor="multi_thread",worker_threads=2)]
